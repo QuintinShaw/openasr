@@ -248,13 +248,6 @@ pub(crate) enum MoonshinePreparedRuntimeError {
     DecoderWeightsBuildFailed { reason: String },
 }
 
-#[cfg(test)]
-pub(crate) fn build_moonshine_prepared_runtime(
-    preflight: &GgufRuntimeSourcePreflight,
-) -> Result<MoonshinePreparedRuntime, MoonshinePreparedRuntimeError> {
-    prepare(preflight, None)
-}
-
 pub(super) fn prepare(
     preflight: &GgufRuntimeSourcePreflight,
     model: Option<CpuSource>,

@@ -26,7 +26,7 @@ Families are onboarded across several orchestration shapes:
   MOSS-Transcribe-Diarize share a serial session and a single backend KV
   buffer per sequence. The admitted graph policy selects a growing or fixed
   span; each family retains its prompt and decode policy.
-  Serve batching and forced alignment remain separate. Qwen3-ASR places
+  Forced alignment uses a separate stateless graph. Qwen3-ASR places
   request context in the system turn and keeps the user turn audio-only.
   Each slice reuses the request context, not the transcript of any previous
   slice. Rumble-2-Flash retains its own control tokens and prompt policy.

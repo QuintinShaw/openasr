@@ -166,7 +166,6 @@ impl CpuSessions {
         let options = &request.request_options;
         if !sealed
             || backend != GgmlCpuGraphBackend::Cpu
-            || options.serve_batch.enabled()
             || options.phrase_bias.is_some()
             || selection_evidence_requested()
             || request.verified_pack.model_architecture()

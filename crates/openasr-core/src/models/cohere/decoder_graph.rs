@@ -28,7 +28,6 @@ use crate::models::seq2seq_greedy_decode::{
     Seq2SeqGreedyDecodeError, Seq2SeqGreedyDecodeStepExecutor, Seq2SeqGreedyDecodeStepInput,
     Seq2SeqGreedyDecodeStepLogitsOutput, Seq2SeqGreedyDecodeStopReason,
 };
-use crate::models::seq2seq_step::{BatchStep, Prefill, StepError};
 use crate::models::seq2seq_word_timestamps::seq2seq_word_timestamps_from_generated_tokens;
 use crate::nn::cohere_bpe::CohereTranscribeTokenizer;
 use crate::nn::decoder::{
@@ -89,17 +88,6 @@ pub(crate) enum CohereDecoderGraphError {
     GraphExecutionFailed { reason: String },
     #[error("cohere-transcribe decoder graph shape overflowed")]
     ShapeOverflow,
-}
-
-impl From<StepError> for CohereDecoderGraphError {
-    fn from(error: StepError) -> Self {
-        match error {
-            StepError::Invalid(reason) => Self::InvalidInput { reason },
-            StepError::Overflow => Self::ShapeOverflow,
-            StepError::Build(step, source) => Self::GraphBuildFailed { step, source },
-            StepError::Execution(reason) => Self::GraphExecutionFailed { reason },
-        }
-    }
 }
 
 fn build_err(step: &'static str) -> impl FnOnce(GgmlCpuGraphError) -> CohereDecoderGraphError {
@@ -704,14 +692,14 @@ impl CohereDecoderGraphRuntime {
         backend: GgmlCpuGraphBackend,
         prefer_cpu_backend: bool,
     ) -> Result<Self, CohereDecoderGraphError> {
-        Self::new_with_n_seq(
+        Self::new_with_reuse_mode(
             decoder_weights,
             metadata,
             decoder_state,
             cross_hidden_size,
             backend,
             prefer_cpu_backend,
-            1,
+            GgmlDecodeReuseMode::FreshGraph,
         )
     }
 
@@ -724,50 +712,6 @@ impl CohereDecoderGraphRuntime {
         prefer_cpu_backend: bool,
         reuse_mode: GgmlDecodeReuseMode,
     ) -> Result<Self, CohereDecoderGraphError> {
-        Self::new_with_n_seq_and_reuse_mode(
-            decoder_weights,
-            metadata,
-            decoder_state,
-            cross_hidden_size,
-            backend,
-            prefer_cpu_backend,
-            1,
-            reuse_mode,
-        )
-    }
-
-    #[cfg(test)]
-    pub(crate) fn new_with_n_seq(
-        decoder_weights: &CohereTranscribeDecoderWeights,
-        metadata: CohereTranscribeExecutionMetadata,
-        decoder_state: Seq2SeqDecoderState,
-        cross_hidden_size: usize,
-        backend: GgmlCpuGraphBackend,
-        prefer_cpu_backend: bool,
-        n_seq: usize,
-    ) -> Result<Self, CohereDecoderGraphError> {
-        Self::new_with_n_seq_and_reuse_mode(
-            decoder_weights,
-            metadata,
-            decoder_state,
-            cross_hidden_size,
-            backend,
-            prefer_cpu_backend,
-            n_seq,
-            GgmlDecodeReuseMode::FreshGraph,
-        )
-    }
-
-    pub(crate) fn new_with_n_seq_and_reuse_mode(
-        decoder_weights: &CohereTranscribeDecoderWeights,
-        metadata: CohereTranscribeExecutionMetadata,
-        decoder_state: Seq2SeqDecoderState,
-        cross_hidden_size: usize,
-        backend: GgmlCpuGraphBackend,
-        prefer_cpu_backend: bool,
-        n_seq: usize,
-        reuse_mode: GgmlDecodeReuseMode,
-    ) -> Result<Self, CohereDecoderGraphError> {
         Self::new_with_n_seq_impl(
             decoder_weights,
             metadata,
@@ -775,7 +719,7 @@ impl CohereDecoderGraphRuntime {
             cross_hidden_size,
             backend,
             prefer_cpu_backend,
-            n_seq,
+            1,
             CohereDecoderWeightSource::Uploaded,
             DeviceGreedyStepOutputMode::FullLogits,
             reuse_mode,
@@ -1202,7 +1146,7 @@ impl CohereDecoderGraphRuntime {
         self.populate_cross_attention_cache_slot(0, encoder_output)
     }
 
-    pub(super) fn populate_cross_attention_cache_slot(
+    fn populate_cross_attention_cache_slot(
         &mut self,
         slot_index: usize,
         encoder_output: &CohereTranscribeEncoderOutput,
@@ -1329,7 +1273,7 @@ impl CohereDecoderGraphRuntime {
             .map(|_| ())
             .map_err(build_err("ggml_compute(decoder_cross_cache)"))?;
         // Record the ACTUAL frame count this call just populated so the
-        // cross-attention view in `compute_step_logits` / the persistent
+        // cross-attention view in `compute_step_output` / the persistent
         // reuse graph reads back exactly that many columns, not the (possibly
         // larger) allocated capacity. Every layer shares the same value by
         // construction (one `encoder_output` per call).
@@ -1337,15 +1281,6 @@ impl CohereDecoderGraphRuntime {
             cross_runtime.frame_count = encoder_output.frame_count;
         }
         Ok(())
-    }
-
-    pub(super) fn compute_step_logits(
-        &mut self,
-        decoder_tokens: &[u32],
-    ) -> Result<Vec<f32>, CohereDecoderGraphError> {
-        Ok(self
-            .compute_step_output_with_mode(decoder_tokens, DeviceGreedyStepOutputMode::FullLogits)?
-            .logits)
     }
 
     fn compute_step_output(
@@ -1757,141 +1692,6 @@ impl CohereDecoderGraphRuntime {
             &mut self.last_step_compute_evidence,
         )?;
         self.cached_positions = total_tokens;
-        Ok(output)
-    }
-
-    pub(super) fn compute_reused_batched_step_logits(
-        &mut self,
-        token_ids: &[u32],
-        positions: &[usize],
-        total_tokens_by_sequence: &[usize],
-    ) -> Result<Vec<f32>, CohereDecoderGraphError> {
-        if self.reuse_mode != GgmlDecodeReuseMode::ReusableGraph {
-            return Err(CohereDecoderGraphError::InvalidInput {
-                reason: "cohere batched decode requires ReusableGraph evidence".to_string(),
-            });
-        }
-        let logical_max_positions = self.decoder_state.self_attention.logical_positions;
-        let step = BatchStep::new(
-            "cohere",
-            self.n_seq,
-            logical_max_positions,
-            token_ids,
-            positions,
-            total_tokens_by_sequence,
-        )?;
-        let active_cross_frame_count = self
-            .cross_layers
-            .first()
-            .map(|layer| layer.frame_count)
-            .unwrap_or(0);
-        let needs_build = self
-            .reuse
-            .as_ref()
-            .map(|reuse| {
-                reuse.is_poisoned()
-                    || reuse.max_positions != logical_max_positions
-                    || reuse.n_seq != self.n_seq
-                    || self.reuse_cross_frame_count != active_cross_frame_count
-            })
-            .unwrap_or(true);
-        if needs_build {
-            self.build_reusable_decode_graph(DeviceGreedyStepOutputMode::FullLogits)?;
-        }
-
-        let reuse = self
-            .reuse
-            .as_mut()
-            .expect("cohere batched reusable decode graph built above");
-        step.run(reuse, self.metadata.vocab_size)
-            .map_err(Into::into)
-    }
-
-    pub(super) fn compute_batched_prefill_logits(
-        &mut self,
-        prompt_tokens: &[u32],
-    ) -> Result<Vec<f32>, CohereDecoderGraphError> {
-        let token_count = prompt_tokens.len();
-        let prefill = Prefill::new(
-            "cohere",
-            self.n_seq,
-            self.decoder_state.self_attention.logical_positions,
-            prompt_tokens,
-        )?;
-        self.reuse = None;
-        let mut graph = self.runner.start_graph();
-        let hidden = self.metadata.decoder_d_model;
-        let attention_mask = graph
-            .new_tensor_3d_f16(token_count, token_count, 1, "cohere_prefill_self_mask")
-            .map_err(build_err("ggml_new_tensor_3d(prefill_mask)"))?;
-        let inputs = prefill.inputs(&mut graph, attention_mask)?;
-        let token_state = graph
-            .get_rows(self.token_embedding.as_graph_tensor(), inputs.token)
-            .map_err(build_err("ggml_get_rows(prefill_token)"))?;
-        let position_state = graph
-            .get_rows(self.positional_embedding.as_graph_tensor(), inputs.position)
-            .map_err(build_err("ggml_get_rows(prefill_position)"))?;
-        let mut state = graph
-            .add(token_state, position_state)
-            .map_err(build_err("ggml_add(prefill_decoder_embedding)"))?;
-        state = apply_affine_norm(
-            &graph,
-            state,
-            self.emb_ln_weight.as_graph_tensor(),
-            self.emb_ln_bias.as_graph_tensor(),
-            "prefill_decoder_emb_norm",
-        )?;
-        let mut uploads = Vec::new();
-        let mut prompt_debug_tensors = None;
-        state = compose_seq2seq_decoder_layer_stack(
-            &mut graph,
-            state,
-            hidden,
-            token_count,
-            token_count,
-            0,
-            self.n_seq,
-            self.metadata.decoder_heads,
-            &self.layers,
-            &self.cross_layers,
-            &self.self_kv_layers,
-            Some(inputs.row),
-            Some(attention_mask),
-            &mut uploads,
-            &mut prompt_debug_tensors,
-        )?;
-        debug_assert!(uploads.is_empty());
-
-        state = apply_affine_norm(
-            &graph,
-            state,
-            self.out_ln_weight.as_graph_tensor(),
-            self.out_ln_bias.as_graph_tensor(),
-            "prefill_decoder_out_norm",
-        )?;
-        let last_state =
-            view_batched_last_token_state(&graph, state, hidden, token_count, self.n_seq)?;
-        let logits = graph
-            .mul_mat(self.output_head_weight.as_graph_tensor(), last_state)
-            .map_err(build_err("ggml_mul_mat(prefill_output_head)"))?;
-        let bias = graph
-            .repeat(self.output_head_bias.as_graph_tensor(), logits)
-            .map_err(build_err("ggml_repeat(prefill_output_head_bias)"))?;
-        let logits = graph
-            .add(logits, bias)
-            .map_err(build_err("ggml_add(prefill_output_head_bias)"))?;
-        let mask_bits =
-            build_causal_mask_f16_bits(token_count, "cohere_prefill_self_mask", |step, source| {
-                CohereDecoderGraphError::GraphBuildFailed { step, source }
-            })?;
-        let output = prefill.run(
-            &mut graph,
-            inputs,
-            logits,
-            self.metadata.vocab_size,
-            &mask_bits,
-        )?;
-        self.cached_positions = token_count;
         Ok(output)
     }
 
@@ -2954,35 +2754,6 @@ fn view_last_token_state<'a>(
         .map_err(build_err("ggml_view_2d(last_token_state)"))
 }
 
-fn view_batched_last_token_state<'a>(
-    graph: &crate::ggml_runtime::GgmlCpuGraphBuilder<'a>,
-    state: crate::ggml_runtime::GgmlCpuTensor<'a>,
-    hidden: usize,
-    token_count: usize,
-    n_seq: usize,
-) -> Result<crate::ggml_runtime::GgmlCpuTensor<'a>, CohereDecoderGraphError> {
-    if token_count == 0 || n_seq == 0 {
-        return Err(CohereDecoderGraphError::InvalidInput {
-            reason: "batched last-token view requires positive token_count and n_seq".to_string(),
-        });
-    }
-    let contiguous_state = graph
-        .cont(state)
-        .map_err(build_err("ggml_cont(batched_last_token_state)"))?;
-    let column_stride = hidden
-        .checked_mul(token_count)
-        .and_then(|value| value.checked_mul(std::mem::size_of::<f32>()))
-        .ok_or(CohereDecoderGraphError::ShapeOverflow)?;
-    let offset = token_count
-        .checked_sub(1)
-        .and_then(|index| index.checked_mul(hidden))
-        .and_then(|value| value.checked_mul(std::mem::size_of::<f32>()))
-        .ok_or(CohereDecoderGraphError::ShapeOverflow)?;
-    graph
-        .view_2d(contiguous_state, hidden, n_seq, column_stride, offset)
-        .map_err(build_err("ggml_view_2d(batched_last_token_state)"))
-}
-
 fn tokens_as_i32(tokens: &[u32]) -> Result<Vec<i32>, CohereDecoderGraphError> {
     tokens
         .iter()
@@ -3081,6 +2852,42 @@ fn validate_self_kv_step(
 
 #[cfg(test)]
 mod tests {
+    fn assert_logits_select_same_token(actual: &[f32], reference: &[f32], label: &str) {
+        assert_eq!(
+            actual.len(),
+            reference.len(),
+            "{label} logits length mismatch"
+        );
+        assert!(!actual.is_empty(), "{label} logits must not be empty");
+        let mut actual_top = 0usize;
+        let mut reference_top = 0usize;
+        let mut dot = 0.0_f64;
+        let mut actual_norm = 0.0_f64;
+        let mut reference_norm = 0.0_f64;
+        let mut max_abs_diff = 0.0_f32;
+        for (index, (&actual_value, &reference_value)) in actual.iter().zip(reference).enumerate() {
+            if actual_value > actual[actual_top] {
+                actual_top = index;
+            }
+            if reference_value > reference[reference_top] {
+                reference_top = index;
+            }
+            dot += f64::from(actual_value) * f64::from(reference_value);
+            actual_norm += f64::from(actual_value) * f64::from(actual_value);
+            reference_norm += f64::from(reference_value) * f64::from(reference_value);
+            max_abs_diff = max_abs_diff.max((actual_value - reference_value).abs());
+        }
+        let cosine = dot / (actual_norm.sqrt() * reference_norm.sqrt());
+        assert_eq!(
+            actual_top, reference_top,
+            "{label} top token mismatch: actual_top={actual_top} reference_top={reference_top} cosine={cosine:.6} max_abs_diff={max_abs_diff:.6}"
+        );
+        assert!(
+            cosine > 0.95,
+            "{label} logits drift too far: cosine={cosine:.6} max_abs_diff={max_abs_diff:.6}"
+        );
+    }
+
     use std::sync::Arc;
 
     use super::*;
@@ -3094,42 +2901,6 @@ mod tests {
         read_gguf_metadata_from_runtime_source, read_gguf_tensor_index_from_runtime_source,
     };
     use tempfile::{NamedTempFile, TempPath};
-
-    fn assert_logits_select_same_token(batched: &[f32], serial: &[f32], label: &str) {
-        assert_eq!(
-            batched.len(),
-            serial.len(),
-            "{label} logits length mismatch"
-        );
-        assert!(!batched.is_empty(), "{label} logits must not be empty");
-        let mut batched_top = 0usize;
-        let mut serial_top = 0usize;
-        let mut dot = 0.0_f64;
-        let mut batched_norm = 0.0_f64;
-        let mut serial_norm = 0.0_f64;
-        let mut max_abs_diff = 0.0_f32;
-        for (index, (&batched_value, &serial_value)) in batched.iter().zip(serial).enumerate() {
-            if batched_value > batched[batched_top] {
-                batched_top = index;
-            }
-            if serial_value > serial[serial_top] {
-                serial_top = index;
-            }
-            dot += f64::from(batched_value) * f64::from(serial_value);
-            batched_norm += f64::from(batched_value) * f64::from(batched_value);
-            serial_norm += f64::from(serial_value) * f64::from(serial_value);
-            max_abs_diff = max_abs_diff.max((batched_value - serial_value).abs());
-        }
-        let cosine = dot / (batched_norm.sqrt() * serial_norm.sqrt());
-        assert_eq!(
-            batched_top, serial_top,
-            "{label} top token mismatch: batched_top={batched_top} serial_top={serial_top} cosine={cosine:.6} max_abs_diff={max_abs_diff:.6}"
-        );
-        assert!(
-            cosine > 0.95,
-            "{label} logits drift too far: cosine={cosine:.6} max_abs_diff={max_abs_diff:.6}"
-        );
-    }
 
     fn write_runtime_ready_preflight() -> (TempPath, GgufRuntimeSourcePreflight) {
         let file = NamedTempFile::new().expect("temp file");
@@ -3349,8 +3120,9 @@ mod tests {
                 .expect("populate cross cache");
 
             let logits = runtime
-                .compute_step_logits(&prompt.token_ids)
-                .expect("step logits");
+                .compute_step_output(&prompt.token_ids)
+                .expect("step logits")
+                .logits;
 
             assert_eq!(logits.len(), metadata.vocab_size);
             assert!(logits.iter().all(|value| value.is_finite()));
@@ -3415,8 +3187,9 @@ mod tests {
                 .expect("populate top1 cross cache");
 
             let first_logits = full
-                .compute_step_logits(&prompt.token_ids)
-                .expect("fresh full logits");
+                .compute_step_output(&prompt.token_ids)
+                .expect("fresh full logits")
+                .logits;
             let first_expected = first_logits
                 .iter()
                 .enumerate()
@@ -3436,8 +3209,9 @@ mod tests {
             let mut next_prefix = prompt.token_ids.clone();
             next_prefix.push(first_expected);
             let next_logits = full
-                .compute_step_logits(&next_prefix)
-                .expect("reused full logits");
+                .compute_step_output(&next_prefix)
+                .expect("reused full logits")
+                .logits;
             let next_expected = next_logits
                 .iter()
                 .enumerate()
@@ -3537,8 +3311,9 @@ mod tests {
             )
             .expect("prompt");
             let logits = runtime
-                .compute_step_logits(&prompt.token_ids)
-                .expect("step logits after logical shape change");
+                .compute_step_output(&prompt.token_ids)
+                .expect("step logits after logical shape change")
+                .logits;
             assert_eq!(logits.len(), metadata.vocab_size);
             assert!(logits.iter().all(|value| value.is_finite()));
 
@@ -3549,226 +3324,6 @@ mod tests {
                 .populate_cross_attention_cache(&small_encoder_output)
                 .expect("smaller shape should reuse the same resident arena");
             assert_eq!(runtime.cross_capacity_frames, resident_capacity);
-        });
-    }
-
-    #[test]
-    fn decoder_runtime_builds_batched_reusable_graph_shape() {
-        with_forced_cpu_backend_for_test(|| {
-            let (_runtime_path, preflight) = write_runtime_ready_preflight();
-            let metadata =
-                super::super::runtime_contract::parse_cohere_transcribe_execution_metadata(
-                    &preflight.metadata,
-                )
-                .expect("parse metadata");
-            let reader = build_runtime_tensor_reader_from_preflight(&preflight).expect("reader");
-            let decoder_weights =
-                super::super::decoder_weights::load_cohere_transcribe_decoder_weights_from_reader(
-                    &reader, metadata,
-                )
-                .expect("decoder weights");
-            let encoder_output = sample_encoder_output(metadata);
-            let mut runtime = CohereDecoderGraphRuntime::new_with_n_seq_and_reuse_mode(
-                &decoder_weights,
-                metadata,
-                decoder_state(
-                    metadata,
-                    encoder_output.frame_count,
-                    encoder_output.frame_count,
-                ),
-                encoder_output.hidden_size,
-                GgmlCpuGraphBackend::Cpu,
-                false,
-                2,
-                GgmlDecodeReuseMode::ReusableGraph,
-            )
-            .expect("batched decoder runtime");
-
-            let elements = metadata.decoder_head_dim
-                * metadata.decoder_heads
-                * metadata.decoder_max_context
-                * runtime.n_seq;
-            let zeroes = vec![0; elements];
-            let poison = vec![0x7e00; elements]; // f16 quiet NaN
-            for layer in &runtime.self_kv_layers {
-                for tensor in [layer.key, layer.value] {
-                    assert_eq!(
-                        runtime.arena.read_f16_bits_slice(tensor, elements).unwrap(),
-                        zeroes
-                    );
-                    runtime
-                        .arena
-                        .set_f16_bits_slice(tensor, &poison, "poison_self_kv")
-                        .unwrap();
-                }
-            }
-            super::initialize_self_kv(&mut runtime.arena, &runtime.self_kv_layers).unwrap();
-            for layer in &runtime.self_kv_layers {
-                for tensor in [layer.key, layer.value] {
-                    assert_eq!(
-                        runtime.arena.read_f16_bits_slice(tensor, elements).unwrap(),
-                        zeroes
-                    );
-                }
-            }
-
-            runtime
-                .populate_cross_attention_cache_slot(0, &encoder_output)
-                .expect("slot 0 cross cache should populate");
-            runtime
-                .populate_cross_attention_cache_slot(1, &encoder_output)
-                .expect("slot 1 cross cache should populate");
-            let slot_error = runtime
-                .populate_cross_attention_cache_slot(2, &encoder_output)
-                .expect_err("out-of-range slot must fail closed");
-            assert!(matches!(
-                slot_error,
-                CohereDecoderGraphError::InvalidInput { .. }
-            ));
-
-            runtime
-                .build_reusable_decode_graph(DeviceGreedyStepOutputMode::FullLogits)
-                .expect("batched reusable graph should build");
-
-            let reuse = runtime.reuse.as_ref().expect("reuse graph");
-            assert_eq!(reuse.n_seq, 2);
-            assert_eq!(reuse.max_positions, metadata.decoder_max_context);
-
-            let logits = runtime
-                .compute_reused_batched_step_logits(&[0, 1], &[0, 0], &[1, 1])
-                .expect("batched reusable graph should compute");
-            assert_eq!(logits.len(), metadata.vocab_size * 2);
-            assert!(logits.iter().all(|value| value.is_finite()));
-
-            let capacity = encoder_output.frame_count;
-            let mut shorter = encoder_output;
-            shorter.frame_count -= 1;
-            shorter
-                .rows
-                .truncate(shorter.frame_count * shorter.hidden_size);
-            runtime
-                .activate_decoder_state(decoder_state(metadata, shorter.frame_count, capacity))
-                .unwrap();
-            assert!(runtime.reuse.is_none());
-            for slot in 0..2 {
-                runtime
-                    .populate_cross_attention_cache_slot(slot, &shorter)
-                    .unwrap();
-            }
-            let logits = runtime
-                .compute_reused_batched_step_logits(&[0, 1], &[0, 0], &[1, 1])
-                .unwrap();
-            assert_eq!(runtime.reuse_cross_frame_count, shorter.frame_count);
-            assert!(logits.iter().all(|value| value.is_finite()));
-        });
-    }
-
-    #[test]
-    fn decoder_runtime_batched_prefill_logits_match_serial_prefixes() {
-        with_forced_cpu_backend_for_test(|| {
-            let (_runtime_path, preflight) = write_runtime_ready_preflight();
-            let metadata =
-                super::super::runtime_contract::parse_cohere_transcribe_execution_metadata(
-                    &preflight.metadata,
-                )
-                .expect("parse metadata");
-            let reader = build_runtime_tensor_reader_from_preflight(&preflight).expect("reader");
-            let decoder_weights =
-                super::super::decoder_weights::load_cohere_transcribe_decoder_weights_from_reader(
-                    &reader, metadata,
-                )
-                .expect("decoder weights");
-            let tokenizer = CohereTranscribeTokenizer::from_gguf_metadata(&preflight.metadata)
-                .expect("tokenizer");
-            let prompt = super::super::prompt::build_cohere_transcribe_decode_prompt(
-                &tokenizer,
-                metadata.decoder_start_token_id,
-                Some("en"),
-                &GgmlAsrExecutionOptions::default(),
-            )
-            .expect("prompt");
-            let encoder_output_0 = sample_encoder_output(metadata);
-            let mut encoder_output_1 = sample_encoder_output(metadata);
-            for (index, value) in encoder_output_1.rows.iter_mut().enumerate() {
-                *value = (*value + index as f32 * 0.0078125).cos();
-            }
-
-            let mut serial_runtime_0 = CohereDecoderGraphRuntime::new(
-                &decoder_weights,
-                metadata,
-                decoder_state(
-                    metadata,
-                    encoder_output_0.frame_count,
-                    encoder_output_0.frame_count,
-                ),
-                encoder_output_0.hidden_size,
-                GgmlCpuGraphBackend::Cpu,
-                false,
-            )
-            .expect("serial runtime 0");
-            serial_runtime_0
-                .populate_cross_attention_cache(&encoder_output_0)
-                .expect("serial cross cache 0");
-            let serial_logits_0 = serial_runtime_0
-                .compute_step_logits(&prompt.token_ids)
-                .expect("serial logits 0");
-
-            let mut serial_runtime_1 = CohereDecoderGraphRuntime::new(
-                &decoder_weights,
-                metadata,
-                decoder_state(
-                    metadata,
-                    encoder_output_1.frame_count,
-                    encoder_output_1.frame_count,
-                ),
-                encoder_output_1.hidden_size,
-                GgmlCpuGraphBackend::Cpu,
-                false,
-            )
-            .expect("serial runtime 1");
-            serial_runtime_1
-                .populate_cross_attention_cache(&encoder_output_1)
-                .expect("serial cross cache 1");
-            let serial_logits_1 = serial_runtime_1
-                .compute_step_logits(&prompt.token_ids)
-                .expect("serial logits 1");
-
-            let mut batched_runtime = CohereDecoderGraphRuntime::new_with_n_seq(
-                &decoder_weights,
-                metadata,
-                decoder_state(
-                    metadata,
-                    encoder_output_0.frame_count,
-                    encoder_output_0.frame_count,
-                ),
-                encoder_output_0.hidden_size,
-                GgmlCpuGraphBackend::Cpu,
-                false,
-                2,
-            )
-            .expect("batched runtime");
-            batched_runtime
-                .populate_cross_attention_cache_slot(0, &encoder_output_0)
-                .expect("batched cross cache 0");
-            batched_runtime
-                .populate_cross_attention_cache_slot(1, &encoder_output_1)
-                .expect("batched cross cache 1");
-            let batched_logits = batched_runtime
-                .compute_batched_prefill_logits(&prompt.token_ids)
-                .expect("batched prefill logits");
-
-            assert_eq!(batched_logits.len(), metadata.vocab_size * 2);
-            assert_eq!(batched_runtime.cached_positions, prompt.token_ids.len());
-            assert_logits_select_same_token(
-                &batched_logits[0..metadata.vocab_size],
-                &serial_logits_0,
-                "slot 0",
-            );
-            assert_logits_select_same_token(
-                &batched_logits[metadata.vocab_size..],
-                &serial_logits_1,
-                "slot 1",
-            );
         });
     }
 
@@ -3817,16 +3372,18 @@ mod tests {
                 .expect("populate cross cache");
 
             let prefill_logits = runtime
-                .compute_step_logits(&prompt.token_ids)
-                .expect("prefill logits");
+                .compute_step_output(&prompt.token_ids)
+                .expect("prefill logits")
+                .logits;
             assert!(prefill_logits.iter().all(|value| value.is_finite()));
             assert_eq!(runtime.cached_positions, prompt.token_ids.len());
 
             let mut next_prefix = prompt.token_ids.clone();
             next_prefix.push(0);
             let incremental_logits = runtime
-                .compute_step_logits(&next_prefix)
-                .expect("incremental logits");
+                .compute_step_output(&next_prefix)
+                .expect("incremental logits")
+                .logits;
 
             assert_eq!(incremental_logits.len(), metadata.vocab_size);
             assert!(incremental_logits.iter().all(|value| value.is_finite()));
@@ -3880,13 +3437,15 @@ mod tests {
                 .populate_cross_attention_cache(&encoder_output)
                 .expect("populate cross cache");
             incremental_runtime
-                .compute_step_logits(&prompt.token_ids)
-                .expect("prefill logits");
+                .compute_step_output(&prompt.token_ids)
+                .expect("prefill logits")
+                .logits;
             let mut next_prefix = prompt.token_ids.clone();
             next_prefix.push(0);
             let incremental_logits = incremental_runtime
-                .compute_step_logits(&next_prefix)
-                .expect("incremental logits");
+                .compute_step_output(&next_prefix)
+                .expect("incremental logits")
+                .logits;
 
             let mut full_runtime = CohereDecoderGraphRuntime::new(
                 &decoder_weights,
@@ -3905,8 +3464,9 @@ mod tests {
                 .populate_cross_attention_cache(&encoder_output)
                 .expect("populate cross cache");
             let full_logits = full_runtime
-                .compute_step_logits(&next_prefix)
-                .expect("full-prefix logits");
+                .compute_step_output(&next_prefix)
+                .expect("full-prefix logits")
+                .logits;
 
             // The loaded-weight path skips every static weight upload. Its
             // state still needs initialized rows before the first prefill,
@@ -3940,8 +3500,11 @@ mod tests {
                 loaded
                     .populate_cross_attention_cache(&encoder_output)
                     .unwrap();
-                loaded.compute_step_logits(&prompt.token_ids).unwrap();
-                let actual = loaded.compute_step_logits(&next_prefix).unwrap();
+                loaded
+                    .compute_step_output(&prompt.token_ids)
+                    .unwrap()
+                    .logits;
+                let actual = loaded.compute_step_output(&next_prefix).unwrap().logits;
                 assert!(actual.iter().all(|value| value.is_finite()));
                 assert_logits_select_same_token(&actual, &full_logits, "loaded reusable");
             }

@@ -697,14 +697,6 @@ impl NativeExecutionContext {
         self.activation_reservation_cohort.is_some() && self.receipt.is_none()
     }
 
-    pub(crate) fn can_share_graph(first: Option<&Self>, next: Option<&Self>) -> bool {
-        match (first, next) {
-            (None, None) => true,
-            (Some(first), Some(next)) => first.shares_execution_lane_with(next),
-            _ => false,
-        }
-    }
-
     /// Stable execution-lane equality for a shared worker/engine key. The
     /// request-local failure sink is intentionally excluded: two jobs may
     /// share an engine only when their scope, broker, backend and placement
@@ -1508,7 +1500,7 @@ fn execution_candidate_context_identity(
 /// Installs one transactional policy candidate around the complete family
 /// dispatch. The returned guard also propagates through
 /// [`current_native_execution_context`] into explicitly spawned native worker
-/// threads (serve-batch included).
+/// threads.
 pub(crate) fn install_execution_candidate_attempt(
     services: &NativeExecutionServices,
     candidate: &ExecutionCandidate,
@@ -3993,10 +3985,7 @@ mod tests {
         let (two, second) = capture(Some(2));
         assert_eq!(default, three);
         assert_eq!(three, two);
-        assert!(!NativeExecutionContext::can_share_graph(
-            Some(&first),
-            Some(&automatic)
-        ));
+        assert!(!first.shares_execution_lane_with(&automatic));
         assert!(NativeExecutionContext::shared_lane(&[first.clone(), second]).is_err());
         let shared = NativeExecutionContext::shared_lane(&[first, capture(Some(3)).1])
             .unwrap()

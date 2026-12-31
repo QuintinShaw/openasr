@@ -171,23 +171,18 @@ fn exactly_addressable_preference(provider: ExecutionProvider) -> RequestBackend
 #[test]
 fn unified_offline_path_checkouts_combined_owner_instead_of_encoder_only_actor() {
     assert!(
-        whisper_should_checkout_unified_owner(false, false, true),
+        whisper_should_checkout_unified_owner(false, true),
         "offline unified GPU must skip the encoder-only actor so prelude cannot install a second TLS backend"
     );
-    assert!(!whisper_should_checkout_unified_owner(true, false, true));
-    assert!(!whisper_should_checkout_unified_owner(false, true, true));
-    assert!(!whisper_should_checkout_unified_owner(false, false, false));
+    assert!(!whisper_should_checkout_unified_owner(true, true));
+    assert!(!whisper_should_checkout_unified_owner(false, false));
 }
 
 #[test]
 fn short_cuda_sessions_are_retained_only_on_the_combined_owner() {
     let gpu = GgmlCpuGraphBackend::Gpu;
-    for (streaming, batched, enabled) in [
-        (true, false, true),
-        (false, true, true),
-        (false, false, false),
-    ] {
-        let combined = whisper_should_checkout_unified_owner(streaming, batched, enabled);
+    for (streaming, enabled) in [(true, true), (false, false)] {
+        let combined = whisper_should_checkout_unified_owner(streaming, enabled);
         assert!(!whisper_retain_sessions(true, gpu, false, combined));
         assert!(whisper_retain_sessions(true, gpu, true, combined));
     }
@@ -1847,7 +1842,6 @@ fn build_whisper_carry_prompt_token_ids_keeps_last_longform_tail() {
         longform_chunk_count_hint: None,
         concurrent_slice_width: 0,
         auto_prefer_cpu_decoder_for_multichunk_metal: false,
-        serve_batch: crate::models::serve_batch_env::ServeBatchPolicy::serial(),
         runtime_build_identity: None,
     };
 
@@ -1955,56 +1949,6 @@ fn whisper_carry_producer_honors_the_effective_carry_switch() {
 }
 
 #[test]
-fn whisper_serve_batch_requires_planner_reusable_graph() {
-    let request_options = GgmlAsrExecutionOptions {
-        longform: Some(crate::LongFormOptions::default()),
-        ..GgmlAsrExecutionOptions::default()
-    };
-
-    assert!(!whisper_can_use_serve_batch(
-        crate::ggml_runtime::GgmlDecodeReuseMode::FreshGraph,
-        &request_options,
-        GgmlCpuGraphBackend::Gpu
-    ));
-    assert!(whisper_can_use_serve_batch(
-        crate::ggml_runtime::GgmlDecodeReuseMode::ReusableGraph,
-        &request_options,
-        GgmlCpuGraphBackend::Gpu
-    ));
-}
-
-#[test]
-fn whisper_serve_batch_rejects_unproven_reuse() {
-    let request_options = GgmlAsrExecutionOptions::default();
-    assert!(!whisper_can_use_serve_batch(
-        crate::ggml_runtime::GgmlDecodeReuseMode::FreshGraph,
-        &request_options,
-        GgmlCpuGraphBackend::Gpu
-    ));
-}
-
-#[test]
-fn metal_batch_preserves_language_probe_and_requested_alignment() {
-    let may_batch = |options: &GgmlAsrExecutionOptions| {
-        whisper_can_use_serve_batch(
-            GgmlDecodeReuseMode::ReusableGraph,
-            options,
-            GgmlCpuGraphBackend::Metal,
-        )
-    };
-    let mut options = GgmlAsrExecutionOptions::default();
-    assert!(!may_batch(&options));
-    options.language = Some(" ".into());
-    assert!(!may_batch(&options));
-    options.language = Some("en".into());
-    assert!(may_batch(&options));
-    options.word_timestamps = true;
-    assert!(!may_batch(&options));
-    options.word_timestamps_forced_for_diarization = true;
-    assert!(may_batch(&options));
-}
-
-#[test]
 fn decoder_quantized_tensor_is_indexed_in_quantized_source_map() {
     let mut tensors_f32_by_name = HashMap::new();
     let mut tensors_f16_bits_by_name = HashMap::new();
@@ -2100,33 +2044,4 @@ fn encoder_graph_upload_bytes_after_prepare_outputs_remains_supported() {
 
     let out = graph.compute_output_f32(output, 1).expect("compute output");
     assert_eq!(out, vec![0.0]);
-}
-
-#[test]
-fn large_cuda_server_request_shares_one_pack_before_batch_checkout() {
-    let large = WhisperUnifiedRuntimeGeometry {
-        decoder_layers: 32,
-        decoder_hidden_size: 1280,
-        tensor_storage_bytes: Some(3_090_000_000),
-    };
-    let cuda = Some(ExecutionProvider::Cuda);
-    assert!(prefer_shared_cuda_weights(true, cuda, large));
-    assert!(!prefer_shared_cuda_weights(false, cuda, large));
-    for other in [
-        None,
-        Some(ExecutionProvider::Vulkan),
-        Some(ExecutionProvider::Hip),
-    ] {
-        assert!(!prefer_shared_cuda_weights(true, other, large));
-    }
-    for bytes in [None, Some(960_000_000)] {
-        assert!(!prefer_shared_cuda_weights(
-            true,
-            cuda,
-            WhisperUnifiedRuntimeGeometry {
-                tensor_storage_bytes: bytes,
-                ..large
-            }
-        ));
-    }
 }

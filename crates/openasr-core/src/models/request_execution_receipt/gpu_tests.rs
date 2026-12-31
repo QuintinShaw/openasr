@@ -155,9 +155,12 @@ fn metal_decode_graphs_and_pack_owners_survive_warm_requests() {
                 .with_word_timestamps(aligned)
                 .with_language(aligned.then(|| "en".to_owned()));
             let expected = backend.transcribe(serial.clone()).unwrap();
-            let actual = backend
-                .transcribe(serial.with_serve_batch_max_native_sessions(Some(2)))
-                .unwrap();
+            let actual = std::thread::scope(|scope| {
+                let peer = scope.spawn(|| backend.transcribe(request.clone()).unwrap());
+                let aligned_result = backend.transcribe(serial).unwrap();
+                assert_eq!(Some(&peer.join().unwrap().text), reference.as_ref());
+                aligned_result
+            });
             assert_eq!(actual.language, expected.language);
             assert_eq!(actual.text, expected.text);
             assert_eq!(actual.segments, expected.segments);

@@ -229,12 +229,6 @@ const RESIDENT_CONSTRUCTION_PUBLICATION_INVENTORY: &[(
         "SessionCheckout",
         ResidentSiteStatus::Active,
     ),
-    (
-        ResidentSurface::Auxiliary,
-        "models/seq2seq_serve_batch.rs",
-        "ServeBatchWorker",
-        ResidentSiteStatus::Active,
-    ),
 ];
 
 /// Owner-layer lease construction seams. Broker `try_reserve_batch` is not
@@ -308,9 +302,6 @@ const LEASE_CONSTRUCTION_INVENTORY: &[(&str, &str)] = &[
         "models/qwen/forced_aligner_runtime.rs",
         "try_allocate_transaction",
     ),
-    ("nn/causal_lm/kv.rs", "try_allocate"),
-    // Test-only prefix forks also own a lease while the source remains live.
-    ("nn/causal_lm/kv/test_support.rs", "try_allocate"),
     ("models/sensevoice/executor.rs", "try_allocate_transaction"),
     ("models/system_memory_owner.rs", "try_allocate"),
     ("models/system_memory_owner.rs", "try_allocate_transaction"),
@@ -1400,43 +1391,19 @@ fn production_activation_reserve_does_not_use_placeholder_bytes() {
     );
 }
 
-fn serve_batch_publication_requires_candidate_attempt() {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/models/seq2seq_serve_batch.rs");
-    let syntax = ProductionSyntax::collect(&path);
-    assert!(
-        syntax.calls_or_invokes_method("current_execution_cache_attempt_id"),
-        "serve-batch production publication must fail closed outside a candidate attempt"
-    );
-    let source = std::fs::read_to_string(&path).expect("read serve-batch source");
-    let engine = source
-        .split("pub(crate) fn engine_for_key")
-        .nth(1)
-        .expect("engine_for_key")
-        .split("loop {")
+fn forced_aligner_owner_cannot_reintroduce_unpriced_live_resources() {
+    let source = std::fs::read_to_string(models_dir().join("qwen/forced_aligner_runtime.rs"))
+        .expect("read owner source")
+        .replace("\r\n", "\n");
+    let production = source
+        .split("#[cfg(test)]\nmod tests")
         .next()
-        .expect("engine_for_key prelude");
+        .expect("production source prefix");
     assert!(
-        engine.contains("current_execution_cache_attempt_id"),
-        "engine_for_key must refuse attempt-free publication: {engine}"
+        !production.contains("unpriced_resource_descriptor")
+            && !production.contains("NotPricedLegacy"),
+        "forced aligner reintroduced an unpriced live resource"
     );
-}
-
-fn migrated_owner_shapes_cannot_reintroduce_unpriced_live_resources() {
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/models");
-    for relative in ["seq2seq_serve_batch.rs", "qwen/forced_aligner_runtime.rs"] {
-        let source = std::fs::read_to_string(root.join(relative))
-            .expect("read owner source")
-            .replace("\r\n", "\n");
-        let production = source
-            .split("#[cfg(test)]\nmod tests")
-            .next()
-            .expect("production source prefix");
-        assert!(
-            !production.contains("unpriced_resource_descriptor")
-                && !production.contains("NotPricedLegacy"),
-            "migrated owner {relative} reintroduced an unpriced live resource"
-        );
-    }
 }
 
 fn candidate_admission_precedes_execution_and_attestation_precedes_publication() {
@@ -1487,7 +1454,6 @@ pub(super) fn check_source_ownership() {
     candidate_retry_publication_without_attempt_is_forbidden();
     family_modules_do_not_own_candidate_retry_loops();
     production_activation_reserve_does_not_use_placeholder_bytes();
-    serve_batch_publication_requires_candidate_attempt();
-    migrated_owner_shapes_cannot_reintroduce_unpriced_live_resources();
+    forced_aligner_owner_cannot_reintroduce_unpriced_live_resources();
     candidate_admission_precedes_execution_and_attestation_precedes_publication();
 }

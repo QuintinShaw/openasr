@@ -33,7 +33,7 @@ _STAGES = {
     'openasr_qwen_decode_profile:': ('total_us', {
         'runtime_preflight', 'prepared_runtime_and_execute', 'execute_inner_total', 'validate_prepared_audio_shape',
         'mel_frontend', 'execute_with_runtime_assets_total', 'audio_encoder_actor', 'decode_prompt', 'decode_token_budget',
-        'validate_materialized_block_stacks', 'serve_batch_submit', 'decoder_actor_checkout', 'layer_kv_cache_alloc',
+        'validate_materialized_block_stacks', 'decoder_actor_checkout', 'layer_kv_cache_alloc',
         'greedy_decode_loop', 'decode_text_postprocess', 'word_timestamps', 'decode_with_runtime_assets_total',
         'prefill_prompt_resident_token_ids', 'prefill_prompt_resident_bulk', 'prefill_prompt_total',
         'prefill_prompt_bulk_host', 'prefill_prompt_chunked', 'prefill_chunk'}),

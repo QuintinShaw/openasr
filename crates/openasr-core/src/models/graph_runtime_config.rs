@@ -61,13 +61,11 @@ pub(super) fn default_cpu_owners_enabled() -> bool {
         && std::env::var_os(GgmlCpuGraphConfig::USE_SCHEDULER_ENV).is_none()
 }
 
-/// Only the offline single-sequence route has been qualified. In particular,
-/// reusing a graph must not also opt a CPU request into serve-batch.
+/// Only the offline single-sequence route has been qualified.
 pub(crate) fn serial_seq2seq_runtime(
     runtime: crate::ggml_runtime::ResolvedFamilyRuntimeInput,
     family: &str,
     model: Option<&str>,
-    options: &super::ggml_asr_executor::GgmlAsrExecutionOptions,
     types: impl Iterator<Item = i32>,
 ) -> crate::ggml_runtime::ResolvedFamilyRuntimeInput {
     use crate::ggml_runtime::{GGML_TYPE_F32, GGML_TYPE_Q8_0};
@@ -75,7 +73,6 @@ pub(crate) fn serial_seq2seq_runtime(
         || family != crate::arch::MOONSHINE_GGML_ADAPTER_ID
         || model != Some("moonshine-tiny")
         || !default_cpu_owners_enabled()
-        || options.serve_batch.enabled()
     {
         return runtime;
     }
@@ -182,7 +179,6 @@ mod tests {
             AutoGpuPolicy, GGML_TYPE_F16 as F16, GGML_TYPE_F32 as F32, GGML_TYPE_Q4_K as Q4,
             GGML_TYPE_Q8_0 as Q8, RequestBackendPreference, ResolvedFamilyRuntimeInput,
         };
-        use crate::models::ggml_asr_executor::GgmlAsrExecutionOptions;
         let cpu = ResolvedFamilyRuntimeInput::resolve(
             Some(RequestBackendPreference::CpuOnly),
             AutoGpuPolicy::AllBackends,
@@ -191,9 +187,8 @@ mod tests {
             Some(RequestBackendPreference::Accelerated),
             AutoGpuPolicy::AllBackends,
         );
-        let mut opts = GgmlAsrExecutionOptions::from_transcription_request(None, None, None);
-        let resolve = |runtime, family, id, options: &GgmlAsrExecutionOptions, types: &[i32]| {
-            serial_seq2seq_runtime(runtime, family, Some(id), options, types.iter().copied())
+        let resolve = |runtime, family, id, types: &[i32]| {
+            serial_seq2seq_runtime(runtime, family, Some(id), types.iter().copied())
         };
         let expected = if linux_x86_openmp()
             && !has_explicit_thread_override()
@@ -203,45 +198,25 @@ mod tests {
         } else {
             cpu
         };
-        assert_eq!(
-            resolve(cpu, WHISPER, "whisper-tiny", &opts, &[F16, F32]),
-            cpu
-        );
-        assert_eq!(resolve(gpu, MOON, "moonshine-tiny", &opts, &[F32]), gpu);
-        assert_eq!(
-            resolve(cpu, WHISPER, "whisper-base", &opts, &[F16, Q8]),
-            cpu
-        );
-        assert_eq!(resolve(cpu, WHISPER, "whisper-large", &opts, &[F16]), cpu);
-        assert_eq!(
-            resolve(cpu, MOON, "moonshine-tiny", &opts, &[Q8, F32, Q4]),
-            cpu
-        );
-        assert_eq!(resolve(cpu, MOON, "whisper-tiny", &opts, &[F32]), cpu);
-        assert_eq!(resolve(cpu, MOON, "moonshine-base", &opts, &[F32]), cpu);
+        assert_eq!(resolve(cpu, WHISPER, "whisper-tiny", &[F16, F32]), cpu);
+        assert_eq!(resolve(gpu, MOON, "moonshine-tiny", &[F32]), gpu);
+        assert_eq!(resolve(cpu, WHISPER, "whisper-base", &[F16, Q8]), cpu);
+        assert_eq!(resolve(cpu, WHISPER, "whisper-large", &[F16]), cpu);
+        assert_eq!(resolve(cpu, MOON, "moonshine-tiny", &[Q8, F32, Q4]), cpu);
+        assert_eq!(resolve(cpu, MOON, "whisper-tiny", &[F32]), cpu);
+        assert_eq!(resolve(cpu, MOON, "moonshine-base", &[F32]), cpu);
         assert_eq!(
             resolve(
                 cpu,
                 crate::arch::FIRERED_AED_GGML_ADAPTER_ID,
                 "firered-aed-l-v2",
-                &opts,
                 &[F16, F32]
             ),
             cpu
         );
-        opts.word_timestamps = true;
-        assert_eq!(resolve(cpu, WHISPER, "whisper-base", &opts, &[F16]), cpu);
-        assert_eq!(
-            resolve(cpu, MOON, "moonshine-tiny", &opts, &[F32]),
-            expected
-        );
-        assert_eq!(
-            resolve(cpu, MOON, "moonshine-tiny", &opts, &[Q8, F32]),
-            expected
-        );
-        assert_eq!(resolve(cpu, MOON, "moonshine-base", &opts, &[Q8, F32]), cpu);
-        opts.serve_batch.max_native_sessions = 2;
-        assert_eq!(resolve(cpu, MOON, "moonshine-tiny", &opts, &[F32]), cpu);
+        assert_eq!(resolve(cpu, MOON, "moonshine-tiny", &[F32]), expected);
+        assert_eq!(resolve(cpu, MOON, "moonshine-tiny", &[Q8, F32]), expected);
+        assert_eq!(resolve(cpu, MOON, "moonshine-base", &[Q8, F32]), cpu);
     }
 
     #[test]

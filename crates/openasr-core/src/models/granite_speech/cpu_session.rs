@@ -109,7 +109,6 @@ pub(super) fn eligible(request: &GgmlAsrExecutionViewRequest) -> bool {
     let runtime = request.resolved_runtime;
     let backend = runtime.backend();
     backend == GgmlCpuGraphBackend::Cpu
-        && !request.request_options.serve_batch.enabled()
         && !selection_evidence_requested()
         && qualified_source(&request.runtime_source_preflight().runtime_source).is_some()
         && crate::models::native_execution_services::session::SessionRequest::cpu_stages(

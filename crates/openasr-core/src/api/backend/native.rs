@@ -100,7 +100,6 @@ type VerifiedFile = (
 // overlap. In particular, subtitles and explicit segmentation stay serial.
 fn offline_file_request(request: &TranscriptionRequest) -> bool {
     request.source == crate::RequestSource::CliTranscribe
-        && request.serve_batch_max_native_sessions.is_none()
         && request.phrase_bias.is_none()
         && request.prompt.is_none()
 }
@@ -2778,7 +2777,6 @@ mod tests {
                         crate::PhraseBiasConfig::from_phrases([("OpenASR", 2.0)]).unwrap(),
                     ))
                     .with_inference_threads(Some(3))
-                    .with_serve_batch_max_native_sessions(Some(2))
                     .with_word_timestamps(true)
                     .with_word_timestamps_refine(true)
                     .with_longform(Some(crate::LongFormOptions::default()))
@@ -2806,14 +2804,7 @@ mod tests {
 
     #[test]
     fn offline_round_trip_preserves_serve_batch_max_native_sessions() {
-        // The server sets `serve_batch_max_native_sessions` from its per-model
-        // admission width, then hands the request to `NativeBackendExecutor`,
-        // which rebuilds it through
-        // `native_offline_request_to_transcription_request`. If that rebuild
-        // drops the field, `native_transcribe` reads a serial width of 1 and
-        // serve-batch never engages on the server transcription path -- a gap
-        // the real-pack parity lane misses because it drives the batch kernel
-        // directly via a test hook, bypassing this offline round-trip.
+        // Preserve the legacy field in public conversions; native inference ignores it.
         let pack =
             NativeAsrModelPackRef::new("moonshine-tiny", "moonshine", PathBuf::from("/tmp/pack"));
         let rebuilt = native_offline_request_to_transcription_request(
@@ -4018,9 +4009,6 @@ mod tests {
             assert!(offline_file_request(&item));
             assert!(!plain_file_request(&item));
         }
-        let mut serving = file_request("b");
-        serving.serve_batch_max_native_sessions = Some(1);
-        assert!(!offline_file_request(&serving));
         for source in [
             crate::RequestSource::ServerTranscribe,
             crate::RequestSource::CliLive,

@@ -50,7 +50,7 @@ A family may use shared blocks, but not another family's private modules. The ne
 
 New and migrated families follow four rules:
 
-1. One decode loop. A single request is a batch of width one.
+1. One decode loop per request. Concurrent server requests use the same single-sequence path, not a shared decode batch.
 2. Decoder KV lives once, on the compute backend, and belongs to the request.
 3. Cancellation, phrase bias, timestamps, truncation and progress are implemented once, in shared code.
 4. Family code never names a backend, reads an environment variable, or checks a model ID or pack digest. It declares capabilities in its architecture row and consumes resolved ones.

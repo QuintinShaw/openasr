@@ -79,73 +79,6 @@ impl ResidentCheckout {
     }
 }
 
-/// One retained serve-batch topology variant. A variant owns a graph width and
-/// the number of simultaneously live slots for that width; keeping the pair
-/// together prevents a width list and a slot limit from drifting apart.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) struct ServeBatchVariant {
-    pub(crate) width: u16,
-    pub(crate) slots: u16,
-}
-
-impl ServeBatchVariant {
-    const fn new(width: u16, slots: u16) -> Self {
-        Self { width, slots }
-    }
-}
-
-/// Retained runtime variants and active session limits for serve-batch.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) struct ServeBatchSpec {
-    pub(crate) retained_variants: &'static [ServeBatchVariant],
-    pub(crate) active_slots: u16,
-    pub(crate) max_sessions: u16,
-}
-
-impl ServeBatchSpec {
-    const fn new(
-        retained_variants: &'static [ServeBatchVariant],
-        active_slots: u16,
-        max_sessions: u16,
-    ) -> Self {
-        Self {
-            retained_variants,
-            active_slots,
-            max_sessions,
-        }
-    }
-
-    fn validate(self) -> Result<(), ResidentFootprintValidationError> {
-        if self.retained_variants.is_empty() {
-            return Err(ResidentFootprintValidationError::EmptyServeBatchVariants);
-        }
-        if self.active_slots == 0 || self.max_sessions == 0 {
-            return Err(ResidentFootprintValidationError::ZeroSessionLimit);
-        }
-        if self.active_slots > self.max_sessions {
-            return Err(ResidentFootprintValidationError::ActiveSlotsExceedSessions);
-        }
-        for (index, variant) in self.retained_variants.iter().enumerate() {
-            if variant.width == 0 {
-                return Err(ResidentFootprintValidationError::ZeroServeBatchWidth);
-            }
-            if variant.slots == 0 {
-                return Err(ResidentFootprintValidationError::ZeroServeBatchSlots);
-            }
-            if variant.slots > self.active_slots {
-                return Err(ResidentFootprintValidationError::VariantSlotsExceedActiveSlots);
-            }
-            if self.retained_variants[..index]
-                .iter()
-                .any(|previous| previous.width == variant.width)
-            {
-                return Err(ResidentFootprintValidationError::DuplicateServeBatchWidth);
-            }
-        }
-        Ok(())
-    }
-}
-
 /// Request/session-scoped semantic state. It deliberately contains no byte
 /// quote; shape oracles and the selected backend own physical pricing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -153,7 +86,6 @@ pub(crate) struct SessionFootprintSpec {
     decoder_capacity: ResidentDecoderCapacity,
     active_slots: u16,
     max_sessions: u16,
-    serve_batch: Option<ServeBatchSpec>,
 }
 
 impl SessionFootprintSpec {
@@ -161,13 +93,11 @@ impl SessionFootprintSpec {
         decoder_capacity: ResidentDecoderCapacity,
         active_slots: u16,
         max_sessions: u16,
-        serve_batch: Option<ServeBatchSpec>,
     ) -> Self {
         Self {
             decoder_capacity,
             active_slots,
             max_sessions,
-            serve_batch,
         }
     }
 
@@ -177,12 +107,6 @@ impl SessionFootprintSpec {
         }
         if self.active_slots > self.max_sessions {
             return Err(ResidentFootprintValidationError::ActiveSlotsExceedSessions);
-        }
-        if let Some(serve_batch) = self.serve_batch {
-            serve_batch.validate()?;
-            if serve_batch.max_sessions > self.max_sessions {
-                return Err(ResidentFootprintValidationError::ServeBatchExceedsSessions);
-            }
         }
         Ok(())
     }
@@ -333,7 +257,6 @@ pub(crate) struct ResidentSessionEnvelope {
     decoder_capacity: ResidentDecoderCapacity,
     active_slots: u16,
     max_sessions: u16,
-    serve_batch: Option<ServeBatchSpec>,
     deferred_dynamic_session: bool,
 }
 
@@ -342,13 +265,11 @@ impl ResidentSessionEnvelope {
         decoder_capacity: ResidentDecoderCapacity,
         active_slots: u16,
         max_sessions: u16,
-        serve_batch: Option<ServeBatchSpec>,
     ) -> Self {
         Self {
             decoder_capacity,
             active_slots,
             max_sessions,
-            serve_batch,
             deferred_dynamic_session: false,
         }
     }
@@ -365,10 +286,6 @@ impl ResidentSessionEnvelope {
         self.max_sessions
     }
 
-    pub(crate) const fn serve_batch(self) -> Option<ServeBatchSpec> {
-        self.serve_batch
-    }
-
     /// Envelope for Prepare/Load quoting. Request/session components are not
     /// reserved here; they stay JIT behind the prepared topology.
     pub(crate) const fn activation_prepare() -> Self {
@@ -376,7 +293,6 @@ impl ResidentSessionEnvelope {
             decoder_capacity: ResidentDecoderCapacity::None,
             active_slots: 1,
             max_sessions: 1,
-            serve_batch: None,
             deferred_dynamic_session: true,
         }
     }
@@ -395,20 +311,14 @@ impl ResidentSessionEnvelope {
             },
             active_slots: 1,
             max_sessions: 4,
-            serve_batch: Some(SERVE_BATCH),
             deferred_dynamic_session: false,
         }
     }
 
     fn validate(self) -> Result<(), ResidentTopologyError> {
-        SessionFootprintSpec::new(
-            self.decoder_capacity,
-            self.active_slots,
-            self.max_sessions,
-            self.serve_batch,
-        )
-        .validate()
-        .map_err(ResidentTopologyError::InvalidSessionEnvelope)
+        SessionFootprintSpec::new(self.decoder_capacity, self.active_slots, self.max_sessions)
+            .validate()
+            .map_err(ResidentTopologyError::InvalidSessionEnvelope)
     }
 }
 
@@ -537,9 +447,6 @@ fn validate_session_envelope_for_component(
         || envelope.active_slots != component.active_slots
         || envelope.max_sessions > component.max_sessions
     {
-        return Err(ResidentTopologyError::SessionEnvelopeMismatch);
-    }
-    if envelope.serve_batch != component.serve_batch {
         return Err(ResidentTopologyError::SessionEnvelopeMismatch);
     }
     Ok(())
@@ -701,14 +608,8 @@ pub(crate) enum ResidentFootprintValidationError {
     SelfDependency,
     ZeroCheckoutMaximum,
     SerializedCheckoutMustBeOne,
-    EmptyServeBatchVariants,
-    ZeroServeBatchWidth,
-    ZeroServeBatchSlots,
-    DuplicateServeBatchWidth,
-    VariantSlotsExceedActiveSlots,
     ZeroSessionLimit,
     ActiveSlotsExceedSessions,
-    ServeBatchExceedsSessions,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -733,12 +634,6 @@ const UNIFIED_AND_SPLIT: &[ResidentPlacementVariant] = &[
 const NO_DEPENDENCIES: &[&str] = &[];
 const MODEL_BINDING_DEPENDENCY: &[&str] = &["model-binding"];
 const EXECUTION_STATE_DEPENDENCY: &[&str] = &["execution-state"];
-const RETAINED_BATCH_VARIANTS: &[ServeBatchVariant] = &[
-    ServeBatchVariant::new(1, 4),
-    ServeBatchVariant::new(2, 2),
-    ServeBatchVariant::new(4, 1),
-];
-const SERVE_BATCH: ServeBatchSpec = ServeBatchSpec::new(RETAINED_BATCH_VARIANTS, 4, 4);
 const DECODER_SESSION: SessionFootprintSpec = SessionFootprintSpec::new(
     ResidentDecoderCapacity::TokenPositions {
         self_attention: 0,
@@ -746,10 +641,9 @@ const DECODER_SESSION: SessionFootprintSpec = SessionFootprintSpec::new(
     },
     1,
     4,
-    Some(SERVE_BATCH),
 );
 const STREAM_SESSION: SessionFootprintSpec =
-    SessionFootprintSpec::new(ResidentDecoderCapacity::None, 1, 1, None);
+    SessionFootprintSpec::new(ResidentDecoderCapacity::None, 1, 1);
 
 const MODEL_BINDING: ResidentComponentSpec = ResidentComponentSpec::new(
     "model-binding",
@@ -1288,18 +1182,14 @@ mod tests {
     }
 
     #[test]
-    fn batch_session_envelope_mismatch_fails_closed() {
+    fn session_envelope_mismatch_fails_closed() {
         let bad = ResidentSessionEnvelope::test_default();
         assert_eq!(
             validate_session_envelope_for_component(&bad, DECODER_SESSION),
             Err(ResidentTopologyError::SessionEnvelopeMismatch)
         );
-        let bad_capacity = ResidentSessionEnvelope::new(
-            ResidentDecoderCapacity::FrameCount { frames: 1 },
-            1,
-            4,
-            Some(SERVE_BATCH),
-        );
+        let bad_capacity =
+            ResidentSessionEnvelope::new(ResidentDecoderCapacity::FrameCount { frames: 1 }, 1, 4);
         assert_eq!(
             validate_session_envelope_for_component(&bad_capacity, DECODER_SESSION),
             Err(ResidentTopologyError::SessionEnvelopeMismatch)
@@ -1311,7 +1201,6 @@ mod tests {
             },
             2,
             4,
-            Some(SERVE_BATCH),
         );
         assert_eq!(
             validate_session_envelope_for_component(&bad_active_slots, DECODER_SESSION),
@@ -1320,7 +1209,7 @@ mod tests {
     }
 
     #[test]
-    fn facet_declares_alternatives_dependencies_and_serve_batch_shape() {
+    fn facet_declares_alternatives_dependencies_and_session_shape() {
         let footprint = cohere_footprint();
         assert!(footprint.validate().is_ok());
         let decoder = footprint
@@ -1340,22 +1229,19 @@ mod tests {
                 .contains(&ResidentRepresentation::DeviceCopiedBinding)
         );
         assert_eq!(decoder.placement_variants, UNIFIED_AND_SPLIT);
-        let serve_batch = decoder.session.expect("serve-batch session").serve_batch;
-        assert_eq!(
-            serve_batch.expect("serve-batch").retained_variants,
-            RETAINED_BATCH_VARIANTS
-        );
+        let session = decoder.session.expect("decoder session");
+        assert_eq!(session.active_slots, 1);
+        assert_eq!(session.max_sessions, 4);
     }
 
     #[test]
     fn session_and_checkout_validation_fails_closed() {
-        const INVALID_VARIANTS: &[ServeBatchVariant] = &[ServeBatchVariant::new(1, 1)];
         assert_eq!(
-            ServeBatchSpec::new(INVALID_VARIANTS, 2, 1).validate(),
+            SessionFootprintSpec::new(ResidentDecoderCapacity::None, 2, 1).validate(),
             Err(ResidentFootprintValidationError::ActiveSlotsExceedSessions)
         );
         assert_eq!(
-            ResidentSessionEnvelope::new(ResidentDecoderCapacity::None, 0, 1, None).validate(),
+            ResidentSessionEnvelope::new(ResidentDecoderCapacity::None, 0, 1).validate(),
             Err(ResidentTopologyError::InvalidSessionEnvelope(
                 ResidentFootprintValidationError::ZeroSessionLimit
             ))

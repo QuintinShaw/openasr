@@ -172,7 +172,7 @@ pub enum FailureCategory {
     UnsupportedCapability,
     /// The request was canceled by the caller at a slice boundary.
     Canceled,
-    /// A transient, retryable condition (e.g. serve-batch decode busy).
+    /// A transient, retryable condition.
     Transient,
     /// Any other fail-closed decode/dispatch error not covered above.
     Decode,

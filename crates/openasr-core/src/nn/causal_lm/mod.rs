@@ -56,7 +56,6 @@ pub(crate) use plan::{
     QwenPreparedDecoderGraphCompileRequest, QwenWholeDecoderPlan,
     add_qwen_decoder_prepared_runtime_quote, quoted_qwen_decoder_system_memory_bytes,
 };
-pub(crate) use prefill::even_prefill_chunk_len;
 pub(crate) use prompt::{
     LlmDecodePrompt, LlmPromptEmbeddingError, LlmPromptEmbeddings, LlmPromptTokenInput,
     build_qwen3_prompt_embeddings_with_audio_positions,

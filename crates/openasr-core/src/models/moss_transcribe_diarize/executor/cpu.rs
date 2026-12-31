@@ -173,11 +173,7 @@ impl Cache {
         let runtime = request.resolved_runtime;
         let backend = runtime.backend();
         let p = request.runtime_source_preflight();
-        let options = &request.request_options;
-        if backend != GgmlCpuGraphBackend::Cpu
-            || options.serve_batch.enabled()
-            || selection_evidence_requested()
-        {
+        if backend != GgmlCpuGraphBackend::Cpu || selection_evidence_requested() {
             return Ok(None);
         }
         let enc = moss_td_encoder_graph_config(backend);

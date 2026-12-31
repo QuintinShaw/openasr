@@ -1101,12 +1101,7 @@ fn request_key_components(ty: &syn::Type) -> BTreeSet<String> {
 
 #[test]
 fn resident_key_check_ignores_legal_components_and_visits_nested_request_types() {
-    let legal = syn::parse_quote!((
-        PackContentKey,
-        Option<BackendIdentity>,
-        OutputPlan,
-        BackendCapacityClass
-    ));
+    let legal = syn::parse_quote!((PackContentKey, Option<BackendIdentity>, OutputPlan,));
     assert!(request_key_components(&legal).is_empty());
     let illegal = syn::parse_quote!((PackContentKey, Option<RequestCapacity>, [u8; MAX_POSITIONS]));
     assert_eq!(
@@ -1194,7 +1189,6 @@ fn families_without_output_plan_keys_keep_plan_invariant_topology() {
     for relative in [
         "whisper/ggml_executor.rs",
         "whisper/ggml_decoder_graph.rs",
-        "whisper/batched_decode.rs",
         "dolphin/executor.rs",
         "parakeet_tdt/executor.rs",
         "nemotron_streaming/executor.rs",

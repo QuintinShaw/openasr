@@ -96,7 +96,6 @@ fn session_eligible(request: &GgmlAsrExecutionViewRequest) -> bool {
     let backend = runtime.backend();
     let options = &request.request_options;
     backend == GgmlCpuGraphBackend::Cpu
-        && !options.serve_batch.enabled()
         && options.prompt.is_none()
         && options.prompt_token_ids.is_none()
         && !selection_evidence_requested()

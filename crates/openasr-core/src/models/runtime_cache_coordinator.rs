@@ -1,30 +1,14 @@
 //! Pack content identity for service-owned runtime caches.
 //!
-//! This module used to also coordinate a single process-wide "build
-//! generation" shared by serve-batch engine keys, prepared-runtime caches,
-//! and process pools. That counter was an audited bug: baking a generation
-//! into a content-addressed cache key means one bump (idle unload, a
-//! serve-batch owner shutdown, or a pack install/replace anywhere in the
-//! process) invalidates *every* resident content identity at once, not just
-//! the one that actually changed. Content ids already change when pack bytes
-//! change, so nothing needed that counter for correctness -- the callers that
-//! used to bump it now either rely on their own explicit registry/cache
-//! `clear()` (idle unload, serve-batch owner shutdown) or on the new content
-//! id naturally missing (pack install/replace). See `pull.rs`'s post-install
-//! handling and each family's `unload_idle_state`. Mutable ggml runtimes are
-//! now service-owned actors, so unload reaches their owners directly and no
-//! process-wide lazy-eviction clock remains.
+//! Do not add a process-wide generation to the content key: an idle unload
+//! must not invalidate unrelated models. Owners evict their own runtimes, and
+//! replacing pack bytes naturally changes the content identity.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(test)]
+use std::path::PathBuf;
 
 use crate::ggml_runtime::{StrongFileIdentity, resolve_content_id, unreadable_content_id};
-
-/// Canonicalizes a runtime source path for APIs that still require a load
-/// location. Cache identity never comes from this path; it comes from the
-/// already-open source's content id via [`PackContentKey`].
-pub(crate) fn canonical_runtime_cache_path(path: &Path) -> PathBuf {
-    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
-}
 
 /// Formats a content id from a lowercase hex sha256 digest.
 pub fn content_id_from_sha256_hex(sha256_hex: &str) -> String {

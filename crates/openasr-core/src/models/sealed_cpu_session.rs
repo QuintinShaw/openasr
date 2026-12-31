@@ -194,7 +194,6 @@ impl<F: CpuSessionLabels, R: 'static> SealedCpuCache<F, R> {
         ) -> Result<T, String>,
     ) -> Result<Option<T>, String> {
         if request.resolved_runtime.backend() != GgmlCpuGraphBackend::Cpu
-            || request.request_options.serve_batch.enabled()
             || selection_evidence_requested()
         {
             return Ok(None);

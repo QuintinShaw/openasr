@@ -4,9 +4,8 @@
 //! phrase bias (pure autoregressive attention decode). The executor fails
 //! closed with typed errors on a bad pack and never fabricates a transcript.
 //!
-//! Each call here encodes/decodes exactly one audio window ("single-segment"
-//! in that sense -- there is no internal multi-slice batching, unlike
-//! cohere's `batched_decode`). Long-file transcription is NOT single-shot,
+//! Each call here encodes and decodes exactly one audio window. Long-file
+//! transcription is NOT single-shot,
 //! though: the architecture-agnostic longform slicer in
 //! `api::backend::native_transcribe` calls this executor once per slice for
 //! every builtin family, firered-aed included, with each window pre-capped to

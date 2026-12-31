@@ -10,10 +10,8 @@
 //! has selected the request backend. Family graph configuration may tune
 //! scheduling and threading, but it must not replace that resolved backend.
 //!
-//! Note this is narrower than it may read: firered-aed's own executor never
-//! batches *multiple* longform slices into one graph call the way cohere's
-//! `batched_decode` can (each call here still encodes/decodes exactly one
-//! window -- see `executor.rs` module docs), so there is no
+//! Each call encodes and decodes exactly one window (see `executor.rs`), so
+//! there is no
 //! `prefer_cpu_backend` request-level override to thread through here. That
 //! is NOT the same claim as "firered-aed has no longform support" (issue
 //! #158's actual bug, and easy to misread this comment as): the *outer*

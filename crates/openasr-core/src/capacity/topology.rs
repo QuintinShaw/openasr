@@ -49,8 +49,7 @@ impl InvocationEnvelope {
     }
 
     /// Declare sequence concurrency only when this semantic state owner owns
-    /// all sequences. Per-job serve-batch plans intentionally use [`Self::new`];
-    /// the shared native batch arena quotes its explicit sequence dimension.
+    /// all sequences. Independent requests each plan their own state.
     pub(crate) fn new_with_sequences(
         sample_rate_hz: NonZeroU32,
         max_samples: usize,

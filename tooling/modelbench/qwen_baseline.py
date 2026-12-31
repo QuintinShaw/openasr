@@ -75,8 +75,6 @@ def run_cell(case, binary, packs, output, mode, processes):
     env["OPENASR_GGML_BACKEND"] = device
     if scenario == "align":
         env["OPENASR_FORCED_ALIGNER_PACK"] = packs["aligner"]["path"]
-    if mode == "evidence":
-        env["OPENASR_SERVE_BATCH_TRACE"] = "1"
     runs = []
     for index in range(processes):
         with tempfile.TemporaryDirectory(prefix="openasr-qwen-baseline-") as home:
@@ -128,8 +126,6 @@ def run_cell(case, binary, packs, output, mode, processes):
         gaps.add("no word confidence observed")
     if scenario == "sliced" and any((r["outcome"].get("result", {}).get("chunks") or 0) < 2 for r in requests):
         gaps.add("multiple slices not observed")
-    if width > 1:
-        gaps.add("submitted width is not proof of device batch width; inspect lifecycle and stderr")
     return {"case": case, "summary": summary, "gaps": sorted(gaps), "runs": runs}
 
 

@@ -467,14 +467,7 @@ pub struct NativeAsrOfflineRequest {
     /// [`crate::TranscriptionRequest::execution_context`], which this carries
     /// through to via `native_offline_request_to_transcription_request`.
     pub execution_context: Arc<crate::RequestExecutionContext>,
-    /// The operator's per-model native-session admission width (the server's
-    /// `--max-native-sessions-per-model`), carried through to
-    /// [`crate::TranscriptionRequest::serve_batch_max_native_sessions`] via
-    /// `native_offline_request_to_transcription_request` so the concurrent
-    /// serve-batch decode policy survives this offline round-trip. Without it
-    /// the rebuilt request defaults to `None`, `native_transcribe` reads a
-    /// serial width of 1, and serve-batch never engages on the server path.
-    /// `None` leaves the consumer at its serial default.
+    /// Legacy field retained in public request conversions. It no longer affects execution.
     pub serve_batch_max_native_sessions: Option<usize>,
     /// Optional public execution target, including a physical GPU id. When
     /// set, native transcribe uses this instead of the coarse hardware target
@@ -560,9 +553,7 @@ impl NativeAsrOfflineRequest {
         self
     }
 
-    /// Carries the server's per-model native-session admission width so the
-    /// serve-batch concurrent-decode policy survives the offline round-trip --
-    /// see the field's doc comment.
+    /// Sets the legacy field retained in public request conversions.
     pub fn with_serve_batch_max_native_sessions(
         mut self,
         max_native_sessions: Option<usize>,

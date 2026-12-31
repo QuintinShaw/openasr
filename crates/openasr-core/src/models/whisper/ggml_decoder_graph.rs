@@ -23,8 +23,8 @@ use crate::nn::attn::{
     reshape_projection_to_attention_heads,
 };
 use crate::nn::decoder::{
-    Seq2SeqReusableDecodeGraph, build_fixed_kv_attention_mask_bits_for_query_rows,
-    build_fixed_kv_attention_mask_bits_for_sequences, seq2seq_indexed_layer_stack,
+    Seq2SeqReusableDecodeGraph, build_fixed_kv_attention_mask_bits_for_sequences,
+    seq2seq_indexed_layer_stack,
 };
 use crate::nn::half::f32_to_f16_bits;
 
@@ -793,13 +793,6 @@ pub(crate) struct WhisperDecoderGraphExecutionOutput {
     pub compute_evidence: Option<GgmlSelectionEvidenceRef>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) struct WhisperDecoderBatchedStepOutput {
-    pub logits: Vec<f32>,
-    pub vocab_size: usize,
-    pub n_seq: usize,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct WhisperDecoderGraphExecutionConfig {
     pub attention_heads: usize,
@@ -1549,7 +1542,7 @@ impl WhisperDecoderPersistentWeightCache {
         )
     }
 
-    pub(crate) fn build_static_stage_with_n_seq(
+    fn build_static_stage_with_n_seq(
         runner: &mut GgmlCpuGraphRunner,
         plan: &WhisperDecoderGraphPlan,
         source: &dyn WhisperDecoderTensorSource,
@@ -1565,27 +1558,6 @@ impl WhisperDecoderPersistentWeightCache {
             tensor_cache,
             self_kv_max_positions,
             RuntimeWeightSource::Verified(runtime_preflight),
-            n_seq,
-            false,
-        )
-    }
-
-    #[cfg(test)]
-    pub(crate) fn build_static_stage_with_n_seq_synthetic(
-        runner: &mut GgmlCpuGraphRunner,
-        plan: &WhisperDecoderGraphPlan,
-        source: &dyn WhisperDecoderTensorSource,
-        tensor_cache: &mut WhisperDecoderExecutionTensorCache,
-        self_kv_max_positions: usize,
-        n_seq: usize,
-    ) -> Result<Self, WhisperDecoderGraphExecutionError> {
-        Self::build_static_stage_with_n_seq_impl(
-            runner,
-            plan,
-            source,
-            tensor_cache,
-            self_kv_max_positions,
-            RuntimeWeightSource::Synthetic,
             n_seq,
             false,
         )
@@ -2131,7 +2103,7 @@ impl WhisperDecoderPersistentWeightCache {
         )
     }
 
-    pub(crate) fn populate_cross_attention_stage_slot(
+    fn populate_cross_attention_stage_slot(
         &self,
         runner: &mut GgmlCpuGraphRunner,
         plan: &WhisperDecoderGraphPlan,
@@ -2872,379 +2844,6 @@ pub(crate) fn run_whisper_decoder_reused_incremental_step_ggml_v0(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn run_whisper_decoder_reused_batched_incremental_step_ggml_v0(
-    reuse: &mut Option<Seq2SeqReusableDecodeGraph>,
-    runner: &mut GgmlCpuGraphRunner,
-    persistent_weights: &WhisperDecoderPersistentWeightCache,
-    plan: &WhisperDecoderGraphPlan,
-    token_ids: &[u32],
-    positions: &[usize],
-    total_tokens_by_sequence: &[usize],
-    source: &dyn WhisperDecoderTensorSource,
-    config: WhisperDecoderGraphExecutionConfig,
-    tensor_cache: &mut WhisperDecoderExecutionTensorCache,
-) -> Result<WhisperDecoderBatchedStepOutput, WhisperDecoderGraphExecutionError> {
-    let graph_total_start = Instant::now();
-    validate_decoder_execution_config(plan, config)?;
-    if runner.uses_scheduler() {
-        return Err(WhisperDecoderGraphExecutionError::InvalidInput {
-            reason: "whisper batched reusable decode graph requires scheduler-off execution"
-                .to_string(),
-        });
-    }
-    if config.collect_cross_attention {
-        return Err(WhisperDecoderGraphExecutionError::InvalidInput {
-            reason:
-                "whisper batched reusable decode graph does not collect cross-attention outputs"
-                    .to_string(),
-        });
-    }
-    let n_seq = token_ids.len();
-    if n_seq <= 1 {
-        return Err(WhisperDecoderGraphExecutionError::InvalidInput {
-            reason: "whisper batched reusable decode graph requires at least two sequences"
-                .to_string(),
-        });
-    }
-    if positions.len() != n_seq || total_tokens_by_sequence.len() != n_seq {
-        return Err(WhisperDecoderGraphExecutionError::InvalidInput {
-            reason: format!(
-                "whisper batched decode shape mismatch: tokens={} positions={} totals={}",
-                token_ids.len(),
-                positions.len(),
-                total_tokens_by_sequence.len()
-            ),
-        });
-    }
-    if !persistent_weights.supports_cross_attention_for_plan(plan) {
-        return Err(WhisperDecoderGraphExecutionError::InvalidInput {
-            reason: "whisper batched reusable decode graph requires resident cross-attention cache"
-                .to_string(),
-        });
-    }
-
-    let self_cache = persistent_weights.self_attention_cache();
-    let max_positions = self_cache.max_positions;
-    if self_cache.n_seq != n_seq {
-        return Err(WhisperDecoderGraphExecutionError::InvalidInput {
-            reason: format!(
-                "whisper batched self-KV cache n_seq mismatch: cache={} batch={n_seq}",
-                self_cache.n_seq
-            ),
-        });
-    }
-    if persistent_weights
-        .cross_attention
-        .iter()
-        .any(|cache| cache.n_seq != n_seq)
-    {
-        return Err(WhisperDecoderGraphExecutionError::InvalidInput {
-            reason: "whisper batched cross-attention cache n_seq mismatch".to_string(),
-        });
-    }
-    if positions.iter().any(|&position| position >= max_positions) {
-        return Err(WhisperDecoderGraphExecutionError::InvalidInput {
-            reason: format!("whisper batched positions must be < {max_positions}"),
-        });
-    }
-    if total_tokens_by_sequence
-        .iter()
-        .any(|&total_tokens| total_tokens == 0 || total_tokens > max_positions)
-    {
-        return Err(WhisperDecoderGraphExecutionError::InvalidInput {
-            reason: format!("whisper batched total token count must be in 1..={max_positions}"),
-        });
-    }
-    if positions
-        .iter()
-        .zip(total_tokens_by_sequence.iter())
-        .any(|(&position, &total_tokens)| position >= total_tokens)
-    {
-        return Err(WhisperDecoderGraphExecutionError::InvalidInput {
-            reason: "whisper batched positions must be visible in the fixed KV mask".to_string(),
-        });
-    }
-    if positions
-        .iter()
-        .any(|&position| position >= plan.position_embedding.vocab_size)
-    {
-        return Err(WhisperDecoderGraphExecutionError::InvalidInput {
-            reason: "whisper batched position id exceeds position embedding size".to_string(),
-        });
-    }
-    if token_ids.iter().any(|token| {
-        usize::try_from(*token)
-            .ok()
-            .map(|token| token >= plan.output_projection.vocab_size)
-            .unwrap_or(true)
-    }) {
-        return Err(WhisperDecoderGraphExecutionError::InvalidInput {
-            reason: "whisper batched token ids contain out-of-vocabulary token".to_string(),
-        });
-    }
-
-    let (reuse, graph_build_ms) =
-        prepare_reusable_decoder_graph(reuse, max_positions, n_seq, || {
-            build_whisper_decoder_reusable_incremental_graph_with_n_seq(
-                runner,
-                persistent_weights,
-                plan,
-                source,
-                config,
-                tensor_cache,
-                max_positions,
-                n_seq,
-            )
-        })?;
-    let token_ids = token_ids
-        .iter()
-        .copied()
-        .map(decoder_token_i32)
-        .collect::<Result<Vec<_>, _>>()?;
-    let positions = positions
-        .iter()
-        .copied()
-        .map(decoder_position_i32)
-        .collect::<Result<Vec<_>, _>>()?;
-    execute_reusable_decoder_graph(
-        reuse,
-        &token_ids,
-        &positions,
-        total_tokens_by_sequence,
-        plan.output_projection.vocab_size,
-        graph_build_ms,
-        graph_total_start,
-        |logits, _| {
-            Ok(WhisperDecoderBatchedStepOutput {
-                logits,
-                vocab_size: plan.output_projection.vocab_size,
-                n_seq,
-            })
-        },
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn run_whisper_decoder_batched_prefill_step_ggml_v0(
-    runner: &mut GgmlCpuGraphRunner,
-    persistent_weights: &WhisperDecoderPersistentWeightCache,
-    plan: &WhisperDecoderGraphPlan,
-    prompt_tokens: &[u32],
-    source: &dyn WhisperDecoderTensorSource,
-    config: WhisperDecoderGraphExecutionConfig,
-    tensor_cache: &mut WhisperDecoderExecutionTensorCache,
-) -> Result<WhisperDecoderBatchedStepOutput, WhisperDecoderGraphExecutionError> {
-    let graph_total_start = Instant::now();
-    validate_decoder_execution_config(plan, config)?;
-    if runner.uses_scheduler() {
-        return Err(WhisperDecoderGraphExecutionError::InvalidInput {
-            reason: "whisper batched prefill requires scheduler-off execution".to_string(),
-        });
-    }
-    if config.collect_cross_attention {
-        return Err(WhisperDecoderGraphExecutionError::InvalidInput {
-            reason: "whisper batched prefill does not collect cross-attention outputs".to_string(),
-        });
-    }
-    validate_decoder_tokens(plan, "decoder_batched_prefill_token", prompt_tokens, 0)?;
-    if !persistent_weights.supports_cross_attention_for_plan(plan) {
-        return Err(WhisperDecoderGraphExecutionError::InvalidInput {
-            reason: "whisper batched prefill requires resident cross-attention cache".to_string(),
-        });
-    }
-
-    let self_cache = persistent_weights.self_attention_cache();
-    let max_positions = self_cache.max_positions;
-    let n_seq = self_cache.n_seq;
-    let token_count = prompt_tokens.len();
-    if n_seq <= 1 {
-        return Err(WhisperDecoderGraphExecutionError::InvalidInput {
-            reason: "whisper batched prefill requires at least two sequences".to_string(),
-        });
-    }
-    if token_count > max_positions {
-        return Err(WhisperDecoderGraphExecutionError::InvalidInput {
-            reason: format!(
-                "whisper batched prefill token_count {token_count} exceeds KV cache size {max_positions}"
-            ),
-        });
-    }
-    if persistent_weights
-        .cross_attention
-        .iter()
-        .any(|cache| cache.n_seq != n_seq)
-    {
-        return Err(WhisperDecoderGraphExecutionError::InvalidInput {
-            reason: "whisper batched prefill cross-attention cache n_seq mismatch".to_string(),
-        });
-    }
-
-    let output_tokens = token_count.checked_mul(n_seq).ok_or_else(|| {
-        WhisperDecoderGraphExecutionError::InvalidInput {
-            reason: "whisper batched prefill token shape overflows usize".to_string(),
-        }
-    })?;
-    let mut token_ids = Vec::with_capacity(output_tokens);
-    let mut positions = Vec::with_capacity(output_tokens);
-    let mut row_indices_usize = Vec::with_capacity(output_tokens);
-    for _ in 0..n_seq {
-        for (position, &token_id) in prompt_tokens.iter().enumerate() {
-            token_ids.push(decoder_token_i32(token_id)?);
-            positions.push(decoder_position_i32(position)?);
-            row_indices_usize.push(position);
-        }
-    }
-
-    let hidden = plan.input_shape.hidden_size;
-    let graph_build_start = Instant::now();
-    let mut graph = runner.start_graph();
-    let mut uploads = Vec::new();
-    let token_ids_tensor = graph
-        .new_tensor_1d_i32(output_tokens, "whisper_prefill_token")
-        .map_err(|error| {
-            map_decoder_execute_graph_error("ggml_new_tensor_1d(prefill_token)", error)
-        })?;
-    let positions_tensor = graph
-        .new_tensor_1d_i32(output_tokens, "whisper_prefill_position")
-        .map_err(|error| {
-            map_decoder_execute_graph_error("ggml_new_tensor_1d(prefill_position)", error)
-        })?;
-    let row_index_tensor = graph
-        .new_tensor_4d_i32(token_count, 1, n_seq, 1, "whisper_prefill_row")
-        .map_err(|error| {
-            map_decoder_execute_graph_error("ggml_new_tensor_4d(prefill_row)", error)
-        })?;
-    let attention_mask = graph
-        .new_tensor_4d_f16(
-            max_positions,
-            token_count,
-            1,
-            n_seq,
-            "whisper_prefill_self_mask",
-        )
-        .map_err(|error| {
-            map_decoder_execute_graph_error("ggml_new_tensor_4d(prefill_mask)", error)
-        })?;
-    graph
-        .set_input(token_ids_tensor)
-        .map_err(|error| map_decoder_execute_graph_error("ggml_set_input(prefill_token)", error))?;
-    graph.set_input(positions_tensor).map_err(|error| {
-        map_decoder_execute_graph_error("ggml_set_input(prefill_position)", error)
-    })?;
-    graph
-        .set_input(row_index_tensor)
-        .map_err(|error| map_decoder_execute_graph_error("ggml_set_input(prefill_row)", error))?;
-    graph
-        .set_input(attention_mask)
-        .map_err(|error| map_decoder_execute_graph_error("ggml_set_input(prefill_mask)", error))?;
-
-    let token_state = graph
-        .get_rows(persistent_weights.token_embedding(), token_ids_tensor)
-        .map_err(|error| map_decoder_execute_graph_error("ggml_get_rows(prefill_token)", error))?;
-    let position_state = graph
-        .get_rows(persistent_weights.position_embedding(), positions_tensor)
-        .map_err(|error| {
-            map_decoder_execute_graph_error("ggml_get_rows(prefill_position)", error)
-        })?;
-    let state = graph
-        .add(token_state, position_state)
-        .map_err(|error| map_decoder_execute_graph_error("ggml_add(prefill_embedding)", error))?;
-    let (logits, _) = build_decoder_logits(
-        &mut graph,
-        &mut uploads,
-        tensor_cache,
-        persistent_weights,
-        &WhisperDecoderSelfKvCacheState::new(),
-        source,
-        plan,
-        config,
-        state,
-        token_count,
-        n_seq,
-        0,
-        Some(max_positions),
-        Some(attention_mask),
-        Some(row_index_tensor),
-        |_, _| Ok(None),
-        |graph, state| view_batched_last_token_state(graph, state, hidden, token_count, n_seq),
-    )?;
-    graph.set_output(logits).map_err(|error| {
-        map_decoder_execute_graph_error("ggml_set_output(prefill_logits)", error)
-    })?;
-    let graph_build_ms = graph_build_start.elapsed().as_millis();
-
-    graph
-        .set_i32_slice(token_ids_tensor, &token_ids, "whisper_prefill_token")
-        .map_err(|error| {
-            map_decoder_execute_graph_error("ggml_set_i32_slice(prefill_token)", error)
-        })?;
-    graph
-        .set_i32_slice(positions_tensor, &positions, "whisper_prefill_position")
-        .map_err(|error| {
-            map_decoder_execute_graph_error("ggml_set_i32_slice(prefill_position)", error)
-        })?;
-    graph
-        .set_i32_slice(row_index_tensor, &positions, "whisper_prefill_row")
-        .map_err(|error| {
-            map_decoder_execute_graph_error("ggml_set_i32_slice(prefill_row)", error)
-        })?;
-    let mask_bits = build_fixed_kv_attention_mask_bits_for_query_rows(
-        max_positions,
-        token_count,
-        n_seq,
-        &row_indices_usize,
-    )
-    .map_err(|error| map_decoder_execute_graph_error("whisper_prefill_self_mask", error))?;
-    graph
-        .set_f16_bits_slice(attention_mask, &mask_bits, "whisper_prefill_self_mask")
-        .map_err(|error| {
-            map_decoder_execute_graph_error("ggml_set_f16_bits_slice(prefill_mask)", error)
-        })?;
-
-    let upload_start = Instant::now();
-    let upload_count = uploads.len();
-    let upload_bytes: usize = uploads.iter().map(|(_, values, _)| values.byte_len()).sum();
-    upload_decoder_graph(
-        &mut graph,
-        &[logits],
-        uploads,
-        "ggml_backend_sched_alloc_graph(prefill_logits)",
-        Some("decoder_prefill_static"),
-    )?;
-    let upload_ms = upload_start.elapsed().as_millis();
-
-    let (logits, _, compute_ms) = compute_decoder_logits(
-        &mut graph,
-        logits,
-        plan.output_projection.vocab_size,
-        n_seq,
-        "batched prefill",
-        "whisper batched prefill logits shape overflows usize",
-    )?;
-
-    emit_decoder_graph_detail_trace(
-        "decoder_batched_prefill",
-        token_count,
-        upload_count + 4,
-        upload_bytes
-            + (token_ids.len() * std::mem::size_of::<i32>())
-            + (2 * positions.len() * std::mem::size_of::<i32>())
-            + (mask_bits.len() * std::mem::size_of::<u16>()),
-        0,
-        graph_build_ms,
-        upload_ms,
-        compute_ms,
-        graph_total_start.elapsed().as_millis(),
-    );
-
-    Ok(WhisperDecoderBatchedStepOutput {
-        logits,
-        vocab_size: plan.output_projection.vocab_size,
-        n_seq,
-    })
-}
-
-#[allow(clippy::too_many_arguments)]
 fn build_whisper_decoder_reusable_incremental_graph_with_n_seq(
     runner: &mut GgmlCpuGraphRunner,
     persistent_weights: &WhisperDecoderPersistentWeightCache,
@@ -3422,7 +3021,6 @@ fn execute_reusable_decoder_graph<T>(
     ) -> Result<T, WhisperDecoderGraphExecutionError>,
 ) -> Result<T, WhisperDecoderGraphExecutionError> {
     let n_seq = reuse.n_seq;
-    let batched = n_seq > 1;
     let token_tensor = reuse.token_id;
     let row_index = reuse.row_index;
     let position_tensor = reuse.position;
@@ -3431,39 +3029,18 @@ fn execute_reusable_decoder_graph<T>(
     let max_positions = reuse.max_positions;
     let upload_start = Instant::now();
     let graph = reuse.builder();
-    let (token, row, position, mask) = if batched {
+    let (token, row, position, mask) = (
+        ("whisper_reuse_token", "ggml_set_i32_slice(reuse_token)"),
+        ("whisper_reuse_row", "ggml_set_i32_slice(reuse_row)"),
         (
-            (
-                "whisper_reuse_batch_token",
-                "ggml_set_i32_slice(reuse_batch_token)",
-            ),
-            (
-                "whisper_reuse_batch_row",
-                "ggml_set_i32_slice(reuse_batch_row)",
-            ),
-            (
-                "whisper_reuse_batch_position",
-                "ggml_set_i32_slice(reuse_batch_position)",
-            ),
-            (
-                "whisper_reuse_batch_self_mask",
-                "ggml_set_f16_bits_slice(reuse_batch_mask)",
-            ),
-        )
-    } else {
+            "whisper_reuse_position",
+            "ggml_set_i32_slice(reuse_position)",
+        ),
         (
-            ("whisper_reuse_token", "ggml_set_i32_slice(reuse_token)"),
-            ("whisper_reuse_row", "ggml_set_i32_slice(reuse_row)"),
-            (
-                "whisper_reuse_position",
-                "ggml_set_i32_slice(reuse_position)",
-            ),
-            (
-                "whisper_reuse_self_mask",
-                "ggml_set_f16_bits_slice(reuse_mask)",
-            ),
-        )
-    };
+            "whisper_reuse_self_mask",
+            "ggml_set_f16_bits_slice(reuse_mask)",
+        ),
+    );
     for (tensor, values, (label, primitive)) in [
         (token_tensor, token_ids, token),
         (row_index, positions, row),
@@ -3480,26 +3057,17 @@ fn execute_reusable_decoder_graph<T>(
         .set_f16_bits_slice(attention_mask, &mask_bits, mask_label)
         .map_err(|error| map_decoder_execute_graph_error(mask_primitive, error))?;
     let upload_ms = upload_start.elapsed().as_millis();
-    let context = if batched {
-        "batched reusable"
-    } else {
-        "reusable"
-    };
     let (logits, evidence, compute_ms) = compute_decoder_logits(
         graph,
         logits_tensor,
         vocab_size,
         n_seq,
-        context,
-        "whisper batched logits shape overflows usize",
+        "reusable",
+        "whisper reusable logits shape overflows usize",
     )?;
     let output = finish(logits, evidence)?;
     emit_decoder_graph_detail_trace(
-        if batched {
-            "decoder_reuse_batch"
-        } else {
-            "decoder_reuse_token"
-        },
+        "decoder_reuse_token",
         n_seq,
         4,
         (3 * n_seq * std::mem::size_of::<i32>()) + (mask_bits.len() * std::mem::size_of::<u16>()),
@@ -3914,43 +3482,6 @@ fn view_last_token_state<'a>(
     graph
         .view_2d(contiguous_state, hidden, 1, row_stride, offset)
         .map_err(|error| map_decoder_execute_graph_error("ggml_view_2d(last_token_state)", error))
-}
-
-fn view_batched_last_token_state<'a>(
-    graph: &mut GgmlCpuGraphBuilder<'a>,
-    state: GgmlCpuTensor<'a>,
-    hidden: usize,
-    token_count: usize,
-    n_seq: usize,
-) -> Result<GgmlCpuTensor<'a>, WhisperDecoderGraphExecutionError> {
-    if token_count == 0 || n_seq == 0 {
-        return Err(WhisperDecoderGraphExecutionError::InvalidInput {
-            reason: "batched last-token state requires positive token_count and n_seq".to_string(),
-        });
-    }
-    if n_seq == 1 {
-        return view_last_token_state(graph, state, hidden, token_count);
-    }
-    let contiguous_state = graph
-        .cont(state)
-        .map_err(|error| map_decoder_execute_graph_error("ggml_cont(batched_last_token)", error))?;
-    let element_size = std::mem::size_of::<f32>();
-    let column_stride = hidden
-        .checked_mul(token_count)
-        .and_then(|value| value.checked_mul(element_size))
-        .ok_or_else(|| WhisperDecoderGraphExecutionError::InvalidInput {
-            reason: "batched last-token state column stride overflows usize".to_string(),
-        })?;
-    let offset = token_count
-        .checked_sub(1)
-        .and_then(|index| index.checked_mul(hidden))
-        .and_then(|value| value.checked_mul(element_size))
-        .ok_or_else(|| WhisperDecoderGraphExecutionError::InvalidInput {
-            reason: "batched last-token state offset overflows usize".to_string(),
-        })?;
-    graph
-        .view_2d(contiguous_state, hidden, n_seq, column_stride, offset)
-        .map_err(|error| map_decoder_execute_graph_error("ggml_view_2d(batched_last_token)", error))
 }
 
 fn merge_attention_context_with_n_seq<'a>(
@@ -5709,7 +5240,7 @@ fn map_decoder_execute_graph_error(
 mod tests {
     use std::{cell::RefCell, collections::BTreeMap};
 
-    use crate::ggml_runtime::{GgmlCpuGraphConfig, GgmlCpuGraphRunner};
+    use crate::ggml_runtime::GgmlCpuGraphRunner;
 
     use super::*;
 
@@ -5964,82 +5495,6 @@ mod tests {
             0.044648215,
         ],
     ];
-    const SERIAL_PREFILL_LOGITS: [[f32; 16]; 2] = [
-        [
-            0.04471401,
-            0.0447176,
-            0.044648197,
-            -0.12863137,
-            0.044703245,
-            0.044676866,
-            -0.18976769,
-            0.04469724,
-            0.04475829,
-            -0.12867232,
-            0.044720605,
-            0.044758298,
-            0.044676896,
-            0.04471401,
-            0.0447176,
-            0.044648197,
-        ],
-        [
-            0.04471058,
-            0.04471422,
-            0.044644564,
-            -0.12838446,
-            0.044699706,
-            0.044673543,
-            -0.19021074,
-            0.04469388,
-            0.04475486,
-            -0.12844168,
-            0.044717122,
-            0.044754867,
-            0.044673588,
-            0.04471058,
-            0.04471422,
-            0.044644564,
-        ],
-    ];
-    const SERIAL_FOLLOWUP_LOGITS: [[f32; 16]; 2] = [
-        [
-            -0.0026141955,
-            -0.0025759656,
-            -0.002630787,
-            0.1494145,
-            -0.0026212158,
-            -0.002647981,
-            -0.04335762,
-            -0.0026119687,
-            -0.0026116595,
-            -0.079983816,
-            -0.0026075067,
-            -0.0026116576,
-            -0.0025402866,
-            -0.0026141955,
-            -0.0025759656,
-            -0.002630787,
-        ],
-        [
-            -0.012718687,
-            -0.01268274,
-            -0.012719827,
-            0.17308994,
-            -0.012723099,
-            -0.012742532,
-            0.001179113,
-            -0.012712639,
-            -0.012726365,
-            -0.047163796,
-            -0.012713827,
-            -0.012726365,
-            -0.012639113,
-            -0.012718687,
-            -0.01268274,
-            -0.012719827,
-        ],
-    ];
 
     fn run_synthetic_prefix(
         plan: &WhisperDecoderGraphPlan,
@@ -6127,261 +5582,6 @@ mod tests {
             assert!(frame_probs.iter().all(|value| value.is_finite()));
             let sum = frame_probs.iter().sum::<f32>();
             assert!((sum - 1.0).abs() < 1.0e-4, "sum={sum}");
-        }
-    }
-
-    #[test]
-    fn batched_reused_incremental_logits_match_serial_slots() {
-        let plan = tiny_decoder_plan();
-        let source = MockTensorSource::from_plan(&plan);
-        let config = WhisperDecoderGraphExecutionConfig {
-            attention_heads: 2,
-            use_self_flash_attention: false,
-            use_cross_flash_attention: false,
-            collect_cross_attention: false,
-            layer_norm_epsilon: 1.0e-5,
-        };
-        let encoders = [
-            vec![
-                0.1, 0.2, 0.3, 0.4, //
-                0.5, 0.6, 0.7, 0.8,
-            ],
-            vec![
-                0.8, 0.7, 0.6, 0.5, //
-                0.4, 0.3, 0.2, 0.1,
-            ],
-        ];
-        let token_ids = [1_u32, 2_u32];
-        let positions = [0_usize, 0_usize];
-        let total_tokens = [1_usize, 1_usize];
-
-        let serial_logits = token_ids
-            .iter()
-            .enumerate()
-            .map(|(slot, &token_id)| {
-                let mut runner =
-                    GgmlCpuGraphRunner::new(GgmlCpuGraphConfig::conservative_default())
-                        .expect("serial runner should initialize");
-                let mut tensor_cache = WhisperDecoderExecutionTensorCache::default();
-                let persistent = WhisperDecoderPersistentWeightCache::build_static_stage_synthetic(
-                    &mut runner,
-                    &plan,
-                    &source,
-                    &mut tensor_cache,
-                    plan.position_embedding.vocab_size,
-                )
-                .expect("serial persistent cache should build");
-                persistent
-                    .populate_cross_attention_stage(
-                        &mut runner,
-                        &plan,
-                        &encoders[slot],
-                        WhisperDecoderHiddenStateLayout::SequenceHidden,
-                    )
-                    .expect("serial cross-cache should populate");
-                let mut state = WhisperDecoderSelfKvCacheState::new();
-                let mut reuse = None;
-                let first = run_whisper_decoder_reused_incremental_step_ggml_v0(
-                    &mut reuse,
-                    &mut runner,
-                    &persistent,
-                    &state,
-                    positions[slot],
-                    &plan,
-                    token_id,
-                    &source,
-                    config,
-                    &mut tensor_cache,
-                )
-                .expect("serial reusable step should run");
-                if slot == 0 {
-                    assert_f32_slice_close(&first.logits, &ONE_STEP_LOGITS[0], 1.0e-3);
-                    // Exercise the same graph at nonzero offsets. A stale row or
-                    // mask would otherwise be shared by both sides of this test.
-                    for (token, expected) in [
-                        (2, &SERIAL_PREFILL_LOGITS[0]),
-                        (3, &SERIAL_FOLLOWUP_LOGITS[0]),
-                    ] {
-                        state.advance(1);
-                        let output = run_whisper_decoder_reused_incremental_step_ggml_v0(
-                            &mut reuse,
-                            &mut runner,
-                            &persistent,
-                            &state,
-                            state.next_position(),
-                            &plan,
-                            token,
-                            &source,
-                            config,
-                            &mut tensor_cache,
-                        )
-                        .expect("reuse serial graph with the next row");
-                        assert_f32_slice_close(&output.logits, expected, 1.0e-3);
-                    }
-                }
-                first.logits
-            })
-            .collect::<Vec<_>>();
-
-        let mut runner = GgmlCpuGraphRunner::new(GgmlCpuGraphConfig::conservative_default())
-            .expect("batched runner should initialize");
-        let mut tensor_cache = WhisperDecoderExecutionTensorCache::default();
-        let persistent =
-            WhisperDecoderPersistentWeightCache::build_static_stage_with_n_seq_synthetic(
-                &mut runner,
-                &plan,
-                &source,
-                &mut tensor_cache,
-                plan.position_embedding.vocab_size,
-                token_ids.len(),
-            )
-            .expect("batched persistent cache should build");
-        for (slot, encoder) in encoders.iter().enumerate() {
-            persistent
-                .populate_cross_attention_stage_slot(
-                    &mut runner,
-                    &plan,
-                    encoder,
-                    WhisperDecoderHiddenStateLayout::SequenceHidden,
-                    slot,
-                )
-                .expect("batched cross-cache slot should populate");
-        }
-        let mut reuse = None;
-        let batched = run_whisper_decoder_reused_batched_incremental_step_ggml_v0(
-            &mut reuse,
-            &mut runner,
-            &persistent,
-            &plan,
-            &token_ids,
-            &positions,
-            &total_tokens,
-            &source,
-            config,
-            &mut tensor_cache,
-        )
-        .expect("batched reusable step should run");
-
-        assert_eq!(batched.vocab_size, plan.output_projection.vocab_size);
-        assert_eq!(batched.n_seq, token_ids.len());
-        assert_eq!(batched.logits.len(), batched.vocab_size * batched.n_seq);
-        for (slot, expected) in serial_logits.iter().enumerate() {
-            let start = slot * batched.vocab_size;
-            let actual = &batched.logits[start..start + batched.vocab_size];
-            assert_f32_slice_close(actual, expected, 1.0e-4);
-        }
-    }
-
-    #[test]
-    fn batched_prefill_logits_match_serial_prefixes_and_seeds_reused_step() {
-        let plan = tiny_decoder_plan();
-        let source = MockTensorSource::from_plan(&plan);
-        let config = WhisperDecoderGraphExecutionConfig {
-            attention_heads: 2,
-            use_self_flash_attention: false,
-            use_cross_flash_attention: false,
-            collect_cross_attention: false,
-            layer_norm_epsilon: 1.0e-5,
-        };
-        let encoders = [
-            vec![
-                0.1, 0.2, 0.3, 0.4, //
-                0.5, 0.6, 0.7, 0.8,
-            ],
-            vec![
-                0.8, 0.7, 0.6, 0.5, //
-                0.4, 0.3, 0.2, 0.1,
-            ],
-        ];
-        let prompt = vec![1_u32, 2_u32];
-        let followup = 3_u32;
-
-        let mut full_prefix = prompt.clone();
-        full_prefix.push(followup);
-        for (slot, encoder) in encoders.iter().enumerate() {
-            for (tokens, expected) in [
-                (&prompt, &SERIAL_PREFILL_LOGITS[slot]),
-                (&full_prefix, &SERIAL_FOLLOWUP_LOGITS[slot]),
-            ] {
-                let output = run_synthetic_prefix(
-                    &plan,
-                    &source,
-                    &mut WhisperDecoderExecutionTensorCache::default(),
-                    encoder,
-                    tokens,
-                    config,
-                );
-                assert_f32_slice_close(&output.logits, expected, 1.0e-3);
-            }
-        }
-
-        let mut runner = GgmlCpuGraphRunner::new(GgmlCpuGraphConfig::conservative_default())
-            .expect("batched runner should initialize");
-        let mut tensor_cache = WhisperDecoderExecutionTensorCache::default();
-        let persistent =
-            WhisperDecoderPersistentWeightCache::build_static_stage_with_n_seq_synthetic(
-                &mut runner,
-                &plan,
-                &source,
-                &mut tensor_cache,
-                plan.position_embedding.vocab_size,
-                encoders.len(),
-            )
-            .expect("batched persistent cache should build");
-        for (slot, encoder) in encoders.iter().enumerate() {
-            persistent
-                .populate_cross_attention_stage_slot(
-                    &mut runner,
-                    &plan,
-                    encoder,
-                    WhisperDecoderHiddenStateLayout::SequenceHidden,
-                    slot,
-                )
-                .expect("batched cross-cache slot should populate");
-        }
-        let batched_prefill = run_whisper_decoder_batched_prefill_step_ggml_v0(
-            &mut runner,
-            &persistent,
-            &plan,
-            &prompt,
-            &source,
-            config,
-            &mut tensor_cache,
-        )
-        .expect("batched prefill should run");
-        assert_eq!(
-            batched_prefill.vocab_size,
-            plan.output_projection.vocab_size
-        );
-        assert_eq!(batched_prefill.n_seq, encoders.len());
-        assert_eq!(
-            batched_prefill.logits.len(),
-            batched_prefill.vocab_size * batched_prefill.n_seq
-        );
-        for (slot, expected) in SERIAL_PREFILL_LOGITS.iter().enumerate() {
-            let start = slot * batched_prefill.vocab_size;
-            let actual = &batched_prefill.logits[start..start + batched_prefill.vocab_size];
-            assert_f32_slice_close(actual, expected, 1.0e-3);
-        }
-
-        let mut reuse = None;
-        let batched_followup = run_whisper_decoder_reused_batched_incremental_step_ggml_v0(
-            &mut reuse,
-            &mut runner,
-            &persistent,
-            &plan,
-            &[followup, followup],
-            &[2, 2],
-            &[3, 3],
-            &source,
-            config,
-            &mut tensor_cache,
-        )
-        .expect("batched followup should run");
-        for (slot, expected) in SERIAL_FOLLOWUP_LOGITS.iter().enumerate() {
-            let start = slot * batched_followup.vocab_size;
-            let actual = &batched_followup.logits[start..start + batched_followup.vocab_size];
-            assert_f32_slice_close(actual, expected, 1.0e-3);
         }
     }
 

@@ -178,7 +178,6 @@ fn main() -> Result<(), Box<dyn Error>> {
         } else {
             RequestSource::CliTranscribe
         })
-        .with_serve_batch_max_native_sessions((width > 1).then_some(width))
         .with_execution_target(Some(target.clone()))
         .with_inference_threads(Some(4));
     match scenario.as_str() {

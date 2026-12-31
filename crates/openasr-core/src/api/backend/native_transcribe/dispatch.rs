@@ -330,7 +330,6 @@ pub(super) fn run_dispatch_once(
             resolved_runtime,
             selected_family.adapter_id,
             runtime_preflight.metadata.get_string("openasr.model.id"),
-            &request_options,
             runtime_preflight
                 .tensor_index
                 .tensors()

@@ -1316,14 +1316,6 @@ async fn run_offline_transcription(
     } else {
         openasr_core::RequestSource::ServerTranscribe
     };
-    if runtime.backend == BackendKind::Native {
-        parsed.request.serve_batch_max_native_sessions = Some(
-            runtime
-                .native_execution
-                .max_concurrent_sessions_per_model()
-                .get(),
-        );
-    }
     let response_format = parsed.response_format;
     let FileTranscriptionOutcome {
         transcription,

@@ -12,11 +12,6 @@ use std::sync::{Mutex, OnceLock};
 
 use thiserror::Error;
 
-use super::batched_decode::{
-    MoonshineServeBatchConfig, MoonshineServeBatchEngineRegistry, MoonshineServeBatchJob,
-    moonshine_serve_batch_decode_config, shutdown_moonshine_serve_batch_engines,
-    submit_moonshine_serve_batch_job,
-};
 use super::decoder_graph::{
     MoonshineDecoderGraphError, MoonshineDecoderGraphRuntime, MoonshineDecoderRuntimeInput,
     run_moonshine_decoder_short_form_with_runtime,
@@ -50,7 +45,7 @@ use crate::models::prepared_runtime_cache::{
     HostNeutralPreparedRuntime, PreparedRuntimeCache, PreparedRuntimeHandle,
     PreparedRuntimeQuoteContext, SystemMemoryMaterialization,
 };
-use crate::models::runtime_cache_coordinator::{PackContentKey, canonical_runtime_cache_path};
+use crate::models::runtime_cache_coordinator::PackContentKey;
 use crate::models::seq2seq_decoder_state::Seq2SeqResidentCapacity;
 use crate::models::system_memory_owner::SystemMemoryOwner;
 
@@ -67,12 +62,11 @@ struct MoonshineDecodeFeatureKey {
     phrase_bias_active: bool,
     word_timestamps: bool,
     streaming: bool,
-    serve_batch: bool,
 }
 
 impl MoonshineDecodeFeatureKey {
     fn permits_shared_cpu_owner(self) -> bool {
-        !self.streaming && !self.serve_batch
+        !self.streaming
     }
 }
 
@@ -187,10 +181,8 @@ fn moonshine_unified_runtime_enabled(
     decoder_config: GgmlCpuGraphConfig,
     backend_preference: Option<&RequestBackendPreference>,
     placement: Option<ExecutionPlacement>,
-    serve_batch: bool,
 ) -> bool {
-    !serve_batch
-        && encoder_config.backend == GgmlCpuGraphBackend::Gpu
+    encoder_config.backend == GgmlCpuGraphBackend::Gpu
         && decoder_config.backend == GgmlCpuGraphBackend::Gpu
         && !encoder_config.use_scheduler
         && !decoder_config.use_scheduler
@@ -231,18 +223,12 @@ enum MoonshineGgmlExecutorError {
     DecoderFailed { reason: String },
     #[error("moonshine ggml executor {stage} runtime ownership failed: {reason}")]
     RuntimeOwnershipFailed { stage: &'static str, reason: String },
-    /// Carries a transient serve-batch failure (queue full / owner gone / reply
-    /// timeout) through to the `execute` trait boundary so it can become a
-    /// retryable HTTP status instead of a generic 500.
-    #[error("{reason}")]
-    ServeBatchUnavailable { reason: String, retryable: bool },
 }
 
 #[derive(Clone)]
 pub(crate) struct MoonshineGgmlExecutor {
     runtime_cache_by_path: PreparedRuntimeCache<MoonshinePreparedRuntime>,
     cpu_models: Arc<SealedModelCache<cpu::Model>>,
-    serve_batch_engines: MoonshineServeBatchEngineRegistry,
     encoder_runtimes: Arc<MoonshineEncoderRuntimePool>,
     decoder_runtimes: Arc<MoonshineDecoderRuntimePool>,
     unified_runtimes: Arc<MoonshineUnifiedRuntimePool>,
@@ -268,7 +254,6 @@ impl Default for MoonshineGgmlExecutor {
         Self {
             runtime_cache_by_path: PreparedRuntimeCache::default(),
             cpu_models: Arc::default(),
-            serve_batch_engines: MoonshineServeBatchEngineRegistry::default(),
             encoder_runtimes: Arc::new(SessionPool::new("openasr-moonshine-encoder-owner", limits)),
             decoder_runtimes: Arc::new(SessionPool::new("openasr-moonshine-decoder-owner", limits)),
             cpu_sessions: Arc::new(SessionPool::new(
@@ -318,7 +303,7 @@ impl MoonshineGgmlExecutor {
     fn execute_inner(
         &self,
         request: &GgmlAsrExecutionViewRequest,
-        skip_serve_batch: bool,
+        streaming: bool,
     ) -> Result<GgmlAsrExecutionResult, MoonshineGgmlExecutorError> {
         if request.selected_family.adapter_id != MOONSHINE_GGML_ADAPTER_ID {
             return Err(MoonshineGgmlExecutorError::AdapterMismatch {
@@ -373,28 +358,13 @@ impl MoonshineGgmlExecutor {
         );
 
         let audio_duration = audio_duration_seconds(&request.prepared_audio);
-        let serve_batch_config = MoonshineServeBatchConfig::from_policy::<
-            super::batched_decode::MoonshineFamily,
-        >(request.request_options.serve_batch);
         let greedy_step_output_mode =
-            moonshine_greedy_step_output_mode(resolved_runtime, skip_serve_batch);
-        let can_use_serve_batch = can_use_moonshine_serve_batch(
-            skip_serve_batch,
-            decoder_config.backend,
-            decoder_config.use_scheduler,
-            resolved_runtime,
-        );
-        // Eligibility is not admission. GPU-decoder requests are serve-batch
-        // eligible, but the env default leaves the worker unadmitted. Gate
-        // unified on the admitted worker so encoder/decoder still share one
-        // pack-wide DeviceCopied owner.
-        let serve_batch_active = serve_batch_config.is_some() && can_use_serve_batch;
+            moonshine_greedy_step_output_mode(resolved_runtime, streaming);
         let feature_key = MoonshineDecodeFeatureKey {
             output_mode: greedy_step_output_mode,
             phrase_bias_active: request.request_options.phrase_bias.is_some(),
             word_timestamps: request.request_options.word_timestamps,
-            streaming: skip_serve_batch,
-            serve_batch: serve_batch_active,
+            streaming,
         };
         // A second OpenMP team can put both stages over libgomp's spin
         // threshold even while the first team is idle. Keep stage budgets
@@ -408,7 +378,6 @@ impl MoonshineGgmlExecutor {
             )
             .is_some();
         let ticket = if shared_cpu
-            && !request.request_options.serve_batch.enabled()
             && !crate::models::native_execution_services::selection_evidence_requested()
         {
             let source = &preflight.runtime_source;
@@ -443,7 +412,6 @@ impl MoonshineGgmlExecutor {
             decoder_config,
             Some(&request_lane.request_backend_preference()),
             Some(request_lane.placement()),
-            serve_batch_active,
         ) && resolved_runtime.reuse_mode() == GgmlDecodeReuseMode::ReusableGraph;
         let unified_runtime = if let Some(source) = shared_cpu.or(shared_gpu.then_some(preflight)) {
             Some(self.checkout_unified_runtime(
@@ -472,104 +440,49 @@ impl MoonshineGgmlExecutor {
                 encoder_execution_lane.clone(),
             )?,
         };
-        let decode =
-            if let Some(serve_batch_config) = serve_batch_config.filter(|_| serve_batch_active) {
-                let decode_config = moonshine_serve_batch_decode_config(
-                    prepared_runtime.metadata,
-                    decoder_state,
-                    &prepared_runtime.tokenizer,
-                    request.request_options.phrase_bias.as_ref(),
-                )
-                .map_err(|error| MoonshineGgmlExecutorError::DecoderFailed {
-                    reason: error.to_string(),
-                })?;
-                submit_moonshine_serve_batch_job(
-                    &self.serve_batch_engines,
-                    serve_batch_config,
-                MoonshineServeBatchJob {
-                    runtime_cache_path: canonical_runtime_cache_path(
-                        preflight.runtime_source.path(),
-                    ),
-                    runtime_preflight: preflight.clone(),
-                    build_identity:
-                        crate::models::ggml_asr_executor::serve_batch_build_identity_for_request(
-                            &request.request_options,
-                            "moonshine",
-                            decoder_config.backend,
-                            &preflight.runtime_source,
-                        ),
-                    backend: decoder_config.backend,
-                    graph_config: decoder_config,
-                    lane: decoder_execution_lane.clone(),
-                    output_plan: resolved_runtime.output_plan(),
-                    output_mode: greedy_step_output_mode,
-                    reuse_mode: resolved_runtime.reuse_mode(),
-                    phrase_bias_active: request.request_options.phrase_bias.is_some(),
-                    uses_scheduler: decoder_config.use_scheduler,
-                    prepared_runtime: prepared_runtime.direct()?,
-                    decoder_state,
-                    // Moved (not cloned): the direct branch below also consumes
-                    // its own mutually-exclusive value, so neither path needs
-                    // an extra copy of the encoder output.
-                    encoder_output,
-                    decode_config,
-                    word_timestamps: request.request_options.word_timestamps,
-                    audio_duration_seconds: audio_duration,
-                    execution_context: Arc::clone(&request.execution_context),
-                },
-            )
-            .map_err(|error| match error.unavailable_retryable() {
-                Some(retryable) => MoonshineGgmlExecutorError::ServeBatchUnavailable {
-                    reason: error.to_string(),
-                    retryable,
-                },
-                None => MoonshineGgmlExecutorError::DecoderFailed {
-                    reason: error.to_string(),
-                },
-            })?
-            } else if let Some(runtime) = unified_runtime.as_ref() {
-                self.decode_with_unified_runtime(
-                    runtime,
-                    encoder_output,
-                    request.request_options.phrase_bias.clone(),
-                    decoder_state,
-                    request.request_options.word_timestamps,
-                    audio_duration,
-                    Arc::clone(&request.execution_context.control),
-                    request
-                        .execution_context
-                        .decode_work_progress_observer()
-                        .cloned(),
-                    request
-                        .execution_context
-                        .unstable_decode_text_observer()
-                        .cloned(),
-                )?
-            } else {
-                self.decode_with_owned_runtime(
-                    preflight,
-                    prepared_runtime.direct()?,
-                    encoder_output,
-                    request.request_options.phrase_bias.clone(),
-                    resolved_runtime,
-                    decoder_config,
-                    request.request_options.word_timestamps,
-                    audio_duration,
-                    decoder_state,
-                    decoder_execution_lane.clone(),
-                    greedy_step_output_mode,
-                    feature_key,
-                    Arc::clone(&request.execution_context.control),
-                    request
-                        .execution_context
-                        .decode_work_progress_observer()
-                        .cloned(),
-                    request
-                        .execution_context
-                        .unstable_decode_text_observer()
-                        .cloned(),
-                )?
-            };
+        let decode = if let Some(runtime) = unified_runtime.as_ref() {
+            self.decode_with_unified_runtime(
+                runtime,
+                encoder_output,
+                request.request_options.phrase_bias.clone(),
+                decoder_state,
+                request.request_options.word_timestamps,
+                audio_duration,
+                Arc::clone(&request.execution_context.control),
+                request
+                    .execution_context
+                    .decode_work_progress_observer()
+                    .cloned(),
+                request
+                    .execution_context
+                    .unstable_decode_text_observer()
+                    .cloned(),
+            )?
+        } else {
+            self.decode_with_owned_runtime(
+                preflight,
+                prepared_runtime.direct()?,
+                encoder_output,
+                request.request_options.phrase_bias.clone(),
+                resolved_runtime,
+                decoder_config,
+                request.request_options.word_timestamps,
+                audio_duration,
+                decoder_state,
+                decoder_execution_lane.clone(),
+                greedy_step_output_mode,
+                feature_key,
+                Arc::clone(&request.execution_context.control),
+                request
+                    .execution_context
+                    .decode_work_progress_observer()
+                    .cloned(),
+                request
+                    .execution_context
+                    .unstable_decode_text_observer()
+                    .cloned(),
+            )?
+        };
 
         Ok(GgmlAsrExecutionResult {
             transcription: decode.transcription,
@@ -656,7 +569,6 @@ impl MoonshineGgmlExecutor {
         // Engine keys contain the old build identity, but the shared registry
         // cannot safely inspect a family-private content id. Drop all idle
         // owner references so a replaced pack cannot retain decoder graphs.
-        shutdown_moonshine_serve_batch_engines(&self.serve_batch_engines);
     }
 
     fn map_actor_error(stage: &'static str, error: SessionError) -> MoonshineGgmlExecutorError {
@@ -1005,24 +917,6 @@ impl MoonshineGgmlExecutor {
     }
 }
 
-fn can_use_moonshine_serve_batch(
-    skip_serve_batch: bool,
-    decoder_backend: GgmlCpuGraphBackend,
-    decoder_uses_scheduler: bool,
-    resolved_runtime: ResolvedFamilyRuntimeInput,
-) -> bool {
-    !skip_serve_batch
-        && matches!(
-            decoder_backend,
-            GgmlCpuGraphBackend::Gpu | GgmlCpuGraphBackend::Metal
-        )
-        && !decoder_uses_scheduler
-        && resolved_runtime.output_plan() == GgmlDecodeOutputPlan::FullLogits
-        // The worker owns a persistent decode graph. Without shared evidence,
-        // the request is FreshGraph and must stay on the direct executor path.
-        && resolved_runtime.reuse_mode() == GgmlDecodeReuseMode::ReusableGraph
-}
-
 /// Translate the immutable request output plan into the graph-facing mode.
 /// Moonshine consumes the shared planner result; request logits consumers are
 /// combined once at the request boundary rather than re-OR'd here.
@@ -1086,7 +980,6 @@ impl GgmlAsrViewExecutor for MoonshineGgmlExecutor {
     }
 
     fn unload_idle_state(&self) {
-        shutdown_moonshine_serve_batch_engines(&self.serve_batch_engines);
         self.encoder_runtimes.clear();
         self.decoder_runtimes.clear();
         self.unified_runtimes.clear();
@@ -1116,9 +1009,6 @@ fn moonshine_execute_error_to_ggml(
     request: &GgmlAsrExecutionViewRequest,
 ) -> GgmlAsrExecutionError {
     match error {
-        MoonshineGgmlExecutorError::ServeBatchUnavailable { reason, retryable } => {
-            GgmlAsrExecutionError::ServeBatchUnavailable { reason, retryable }
-        }
         error => GgmlAsrExecutionError::ExecutorFailed {
             executor_id: GgmlAsrViewExecutor::executor_id(executor),
             adapter_id: request.selected_family.adapter_id,
@@ -1181,7 +1071,7 @@ mod tests {
     };
     use super::{
         DECODER_OWNER_GRAPH_CONFIG_PROBE, ExecutionLaneKey, MoonshineDecodeFeatureKey,
-        MoonshineGgmlExecutor, can_use_moonshine_serve_batch, moonshine_greedy_step_output_mode,
+        MoonshineGgmlExecutor, moonshine_greedy_step_output_mode,
         moonshine_unified_runtime_enabled,
     };
     use crate::device::execution_policy::ExecutionPlacement;
@@ -1349,7 +1239,6 @@ mod tests {
                 gpu,
                 Some(&preference),
                 Some(ExecutionPlacement::FullDevice),
-                false,
             ));
             assert!(
                 moonshine_unified_runtime_enabled(
@@ -1357,7 +1246,6 @@ mod tests {
                     gpu,
                     Some(&preference),
                     Some(ExecutionPlacement::Hybrid),
-                    false,
                 ),
                 "Hybrid request with both neural graphs on GPU must share one owner"
             );
@@ -1366,21 +1254,12 @@ mod tests {
                 cpu,
                 Some(&preference),
                 Some(ExecutionPlacement::FullDevice),
-                false,
             ));
             assert!(!moonshine_unified_runtime_enabled(
                 gpu,
                 scheduled,
                 Some(&preference),
                 Some(ExecutionPlacement::FullDevice),
-                false,
-            ));
-            assert!(!moonshine_unified_runtime_enabled(
-                gpu,
-                gpu,
-                Some(&preference),
-                Some(ExecutionPlacement::FullDevice),
-                true,
             ));
         }
         for provider in [
@@ -1395,7 +1274,6 @@ mod tests {
                 gpu,
                 Some(&preference),
                 Some(ExecutionPlacement::FullDevice),
-                false,
             ));
         }
     }
@@ -1480,7 +1358,6 @@ mod tests {
             phrase_bias_active: false,
             word_timestamps: false,
             streaming: true,
-            serve_batch: false,
         };
 
         let _late_request_threads =
@@ -1537,58 +1414,16 @@ mod tests {
             phrase_bias_active: false,
             word_timestamps: false,
             streaming: false,
-            serve_batch: false,
         };
         let mut phrase = base;
         phrase.phrase_bias_active = true;
         let mut streaming = base;
         streaming.streaming = true;
-        let mut batch = base;
-        batch.serve_batch = true;
         assert!(base.permits_shared_cpu_owner());
         assert!(!streaming.permits_shared_cpu_owner());
-        assert!(!batch.permits_shared_cpu_owner());
         assert_ne!(base, phrase);
         assert_ne!(base, streaming);
-        assert_ne!(base, batch);
     }
-    #[test]
-    fn fresh_graph_plan_disables_serve_batch_even_on_direct_gpu_path() {
-        // The shared worker owns a persistent graph, while an unproven request
-        // is FreshGraph. Keep it on the direct path rather than silently
-        // upgrading the topology.
-        assert!(!can_use_moonshine_serve_batch(
-            false,
-            GgmlCpuGraphBackend::Gpu,
-            false,
-            fresh_runtime(),
-        ));
-    }
-
-    #[test]
-    fn serve_batch_bypass_for_streaming_scheduler_and_cpu() {
-        // Streaming decode (skip flag), CPU-class backend, and scheduler use
-        // each independently force the direct path.
-        assert!(!can_use_moonshine_serve_batch(
-            true,
-            GgmlCpuGraphBackend::Gpu,
-            false,
-            fresh_runtime(),
-        ));
-        assert!(!can_use_moonshine_serve_batch(
-            false,
-            GgmlCpuGraphBackend::Cpu,
-            false,
-            fresh_runtime(),
-        ));
-        assert!(!can_use_moonshine_serve_batch(
-            false,
-            GgmlCpuGraphBackend::Gpu,
-            true,
-            fresh_runtime(),
-        ));
-    }
-
     #[test]
     fn resolved_cpu_decode_plan_uses_native_first_max_without_reuse() {
         let resolved = ResolvedFamilyRuntimeInput::resolve(

@@ -97,10 +97,7 @@ impl CpuCache {
     ) -> Result<Option<SealedModelTicket>, FireRedAedExecutorError> {
         let runtime = request.resolved_runtime;
         let backend = runtime.backend();
-        if backend != GgmlCpuGraphBackend::Cpu
-            || request.request_options.serve_batch.enabled()
-            || selection_evidence_requested()
-        {
+        if backend != GgmlCpuGraphBackend::Cpu || selection_evidence_requested() {
             return Ok(None);
         }
         let source = &request.runtime_source_preflight().runtime_source;

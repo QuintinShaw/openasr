@@ -197,7 +197,7 @@ type Qwen3AsrAudioEncoderRuntimeActor =
     SessionCheckout<Qwen3AsrAudioEncoderRuntimeCacheKey, Qwen3AsrAudioEncoderRuntimeActorState>;
 type Qwen3AsrDecoderRuntimeActor =
     SessionCheckout<Qwen3AsrDecoderRuntimeCacheKey, Qwen3AsrDecoderRuntimeActorState>;
-pub(super) type QwenGpuOwner = Arc<SessionWorker<Qwen3AsrRuntimeOwnerState>>;
+type QwenGpuOwner = Arc<SessionWorker<Qwen3AsrRuntimeOwnerState>>;
 
 enum Qwen3AsrRuntimeOwnerActor {
     Cpu(Box<Session<Qwen3AsrRuntimeOwnerCacheKey, Qwen3AsrRuntimeOwnerState>>),

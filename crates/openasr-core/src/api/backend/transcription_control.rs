@@ -3,11 +3,11 @@
 //!
 //! Mirrors the pull-job control model: an `Arc` of shared control flags held
 //! by both the request handler and the worker. The signal reaches the deep
-//! long-form decode loop, the shared greedy driver, and every family's
-//! serve-batch owner through an explicit [`crate::RequestExecutionContext`]
+//! long-form decode loop, the shared greedy driver, and the decoder owner
+//! through an explicit [`crate::RequestExecutionContext`]
 //! carried on the request/job itself -- never a thread-local. A decode that
 //! ends up running on a thread other than the one that submitted the request
-//! (a serve-batch owner, a realtime worker) still observes the same `Arc`.
+//! (a resident actor or realtime worker) still observes the same `Arc`.
 //!
 //! ggml's CPU abort_callback runs inside the FFI call itself and can only see
 //! a raw `void*` data pointer, not this crate's types, so cancel additionally
@@ -227,10 +227,8 @@ impl TranscriptionControl {
     /// written to that atomic -- the abort trampoline only recognizes cancel.
     ///
     /// Call once at the shared core boundary of a synchronous native decode,
-    /// and once per worker when that decode fans out across threads. Do not
-    /// install it around a serve-batch owner loop that services many jobs: the
-    /// loop has no single request flag to publish and instead relies on each
-    /// job-carried context at safe boundaries between graph calls.
+    /// and once per worker when that decode fans out across threads. Its scope
+    /// must not outlive the request it represents.
     pub fn arm_for_native_decode(self: &Arc<Self>) -> GgmlAbortCallbackGuard {
         let published_flag = self.cancel_flag();
         let previous_job_cancel = arm_thread_job_cancel_flag(Some(Arc::clone(&published_flag)));

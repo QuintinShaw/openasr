@@ -49,7 +49,7 @@ use crate::models::prepared_runtime_cache::{
     HostNeutralPreparedRuntime, PreparedRuntimeCache, PreparedRuntimeHandle,
     PreparedRuntimeQuoteBuilder, PreparedRuntimeQuoteContext, SystemMemoryMaterialization,
 };
-use crate::models::runtime_cache_coordinator::{PackContentKey, canonical_runtime_cache_path};
+use crate::models::runtime_cache_coordinator::PackContentKey;
 use crate::models::runtime_contract::MetadataContractError;
 use crate::models::runtime_preflight::build_runtime_tensor_reader_from_preflight;
 #[cfg(test)]
@@ -80,11 +80,6 @@ use crate::{
 #[cfg(test)]
 use crate::{GgufTensorIndexReadError, read_gguf_tensor_index_from_runtime_source};
 
-use super::batched_decode::{
-    WhisperServeBatchEngineRegistry, WhisperServeBatchJob, shutdown_whisper_serve_batch_engines,
-    submit_whisper_serve_batch_job, whisper_serve_batch_config_from_server_policy,
-    whisper_serve_batch_decode_config,
-};
 #[cfg(test)]
 use super::capacity::WHISPER_MAX_GENERATED_TOKENS as WHISPER_DEFAULT_DECODE_MAX_GENERATED_TOKENS_CAP;
 use super::execution_policy::whisper_parallel_encoder_and_decoder_static_enabled;
@@ -179,30 +174,9 @@ const WHISPER_DECODER_RUNTIME_ACTOR_MAX_INSTANCES_PER_KEY: usize =
     WHISPER_DECODER_PERSISTENT_SESSION_POOL_CAPACITY;
 const WHISPER_ENCODER_LAYER_NORM_EPSILON: f32 = 1.0e-5;
 
-fn whisper_can_use_serve_batch(
-    reuse_mode: GgmlDecodeReuseMode,
-    request_options: &GgmlAsrExecutionOptions,
-    backend: GgmlCpuGraphBackend,
-) -> bool {
-    // The batch decoder neither probes language nor collects alignment heads.
-    // Enabling Metal graph reuse must not change either request contract.
-    reusable_decode_graph_supported(reuse_mode)
-        && (backend != GgmlCpuGraphBackend::Metal
-            || (request_options
-                .language
-                .as_deref()
-                .is_some_and(|s| !s.trim().is_empty())
-                && whisper_word_timestamp_mode(request_options)
-                    != WhisperWordTimestampMode::CrossAttention))
-}
-
 /// Only offline, non-batched requests can keep both stages on one owner.
-fn whisper_should_checkout_unified_owner(
-    skip_serve_batch: bool,
-    will_use_serve_batch: bool,
-    unified_enabled: bool,
-) -> bool {
-    !skip_serve_batch && !will_use_serve_batch && unified_enabled
+fn whisper_should_checkout_unified_owner(streaming: bool, unified_enabled: bool) -> bool {
+    !streaming && unified_enabled
 }
 
 // The CUDA pack binding is thread-local. Retaining short split sessions
@@ -275,11 +249,6 @@ pub enum WhisperGgmlExecutorError {
     DecoderInvalidTokenDecode { reason: String },
     #[error("whisper ggml executor {stage} runtime ownership failed: {reason}")]
     RuntimeOwnershipFailed { stage: &'static str, reason: String },
-    /// Carries a transient serve-batch failure (queue full / owner gone / reply
-    /// timeout) through to the `execute` trait boundary so it can become a
-    /// retryable HTTP status instead of a generic 500.
-    #[error("{reason}")]
-    ServeBatchUnavailable { reason: String, retryable: bool },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3205,7 +3174,6 @@ pub(crate) struct WhisperGgmlExecutor {
     mel_feature_input_provider: Arc<dyn WhisperMelFeatureInputProvider>,
     encoder_graph_runner: Arc<dyn WhisperEncoderGraphRunner>,
     runtime_cache_by_path: PreparedRuntimeCache<WhisperPreparedRuntime>,
-    serve_batch_engines: WhisperServeBatchEngineRegistry,
     encoder_runtimes: Arc<WhisperEncoderRuntimePool>,
     decoder_runtimes: Arc<WhisperDecoderRuntimePool>,
     unified_runtimes: Arc<WhisperUnifiedRuntimePool>,
@@ -3237,7 +3205,6 @@ impl Default for WhisperGgmlExecutor {
             mel_feature_input_provider: Arc::new(WhisperMelFeatureInputProviderFrontendV0),
             encoder_graph_runner: Arc::new(WhisperCpuEncoderGraphComputeRunnerV0),
             runtime_cache_by_path: PreparedRuntimeCache::default(),
-            serve_batch_engines: WhisperServeBatchEngineRegistry::default(),
             encoder_runtimes: Arc::new(SessionPool::new(
                 "openasr-whisper-encoder-owner",
                 encoder_limits,
@@ -3287,16 +3254,6 @@ impl WhisperUnifiedRuntimeGeometry {
                 .tensor_storage_bytes
                 .is_some_and(|bytes| bytes >= WHISPER_CUDA_UNIFIED_MIN_TENSOR_STORAGE_BYTES)
     }
-}
-
-fn prefer_shared_cuda_weights(
-    unified_enabled: bool,
-    provider: Option<ExecutionProvider>,
-    geometry: WhisperUnifiedRuntimeGeometry,
-) -> bool {
-    unified_enabled
-        && provider == Some(ExecutionProvider::Cuda)
-        && geometry.favors_cuda_unified_runtime()
 }
 
 fn whisper_loaded_f16_weight_mode(
@@ -3723,7 +3680,6 @@ impl WhisperGgmlExecutor {
         self.unified_runtimes.clear();
         self.cpu.evict(pack_content_id);
         self.runtime_cache_by_path.evict_content_id(pack_content_id);
-        shutdown_whisper_serve_batch_engines(&self.serve_batch_engines);
     }
 }
 
@@ -3808,7 +3764,6 @@ impl GgmlAsrViewExecutor for WhisperGgmlExecutor {
     }
 
     fn unload_idle_state(&self) {
-        shutdown_whisper_serve_batch_engines(&self.serve_batch_engines);
         self.encoder_runtimes.clear();
         self.decoder_runtimes.clear();
         self.unified_runtimes.clear();
@@ -3830,7 +3785,7 @@ impl WhisperGgmlExecutor {
     fn execute_whisper_inner(
         &self,
         request: &GgmlAsrExecutionViewRequest,
-        skip_serve_batch: bool,
+        streaming: bool,
     ) -> Result<GgmlAsrExecutionResult, GgmlAsrExecutionError> {
         let decoder_state = Seq2SeqDecoderState::from_request_state(
             &request.decoder_state,
@@ -3858,7 +3813,7 @@ impl WhisperGgmlExecutor {
             adapter_id: request.selected_family.adapter_id,
             reason: error.to_string(),
         };
-        let cpu = if skip_serve_batch {
+        let cpu = if streaming {
             None
         } else {
             self.cpu.prepare(request).map_err(failed)?
@@ -3881,7 +3836,6 @@ impl WhisperGgmlExecutor {
             prepared_runtime,
             decoder_state,
             &request.request_options,
-            &self.serve_batch_engines,
             &self.encoder_runtimes,
             &self.decoder_runtimes,
             &self.unified_runtimes,
@@ -3889,15 +3843,12 @@ impl WhisperGgmlExecutor {
             self.mel_feature_input_provider.as_ref(),
             Arc::clone(&self.encoder_graph_runner),
             reuse_runtime_state,
-            skip_serve_batch,
+            streaming,
             &request.execution_context,
             request.resolved_runtime.backend(),
             request.resolved_runtime.reuse_mode(),
         )
         .map_err(|error| match error {
-            WhisperGgmlExecutorError::ServeBatchUnavailable { reason, retryable } => {
-                GgmlAsrExecutionError::ServeBatchUnavailable { reason, retryable }
-            }
             error => GgmlAsrExecutionError::ExecutorFailed {
                 executor_id: GgmlAsrViewExecutor::executor_id(self),
                 adapter_id: request.selected_family.adapter_id,
@@ -4289,7 +4240,6 @@ fn execute_whisper_with_prepared_runtime(
     prepared_owner: PreparedRuntimeHandle<WhisperPreparedRuntime>,
     decoder_state: Seq2SeqDecoderState,
     request_options: &GgmlAsrExecutionOptions,
-    serve_batch_engines: &WhisperServeBatchEngineRegistry,
     encoder_runtimes: &WhisperEncoderRuntimePool,
     decoder_runtimes: &WhisperDecoderRuntimePool,
     unified_runtimes: &WhisperUnifiedRuntimePool,
@@ -4297,7 +4247,7 @@ fn execute_whisper_with_prepared_runtime(
     mel_feature_input_provider: &dyn WhisperMelFeatureInputProvider,
     encoder_graph_runner: Arc<dyn WhisperEncoderGraphRunner>,
     reuse_requested: bool,
-    skip_serve_batch: bool,
+    streaming: bool,
     execution_context: &std::sync::Arc<crate::RequestExecutionContext>,
     resolved_backend: GgmlCpuGraphBackend,
     reuse_mode: GgmlDecodeReuseMode,
@@ -4352,7 +4302,7 @@ fn execute_whisper_with_prepared_runtime(
         prelude_plan.output_frames,
     )?;
     // Resolve once on the submitting request thread, while the typed Exact
-    // route is still installed. Decoder actors and serve-batch owners execute
+    // route is still installed. Decoder actors execute
     // on separate threads and must consume this snapshot rather than infer a
     // provider from their generic Gpu backend.
     let decoder_placement_policy = WhisperDecoderPlacementPolicy::resolve();
@@ -4376,23 +4326,6 @@ fn execute_whisper_with_prepared_runtime(
         runtime,
         reuse_requested,
     );
-    // A serve-batch worker loads its own pack alongside the encoder and
-    // allocates a separate decoder arena. For large CUDA requests, keep
-    // both stages on the same verified owner before either loads weights.
-    let serve_batch_config =
-        whisper_serve_batch_config_from_server_policy(request_options.serve_batch).filter(|_| {
-            !prefer_shared_cuda_weights(
-                unified_enabled,
-                crate::ggml_runtime::proven_discrete_gpu_provider(
-                    request_backend_override().as_ref(),
-                ),
-                WhisperUnifiedRuntimeGeometry::from_runtime(runtime),
-            )
-        });
-    let can_use_serve_batch = !skip_serve_batch
-        && !decoder_graph_config.use_scheduler
-        && whisper_can_use_serve_batch(reuse_mode, request_options, resolved_backend);
-    let will_use_serve_batch = serve_batch_config.is_some() && can_use_serve_batch;
     let shared_cpu = small_float_cpu_decoder(
         decoder_graph_config,
         loaded_f16_weight_mode,
@@ -4409,11 +4342,8 @@ fn execute_whisper_with_prepared_runtime(
             reuse_mode,
         )
         .is_some();
-    let use_unified_owner = whisper_should_checkout_unified_owner(
-        skip_serve_batch,
-        will_use_serve_batch,
-        unified_enabled || shared_cpu,
-    );
+    let use_unified_owner =
+        whisper_should_checkout_unified_owner(streaming, unified_enabled || shared_cpu);
     // Unified GPU ownership must install the only TLS Vulkan context on the
     // combined owner thread. Checking out the encoder-only actor first would
     // leave a second pinned backend alive after that checkout is dropped.
@@ -4533,90 +4463,6 @@ fn execute_whisper_with_prepared_runtime(
         trace: trace.clone(),
     };
     let audio_duration = audio_duration_seconds(prepared_audio);
-    if let Some(serve_batch_config) = serve_batch_config.filter(|_| can_use_serve_batch) {
-        let encoder_actor =
-            encoder_actor.ok_or_else(|| WhisperGgmlExecutorError::RuntimeOwnershipFailed {
-                stage: "encoder",
-                reason: "serve-batch Whisper path is missing the encoder owner".to_string(),
-            })?;
-        let encoder_result = run_whisper_encoder_actor(encoder_actor, encoder_job)?;
-        let WhisperEncoderGraphSeamResult::GraphExecuted {
-            output_frames,
-            output_hidden_size,
-            output_hidden_f32,
-            ..
-        } = encoder_result;
-        validate_whisper_decoder_state(&runtime.execution, decoder_state, output_frames)?;
-        emit_encoder_hidden_probe_trace(&output_hidden_f32, output_frames, output_hidden_size);
-        let eot_token_id = runtime
-            .tokenizer
-            .end_of_text_token_id()
-            .unwrap_or(runtime.execution.eos_token_id);
-        let max_generated_tokens = decode_generated_token_step_cap(
-            runtime.execution.max_target_positions,
-            initial_prompt_tokens.len(),
-        )?;
-        validate_whisper_self_kv_schedule(
-            decoder_state,
-            initial_prompt_tokens.len(),
-            max_generated_tokens,
-        )?;
-        let decode_config = whisper_serve_batch_decode_config(
-            initial_prompt_tokens,
-            eot_token_id,
-            runtime.execution.vocab_size,
-            max_generated_tokens,
-            &runtime.tokenizer,
-            request_options.phrase_bias.as_ref(),
-        )
-        .map_err(
-            |error| WhisperGgmlExecutorError::DecoderGraphExecutionFailed {
-                reason: error.to_string(),
-            },
-        )?;
-        return submit_whisper_serve_batch_job(
-            serve_batch_engines,
-            serve_batch_config,
-            WhisperServeBatchJob {
-                runtime_cache_path: canonical_runtime_cache_path(runtime_source.path()),
-                runtime_preflight: preflight.clone(),
-                build_identity:
-                    crate::models::ggml_asr_executor::serve_batch_build_identity_for_request(
-                        request_options,
-                        "whisper",
-                        decoder_graph_config.backend,
-                        runtime_source,
-                    ),
-                backend: decoder_graph_config.backend,
-                uses_scheduler: decoder_graph_config.use_scheduler,
-                reuse_mode,
-                execution: runtime.execution.clone(),
-                decoder_weights: runtime.decoder_weights.clone(),
-                tokenizer: runtime.tokenizer.clone(),
-                decoder_state,
-                encoder_frames: output_frames,
-                encoder_hidden_size: output_hidden_size,
-                encoder_hidden_f32: output_hidden_f32,
-                decode_config,
-                word_timestamps: request_options.word_timestamps,
-                audio_duration_seconds: audio_duration_seconds(prepared_audio),
-                carry_prompt_seed_token_ids: build_whisper_carry_prompt_seed_token_ids(
-                    &runtime.tokenizer,
-                    request_options,
-                )?,
-                execution_context: std::sync::Arc::clone(execution_context),
-            },
-        )
-        .map_err(|error| match error.unavailable_retryable() {
-            Some(retryable) => WhisperGgmlExecutorError::ServeBatchUnavailable {
-                reason: error.to_string(),
-                retryable,
-            },
-            None => WhisperGgmlExecutorError::DecoderGraphExecutionFailed {
-                reason: error.to_string(),
-            },
-        });
-    }
     let decoder_job_for_config = |graph_config| WhisperDecoderActorJob {
         runtime_preflight: preflight.clone(),
         prepared: Arc::clone(&prepared_owner),
@@ -4797,7 +4643,6 @@ fn execute_whisper_ggml_non_streaming_cpu(
     let decoder_state = whisper_decoder_state_for_execution(&runtime.execution);
     let prepared_owner = Arc::new(SystemMemoryOwner::without_allocation(runtime));
     let executor = WhisperGgmlExecutor::default();
-    let serve_batch_engines = WhisperServeBatchEngineRegistry::default();
     execute_whisper_with_prepared_runtime(
         adapter,
         &preflight,
@@ -4805,7 +4650,6 @@ fn execute_whisper_ggml_non_streaming_cpu(
         prepared_owner,
         decoder_state,
         &GgmlAsrExecutionOptions::default(),
-        &serve_batch_engines,
         &executor.encoder_runtimes,
         &executor.decoder_runtimes,
         &executor.unified_runtimes,
@@ -5450,8 +5294,7 @@ enum WhisperWordTimestampMode {
     CrossAttention,
     /// Word timestamps forced on solely as diarization anchors: keep the
     /// decode path byte-identical to a non-diarized run and derive word
-    /// anchors post hoc from the generated tokens (the same path the whisper
-    /// serve-batch decode always uses).
+    /// anchors post hoc from the generated tokens.
     PostHocAnchors,
 }
 
@@ -6214,8 +6057,7 @@ fn map_greedy_decode_error(error: Seq2SeqGreedyDecodeError) -> WhisperGgmlExecut
         | Seq2SeqGreedyDecodeError::EmptyMaxGeneratedTokens
         | Seq2SeqGreedyDecodeError::EmptyStepLogits { .. }
         | Seq2SeqGreedyDecodeError::StepLogitsVocabMismatch { .. }
-        | Seq2SeqGreedyDecodeError::NonFiniteStepLogits { .. }
-        | Seq2SeqGreedyDecodeError::EotNotReachedBeforeMaxTokens { .. } => {
+        | Seq2SeqGreedyDecodeError::NonFiniteStepLogits { .. } => {
             WhisperGgmlExecutorError::DecoderInvalidTokenDecode {
                 reason: greedy_decode_message(&error),
             }

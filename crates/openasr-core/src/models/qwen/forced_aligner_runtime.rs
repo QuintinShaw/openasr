@@ -56,9 +56,7 @@ use crate::nn::causal_lm::{
     QwenWholeDecoderPlan, build_qwen3_prompt_embeddings_with_audio_splice,
 };
 
-/// Same rope theta as the shared qwen3-asr LLM stack (`QWEN_ROPE_THETA` in
-/// `batched_decode.rs`); the forced aligner's LM shares that architecture
-/// byte-for-byte (see `forced_aligner_import.rs`), so it uses the same value.
+/// The forced aligner uses the same RoPE theta as Qwen3-ASR's causal decoder.
 const FORCED_ALIGNER_ROPE_THETA: f32 = 1_000_000.0;
 const DEFAULT_RMS_NORM_EPSILON: f32 = 1.0e-6;
 const OPENASR_MODEL_ID_KEY: &str = "openasr.model.id";

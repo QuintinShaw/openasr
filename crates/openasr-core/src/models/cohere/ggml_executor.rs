@@ -6,12 +6,6 @@ use thiserror::Error;
 #[cfg(test)]
 use std::path::{Path, PathBuf};
 
-use super::batched_decode::{
-    CohereServeBatchEngineRegistry, CohereServeBatchJob,
-    cohere_serve_batch_config_from_server_policy, cohere_serve_batch_decode_config,
-    cohere_serve_batch_text_postprocess_kind, shutdown_cohere_serve_batch_engines,
-    submit_cohere_serve_batch_job,
-};
 use super::decoder_graph::{
     CohereDecoderGraphError, CohereDecoderGraphRuntime,
     run_cohere_decoder_graph_short_form_with_runtime,
@@ -56,7 +50,7 @@ use crate::models::native_execution_services::session::{
     SessionCheckout, SessionError, SessionPoolLimits,
 };
 use crate::models::native_execution_services::{ExecutionLaneKey, current_execution_lane_key};
-use crate::models::runtime_cache_coordinator::{PackContentKey, canonical_runtime_cache_path};
+use crate::models::runtime_cache_coordinator::PackContentKey;
 use crate::models::runtime_prepared_registry::{
     BuiltinPreparedRuntime, BuiltinPreparedRuntimeRegistryError,
 };
@@ -291,7 +285,6 @@ fn cohere_cpu_session_pack(
 fn cohere_unified_runtime_enabled(
     allow_unified_runtime: bool,
     resolved_runtime: ResolvedFamilyRuntimeInput,
-    serve_batch_active: bool,
 ) -> bool {
     // The request boundary owns the immutable output/reuse decision. Cohere's
     // production decoder is deliberately complete-logits + fresh-graph for
@@ -299,7 +292,6 @@ fn cohere_unified_runtime_enabled(
     // same selected GPU without reintroducing provider, scheduler, or
     // placement-derived authorization.
     allow_unified_runtime
-        && !serve_batch_active
         && resolved_runtime.backend() == GgmlCpuGraphBackend::Gpu
         && resolved_runtime.output_plan() != GgmlDecodeOutputPlan::NativeFirstMaxToken
         && resolved_runtime.reuse_mode() == GgmlDecodeReuseMode::FreshGraph
@@ -339,11 +331,6 @@ enum CohereTranscribeGgmlExecutorError {
     DecoderFailed { reason: String },
     #[error("cohere-transcribe {stage} runtime ownership failed: {reason}")]
     RuntimeOwnershipFailed { stage: &'static str, reason: String },
-    /// Carries a transient serve-batch failure (queue full / owner gone / reply
-    /// timeout) through to the `execute` trait boundary so it can become a
-    /// retryable HTTP status instead of a generic 500.
-    #[error("{reason}")]
-    ServeBatchUnavailable { reason: String, retryable: bool },
 }
 
 /// Resolves a cohere block-stack stage's `layer_count_hparam` to the count parsed
@@ -372,7 +359,6 @@ pub(crate) struct CohereTranscribeGgmlExecutor {
     decoder_runtimes: Arc<CohereDecoderRuntimePool>,
     unified_gpu_runtimes: Arc<CohereUnifiedRuntimePool>,
     cpu_sessions: Arc<SessionPool<CohereUnifiedRuntimeCacheKey, CohereUnifiedRuntimeActorState>>,
-    serve_batch_engines: CohereServeBatchEngineRegistry,
 }
 
 impl Default for CohereTranscribeGgmlExecutor {
@@ -393,7 +379,6 @@ impl Default for CohereTranscribeGgmlExecutor {
                 limits,
             )),
             cpu_sessions: Arc::new(SessionPool::new("openasr-coh-cpu", limits)),
-            serve_batch_engines: CohereServeBatchEngineRegistry::default(),
         }
     }
 }
@@ -402,7 +387,6 @@ impl CohereTranscribeGgmlExecutor {
     fn execute_inner(
         &self,
         request: &GgmlAsrExecutionViewRequest,
-        skip_serve_batch: bool,
         allow_unified_runtime: bool,
     ) -> Result<GgmlAsrExecutionResult, CohereTranscribeGgmlExecutorError> {
         if request.selected_family.adapter_id != COHERE_TRANSCRIBE_GGML_ADAPTER_ID {
@@ -436,7 +420,6 @@ impl CohereTranscribeGgmlExecutor {
             .map_err(model_load::cache_error)?;
         let cpu_demand = (allow_unified_runtime
             && backend == GgmlCpuGraphBackend::Cpu
-            && !request.request_options.serve_batch.enabled()
             && resolved_runtime.reuse_mode() == GgmlDecodeReuseMode::FreshGraph
             && cohere_cpu_session_pack(
                 preflight.metadata().get_string("openasr.model.id"),
@@ -483,7 +466,6 @@ impl CohereTranscribeGgmlExecutor {
             Arc::clone(&prepared_runtime_owner),
             features,
             decoder_state,
-            skip_serve_batch,
             allow_unified_runtime,
             execution_lane,
             cpu_demand.map(|demand| (demand, ticket)),
@@ -499,13 +481,10 @@ impl CohereTranscribeGgmlExecutor {
         prepared_runtime_owner: model_load::Owner,
         features: NemoMelFeatures,
         decoder_state: Seq2SeqDecoderState,
-        skip_serve_batch: bool,
         allow_unified_runtime: bool,
         execution_lane: ExecutionLaneKey,
         cpu_demand: Option<(CpuSessionDemand, SealedModelTicket)>,
     ) -> Result<GgmlAsrExecutionResult, CohereTranscribeGgmlExecutorError> {
-        let runtime_source = &preflight.runtime_source;
-        let runtime_path = runtime_source.path();
         // Make the block-stack descriptor load-bearing (P4 S5e/S5f): fail closed
         // unless the conformer-encoder + seq2seq-decoder stacks this runtime
         // materialized agree with the cohere descriptor's declared shape / block
@@ -585,22 +564,8 @@ impl CohereTranscribeGgmlExecutor {
         // Cohere must keep the request-selected GPU lane. Do not re-resolve a
         // provider, consult placement telemetry, or opt into a CPU decoder.
         let prefer_cpu_decoder = false;
-        let serve_batch_config =
-            cohere_serve_batch_config_from_server_policy(request.request_options.serve_batch);
-        let decoder_config = cohere_decoder_graph_config(backend, prefer_cpu_decoder);
-        let can_use_serve_batch = !skip_serve_batch
-            && decoder_config.backend.is_gpu_class()
-            && !decoder_config.use_scheduler
-            && resolved_runtime.output_plan() == GgmlDecodeOutputPlan::FullLogits
-            // The generic owner currently requires a persistent batched graph;
-            // no evidence means FreshGraph, so production Cohere serve-batch is
-            // deliberately disabled rather than silently reusing topology.
-            && resolved_runtime.reuse_mode() == GgmlDecodeReuseMode::ReusableGraph;
-        let serve_batch_active = serve_batch_config.is_some() && can_use_serve_batch;
-        let greedy_step_output_mode = cohere_greedy_step_output_mode(
-            resolved_runtime,
-            skip_serve_batch || !allow_unified_runtime || serve_batch_active,
-        );
+        let greedy_step_output_mode =
+            cohere_greedy_step_output_mode(resolved_runtime, !allow_unified_runtime);
         let unified_runtime = if let Some((_, ticket)) = &cpu_demand {
             Some(self.checkout_cpu_session(
                 request,
@@ -610,11 +575,7 @@ impl CohereTranscribeGgmlExecutor {
                 decoder_state,
                 execution_lane.clone(),
             )?)
-        } else if cohere_unified_runtime_enabled(
-            allow_unified_runtime,
-            resolved_runtime,
-            serve_batch_active,
-        ) {
+        } else if cohere_unified_runtime_enabled(allow_unified_runtime, resolved_runtime) {
             Some(self.checkout_unified_gpu_runtime(
                 preflight,
                 Arc::clone(&prepared_runtime_owner),
@@ -670,66 +631,6 @@ impl CohereTranscribeGgmlExecutor {
                 request.execution_context.unstable_decode_text_observer(),
             )
             .map_err(map_decoder_error)?
-        } else if let Some(serve_batch_config) = serve_batch_config.filter(|_| can_use_serve_batch)
-        {
-            let decode_config = cohere_serve_batch_decode_config(
-                &initial_prompt_tokens,
-                prepared_runtime.metadata,
-                encoder_output.frame_count,
-                decoder_state,
-                eos_token_id,
-                &prepared_runtime.tokenizer,
-                request.request_options.phrase_bias.as_ref(),
-            )
-            .map_err(|error| CohereTranscribeGgmlExecutorError::DecoderFailed {
-                reason: error.to_string(),
-            })?;
-            submit_cohere_serve_batch_job(
-                &self.serve_batch_engines,
-                serve_batch_config,
-                CohereServeBatchJob {
-                    runtime_cache_path: canonical_runtime_cache_path(runtime_path),
-                    build_identity:
-                        crate::models::ggml_asr_executor::serve_batch_build_identity_for_request(
-                            &request.request_options,
-                            "cohere",
-                            decoder_config.backend,
-                            runtime_source,
-                        ),
-                    backend: decoder_config.backend,
-                    lane: execution_lane.clone(),
-                    output_plan: resolved_runtime.output_plan(),
-                    reuse_mode: resolved_runtime.reuse_mode(),
-                    uses_scheduler: decoder_config.use_scheduler,
-                    decoder_weights: prepared_runtime.decoder_weights.clone(),
-                    decoder_state,
-                    tokenizer: prepared_runtime.tokenizer.clone(),
-                    metadata: prepared_runtime.metadata,
-                    // Moved (not cloned): this branch is the last use of
-                    // `encoder_output` -- the `else` branch below only
-                    // borrows it, and nothing reads it after the if/else.
-                    encoder_output,
-                    decode_config,
-                    text_postprocess_kind: cohere_serve_batch_text_postprocess_kind().map_err(
-                        |error| CohereTranscribeGgmlExecutorError::DecoderFailed {
-                            reason: error.to_string(),
-                        },
-                    )?,
-                    word_timestamps: request.request_options.word_timestamps,
-                    audio_duration_seconds: audio_duration,
-                    prefer_cpu_backend: prefer_cpu_decoder,
-                    execution_context: Arc::clone(&request.execution_context),
-                },
-            )
-            .map_err(|error| match error.unavailable_retryable() {
-                Some(retryable) => CohereTranscribeGgmlExecutorError::ServeBatchUnavailable {
-                    reason: error.to_string(),
-                    retryable,
-                },
-                None => CohereTranscribeGgmlExecutorError::DecoderFailed {
-                    reason: error.to_string(),
-                },
-            })?
         } else {
             self.decode_with_owned_cohere_decoder_runtime(
                 preflight.runtime_source.content_id(),
@@ -801,7 +702,6 @@ impl CohereTranscribeGgmlExecutor {
             self.cpu_sessions
                 .evict_where(|key| key.content.pack_content_id == pack_content_id);
         }
-        shutdown_cohere_serve_batch_engines(&self.serve_batch_engines);
     }
 }
 
@@ -1399,12 +1299,11 @@ impl GgmlAsrViewExecutor for CohereTranscribeGgmlExecutor {
         request: &GgmlAsrExecutionViewRequest,
     ) -> Result<GgmlAsrExecutionResult, GgmlAsrExecutionError> {
         // Offline decode: no token observer, batch worker allowed.
-        self.execute_inner(request, false, true)
+        self.execute_inner(request, true)
             .map_err(|error| cohere_execute_error_to_ggml(self, error, request))
     }
 
     fn unload_idle_state(&self) {
-        shutdown_cohere_serve_batch_engines(&self.serve_batch_engines);
         self.encoder_runtimes.clear();
         self.decoder_runtimes.clear();
         self.unified_gpu_runtimes.clear();
@@ -1420,7 +1319,7 @@ impl CohereTranscribeGgmlExecutor {
         &self,
         request: &GgmlAsrExecutionViewRequest,
     ) -> Result<GgmlAsrExecutionResult, GgmlAsrExecutionError> {
-        self.execute_inner(request, true, false)
+        self.execute_inner(request, false)
             .map_err(|error| cohere_execute_error_to_ggml(self, error, request))
     }
 }
@@ -1431,9 +1330,6 @@ fn cohere_execute_error_to_ggml(
     request: &GgmlAsrExecutionViewRequest,
 ) -> GgmlAsrExecutionError {
     match error {
-        CohereTranscribeGgmlExecutorError::ServeBatchUnavailable { reason, retryable } => {
-            GgmlAsrExecutionError::ServeBatchUnavailable { reason, retryable }
-        }
         error => GgmlAsrExecutionError::ExecutorFailed {
             executor_id: GgmlAsrViewExecutor::executor_id(executor),
             adapter_id: request.selected_family.adapter_id,
@@ -1463,7 +1359,6 @@ impl GgmlAsrStreamingExecutor for CohereTranscribeGgmlExecutor {
     }
 
     fn unload_idle_state(&self) {
-        shutdown_cohere_serve_batch_engines(&self.serve_batch_engines);
         self.encoder_runtimes.clear();
         self.decoder_runtimes.clear();
         self.unified_gpu_runtimes.clear();
@@ -1645,7 +1540,6 @@ fn build_cohere_carry_prompt_token_ids(
 
 #[cfg(test)]
 mod tests {
-    use std::ffi::OsString;
 
     use super::*;
     use crate::api::backend::{NativeBackend, TranscriptionBackend};
@@ -1977,7 +1871,6 @@ mod tests {
     #[test]
     fn cohere_cpu_session_matches_legacy_decode_and_respects_request_modes() {
         use crate::api::backend::WorkProgressObserver;
-        use crate::models::serve_batch_env::ServeBatchPolicy;
         for tier in ["fp16", "q8_0"] {
             let temp = tempfile::tempdir().unwrap();
             let path = temp.path().join("cohere-runtime.gguf");
@@ -2009,19 +1902,11 @@ mod tests {
             let executor = CohereTranscribeGgmlExecutor::default();
             with_cohere_cpu_candidate(&direct, || executor.execute_view(&direct)).unwrap();
             assert_eq!(executor.cpu_sessions.usage_for_test().0, 0);
-            let mut request = runtime_ready_request(object);
+            let request = runtime_ready_request(object);
             let legacy =
                 with_cohere_cpu_candidate(&request, || executor.execute_streaming(&request))
                     .expect("legacy decode");
             assert_eq!(executor.cpu_sessions.usage_for_test().0, 0);
-            request.request_options.serve_batch = ServeBatchPolicy {
-                max_native_sessions: 2,
-            };
-            let batch = with_cohere_cpu_candidate(&request, || executor.execute_view(&request))
-                .expect("serve-batch policy still falls back to the legacy CPU owner");
-            assert_eq!(executor.cpu_sessions.usage_for_test().0, 0);
-            assert_eq!(batch.transcription, legacy.transcription);
-            request.request_options.serve_batch = ServeBatchPolicy::serial();
             let old_builds = cohere_runtime_build_counts_for_test();
             for _ in 0..2 {
                 let pooled =
@@ -2494,33 +2379,6 @@ mod tests {
                  and takes a slot back"
             );
         });
-    }
-
-    #[test]
-    fn cohere_executor_serve_batch_policy_keeps_cpu_path_available() {
-        crate::test_process_env::with_test_process_env(
-            [("OPENASR_GGML_BACKEND", Some(OsString::from("cpu")))],
-            || {
-                let temp = tempfile::tempdir().expect("tempdir");
-                let runtime_path = temp.path().join("cohere-runtime.gguf");
-                let spec =
-                    TinyGgufFixtureSpec::cohere_oasr_v1_runtime_ready("cohere-runtime-fixture");
-                write_tiny_gguf_runtime_source(&runtime_path, &spec).expect("write fixture");
-
-                let executor = CohereTranscribeGgmlExecutor::default();
-                let mut request = runtime_ready_request(runtime_path);
-                request.request_options.serve_batch =
-                    crate::models::serve_batch_env::ServeBatchPolicy {
-                        max_native_sessions: 2,
-                    };
-                let result = executor
-                    .execute_view(&request)
-                    .expect("CPU path should remain available when serve batch is enabled");
-                assert!(
-                    result.transcription.text.is_ascii() || !result.transcription.text.is_empty()
-                );
-            },
-        );
     }
 
     #[test]

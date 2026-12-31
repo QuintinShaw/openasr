@@ -508,8 +508,8 @@ pub struct TranscriptionRequest {
     pub phrase_bias: Option<PhraseBiasConfig>,
     pub inference_threads: Option<u16>,
     pub execution_target: Option<ExecutionTarget>,
-    /// Server-owned upper bound for concurrent native sessions of this model.
-    /// `None` keeps non-server callers serial.
+    /// Legacy field kept for source compatibility. It no longer affects decoding
+    /// or the server’s per-model admission limit.
     pub serve_batch_max_native_sessions: Option<usize>,
     pub word_timestamps: bool,
     /// Opt-in refinement tier (`--word-timestamps=aligned` / API

@@ -198,14 +198,6 @@ pub(crate) async fn stream_transcription(
     } else {
         openasr_core::RequestSource::ServerTranscribe
     };
-    if runtime.backend == openasr_core::BackendKind::Native {
-        parsed.request.serve_batch_max_native_sessions = Some(
-            runtime
-                .native_execution
-                .max_concurrent_sessions_per_model()
-                .get(),
-        );
-    }
     if matches!(
         parsed.response_format,
         ResponseFormat::Srt | ResponseFormat::Vtt

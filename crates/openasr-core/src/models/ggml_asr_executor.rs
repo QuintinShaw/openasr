@@ -14,7 +14,7 @@ use crate::ggml_runtime::{
 };
 use crate::models::native_execution_services::ExecutionLaneKey;
 use crate::{
-    GgmlExecutionCapability, GgmlFamilyAdapterDescriptor, GgmlRuntimeSource, LongFormOptions,
+    GgmlExecutionCapability, GgmlFamilyAdapterDescriptor, LongFormOptions,
     NativeAsrBackpressurePolicy, NativeAsrSession, PcmSlice, PhraseBiasConfig, RealtimeAudioFormat,
     RequestExecutionContext, Transcription, TranscriptionTask,
 };
@@ -41,21 +41,8 @@ impl GgmlAsrBackendPreference {
     }
 }
 
-/// Stable cache/engine identity for reusable native runtime state.
-///
-/// `pack_content_id` is a content proof, never a bare path, and is the
-/// *entire* identity: two `RuntimeBuildIdentity` values with the same
-/// content id, route, and options fingerprint are always interchangeable.
-/// There is deliberately no invalidation generation/epoch here -- baking a
-/// shared process-wide counter into this identity was an audited bug (one
-/// idle unload / serve-batch owner shutdown / pack replace anywhere in the
-/// process invalidated every resident identity, not just the one that
-/// actually changed; see `runtime_cache_coordinator`'s module doc comment).
-/// A pack replace already changes `pack_content_id` on its own; idle unload
-/// and serve-batch owner shutdown now evict their own registries/caches
-/// explicitly (see each family's `unload_idle_state` /
-/// `shutdown_*_serve_batch_engines`) instead of relying on this identity
-/// going stale.
+/// Legacy runtime identity retained for callers of the public GGML API.
+/// Built-in decoders key their owners by verified pack content and execution lane.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct RuntimeBuildIdentity {
     /// Content identity: `sha256:<hex>` for real pack bytes, or an explicit
@@ -101,26 +88,6 @@ impl RuntimeBuildIdentity {
     pub fn content_id_from_sha256_hex(sha256_hex: &str) -> String {
         crate::models::runtime_cache_coordinator::content_id_from_sha256_hex(sha256_hex)
     }
-}
-
-/// Builds the effective serve-batch / runtime-cache identity for one request.
-///
-/// Always binds a content-derived pack id, taken from `runtime_source`'s
-/// already-open handle (`GgmlRuntimeSource::content_id`) -- never re-derived
-/// from a bare path, which would reopen a file this request already has open
-/// and admitted. Explicit request identities override the content id only
-/// when the caller already supplies a verified/fake binding.
-pub(crate) fn serve_batch_build_identity_for_request(
-    options: &GgmlAsrExecutionOptions,
-    family: &str,
-    backend: crate::ggml_runtime::GgmlCpuGraphBackend,
-    runtime_source: &GgmlRuntimeSource,
-) -> RuntimeBuildIdentity {
-    RuntimeBuildIdentity::resolve_for_request(
-        options.runtime_build_identity.as_ref(),
-        format!("{family}:{backend:?}"),
-        runtime_source.content_id(),
-    )
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -789,13 +756,7 @@ pub struct GgmlAsrExecutionOptions {
     /// Keeping it crate-private prevents direct callers from overriding an
     /// already-resolved accelerator contract.
     pub(crate) auto_prefer_cpu_decoder_for_multichunk_metal: bool,
-    /// Server-owned offline batching policy. The CLI and every non-server call
-    /// retain `serial`; only the server derives this from its native-session
-    /// admission limit.
-    pub(crate) serve_batch: crate::models::serve_batch_env::ServeBatchPolicy,
-    /// Verified cache identity for reusable native runtime state. Absent until
-    /// the pack-content resolver supplies one; executors must not substitute a
-    /// path-only identity.
+    /// Legacy field kept for source compatibility; built-in decoders ignore it.
     pub runtime_build_identity: Option<RuntimeBuildIdentity>,
 }
 
@@ -850,7 +811,6 @@ impl GgmlAsrExecutionOptions {
             longform_chunk_count_hint: None,
             concurrent_slice_width: 0,
             auto_prefer_cpu_decoder_for_multichunk_metal: false,
-            serve_batch: crate::models::serve_batch_env::ServeBatchPolicy::serial(),
             runtime_build_identity: None,
         }
     }
@@ -893,7 +853,7 @@ pub struct GgmlAsrExecutionRequest {
     /// call site an executor threads this value to (directly, or via a
     /// sub-request/job object copying it forward) observes the identical
     /// value the request was built with, including across an OS-thread
-    /// boundary such as qwen's serve-batch worker.
+    /// boundary using an owned request.
     pub resolved_runtime: crate::ggml_runtime::ResolvedFamilyRuntimeInput,
     /// Cancel/pause/resume control and request id for this decode, carried
     /// explicitly rather than through the (removed) thread-local
@@ -1209,10 +1169,8 @@ pub enum GgmlAsrExecutionError {
     /// `BackendError::ExecutionDevice*` without string recovery.
     #[error(transparent)]
     ExecutionRoute(#[from] crate::device::execution_route::ExecutionRouteError),
-    /// A transient serve-batch failure (queue saturation / owner gone / GPU step
-    /// hung) carried out of the executor so the backend can map it to a retryable
-    /// HTTP status instead of a generic 500. `retryable == true` => queue full
-    /// (429); `retryable == false` => owner disconnected / reply timed out (503).
+    /// Legacy executor error retained for API compatibility. Built-in decoders
+    /// no longer emit it. The server maps `retryable` to 429, otherwise 503.
     #[error("{reason}")]
     ServeBatchUnavailable { reason: String, retryable: bool },
 }
@@ -2255,65 +2213,6 @@ mod tests {
         );
         assert_eq!(resolved.pack_content_id, "verified-content-a");
         assert_eq!(resolved.route, "whisper:gpu");
-    }
-
-    #[test]
-    fn production_pack_content_id_misses_same_path_byte_replacement() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("same-path.gguf");
-        let write = |payload: &[u8]| {
-            let mut bytes = b"GGUF".to_vec();
-            bytes.extend_from_slice(payload);
-            std::fs::write(&path, bytes).expect("write pack");
-        };
-        let source_content_id = |path: &std::path::Path| -> String {
-            crate::validate_ggml_runtime_source_path(path)
-                .expect("validate runtime source")
-                .content_id()
-                .to_string()
-        };
-
-        write(b"content-a-bytes");
-        let id_a = source_content_id(&path);
-        write(b"content-b-bytes-different");
-        let id_b = source_content_id(&path);
-        assert!(id_a.starts_with("sha256:"), "got {id_a}");
-        assert!(id_b.starts_with("sha256:"), "got {id_b}");
-        assert_ne!(
-            id_a, id_b,
-            "same path with different pack bytes must not share content id"
-        );
-
-        let options = GgmlAsrExecutionOptions::default();
-        write(b"content-a-bytes");
-        let identity_a = serve_batch_build_identity_for_request(
-            &options,
-            "whisper",
-            crate::ggml_runtime::GgmlCpuGraphBackend::Gpu,
-            &crate::validate_ggml_runtime_source_path(&path).expect("validate a"),
-        );
-        write(b"content-b-bytes-different");
-        let identity_b = serve_batch_build_identity_for_request(
-            &options,
-            "whisper",
-            crate::ggml_runtime::GgmlCpuGraphBackend::Gpu,
-            &crate::validate_ggml_runtime_source_path(&path).expect("validate b"),
-        );
-        assert_eq!(identity_a.pack_content_id, id_a);
-        assert_eq!(identity_b.pack_content_id, id_b);
-        assert_ne!(identity_a.pack_content_id, identity_b.pack_content_id);
-        assert_eq!(identity_a.route, identity_b.route);
-
-        // Re-resolving (a fresh source, exactly like a new request) against
-        // unchanged (post-rewrite) bytes must return an identity equal to
-        // `identity_b` -- nothing left to bump spuriously.
-        let identity_again = serve_batch_build_identity_for_request(
-            &options,
-            "whisper",
-            crate::ggml_runtime::GgmlCpuGraphBackend::Gpu,
-            &crate::validate_ggml_runtime_source_path(&path).expect("validate again"),
-        );
-        assert_eq!(identity_again, identity_b);
     }
 
     /// Structural proof that `execution_context` is required, not optional:

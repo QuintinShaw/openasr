@@ -456,9 +456,6 @@ pub(super) fn run_native_transcription_impl(
     request_options.rumble = request.rumble;
     request_options.task = request.task.unwrap_or_default();
     request_options.inference_threads = request.inference_threads.map(usize::from);
-    request_options.serve_batch = crate::models::serve_batch_env::ServeBatchPolicy {
-        max_native_sessions: request.serve_batch_max_native_sessions.unwrap_or(1).max(1),
-    };
     // VAD diarization needs word anchors to split multi-speaker transcript
     // segments at speaker-turn boundaries (X-ASR batch emits one monolithic
     // segment for the whole file). For most native families word timings are
@@ -490,12 +487,9 @@ pub(super) fn run_native_transcription_impl(
     let strip_forced_word_timestamps =
         (external_speakers || force_word_timestamps_for_segmentation) && !request.word_timestamps;
     request_options.word_timestamps_forced_for_diarization = strip_forced_word_timestamps;
-    // Decode-sensitive families preserve their ordinary decode when words
-    // are forced only for speaker attribution. Their batch lane also produces
-    // post-hoc estimates; batch eligibility is not proof of cross-attention
-    // anchors even if a particular request ultimately executes serially.
-    let word_timestamp_source = if (strip_forced_word_timestamps
-        || request_options.serve_batch.enabled())
+    // Decode-sensitive families preserve ordinary decode when words are
+    // forced only for speaker attribution.
+    let word_timestamp_source = if strip_forced_word_timestamps
         && selected_family.word_timestamps
             == crate::arch::OpenAsrWordTimestampStrategy::DecodeSensitive
     {

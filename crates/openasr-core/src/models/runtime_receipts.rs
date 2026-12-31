@@ -586,10 +586,8 @@ impl RuntimeReceiptCollector {
     /// no bytes and is never a substitute for pricing a native/system-memory
     /// owner; live reconciliation simply skips it after validating the typed
     /// `NoBrokerLease` binding.
-    pub(crate) fn no_broker_resource_descriptor(
-        &self,
-        kind: &str,
-    ) -> Option<RuntimeResourceDescriptor> {
+    #[cfg(test)]
+    fn no_broker_resource_descriptor(&self, kind: &str) -> Option<RuntimeResourceDescriptor> {
         Some(RuntimeResourceDescriptor {
             kind: self.digest(b"resource-kind", kind)?,
             placement: RuntimeOwnerPlacement::Unknown,
@@ -795,18 +793,6 @@ impl RuntimeReceiptCollector {
             },
         );
         true
-    }
-
-    pub(crate) fn record_notification_coalesced(&self) {
-        let mut state = self.lock_state();
-        if !self.state_is_available(&state) {
-            return;
-        }
-        state.dropped_notifications = state.dropped_notifications.saturating_add(1);
-        Self::mark_incomplete(
-            &mut state,
-            ReceiptCompletenessReason::NotificationCapacityExceeded,
-        );
     }
 
     pub(crate) fn acquire_resource(
@@ -1745,7 +1731,6 @@ mod tests {
         );
 
         first.record_reuse(None);
-        collector.record_notification_coalesced();
         drop(first);
         assert_eq!(collector.snapshot().events, before.events);
     }
@@ -2005,7 +1990,7 @@ mod tests {
             .acquire_resource(
                 owner.owner_id().unwrap(),
                 collector
-                    .no_broker_resource_descriptor("serve-batch.runtime-width=4")
+                    .no_broker_resource_descriptor("runtime.pool-capacity=4")
                     .unwrap(),
             )
             .expect("semantic marker receipt");

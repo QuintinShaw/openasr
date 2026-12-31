@@ -105,11 +105,6 @@ pub(crate) fn f32_to_f16_bits(value: f32) -> u16 {
     }
 }
 
-/// Convert a slice of `f32` values to f16 bit patterns element-wise.
-pub(crate) fn f32_slice_to_f16_bits(values: &[f32]) -> Vec<u16> {
-    values.iter().copied().map(f32_to_f16_bits).collect()
-}
-
 /// Convert an IEEE 754 binary16 bit pattern to its exact `f32` value. See the
 /// module docs for full semantics.
 pub(crate) fn f16_bits_to_f32(bits: u16) -> f32 {
@@ -268,13 +263,6 @@ mod tests {
         // not silently truncate.
         let value = f32::from_bits(0x3fff_ffff); // just under 2.0, rounds up to 2.0
         assert_eq!(bits(value), 0x4000);
-    }
-
-    #[test]
-    fn slice_conversion_matches_scalar() {
-        let values = [0.0_f32, 1.0, -2.5, f32::INFINITY];
-        let expected: Vec<u16> = values.iter().copied().map(f32_to_f16_bits).collect();
-        assert_eq!(f32_slice_to_f16_bits(&values), expected);
     }
 }
 

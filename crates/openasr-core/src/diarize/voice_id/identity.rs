@@ -1197,7 +1197,7 @@ mod tests {
         assert_eq!(segments[1].speaker_label.as_deref(), Some("SPEAKER_05"));
     }
 
-    /// The serve-batch contract: two independently decoded scopes both start
+    /// Two independently decoded scopes both start
     /// numbering at one, and those two `SPEAKER_01`s are unrelated. Splitting
     /// them apart is disambiguation's job and happens unconditionally, before
     /// this stage even looks for an embedder -- so the split survives even on
@@ -1307,7 +1307,7 @@ mod tests {
         )
     }
 
-    /// The stitch side of the serve-batch contract: two scopes decoded the same
+    /// At stitch time, two scopes may have decoded the same
     /// voice under their own numbering, and the acoustic evidence is what puts
     /// them back together.
     #[test]

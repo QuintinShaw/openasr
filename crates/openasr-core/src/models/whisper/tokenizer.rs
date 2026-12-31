@@ -16,7 +16,7 @@ use crate::models::gpt2_bpe::{
 };
 use crate::models::language::{WHISPER_LANGUAGE_CODES, language_control_token, normalize_language};
 // Re-exported at this path (rather than imported privately) because
-// `whisper::package_import` and `whisper::batched_decode` reach these three
+// `whisper::package_import` reaches these three
 // shared keys via `super::tokenizer::TOKENIZER_GGML_*`, matching how they
 // already pull `TOKENIZER_GGML_MODEL_VALUE_GPT2` from this module.
 pub(crate) use crate::models::oasr_metadata::{

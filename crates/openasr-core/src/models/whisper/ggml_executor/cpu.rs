@@ -131,7 +131,6 @@ impl Cache {
         let options = &request.request_options;
         let p = request.runtime_source_preflight();
         if backend != GgmlCpuGraphBackend::Cpu
-            || options.serve_batch.enabled()
             || options.word_timestamps
             || selection_evidence_requested()
             || crate::models::native_execution_services::session::SessionRequest::cpu_stages(

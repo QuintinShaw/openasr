@@ -115,8 +115,8 @@ use capabilities::{
     GPU_PROBE_NEGATIVE_TTL, GpuProbeCache, GpuProbeOutcome, GpuProbeState,
     METAL_FLASH_ATTN_EXT_SUPPORTED_HEAD_DIMS, backend_satisfies_execution_placement,
     flash_attn_ext_head_dim_supported_on_backend, gpu_probe_failed_log_message,
-    gpu_probe_log_message, native_argmax_first_op_supported_for_name,
-    resolve_native_gqa_capability, runtime_gpu_is_available, scheduler_allows_cpu_participants,
+    gpu_probe_log_message, resolve_native_gqa_capability, runtime_gpu_is_available,
+    scheduler_allows_cpu_participants,
 };
 pub(crate) use capabilities::{GgmlBackendCapabilities, GgmlNativeGqaCapability};
 use config::CpuThreadBudget;

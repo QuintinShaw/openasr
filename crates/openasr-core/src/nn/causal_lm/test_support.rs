@@ -6,7 +6,7 @@ use super::compile::{
 use super::config::qwen_llm_resolve_use_native_gqa;
 use super::logits::LlmFusedLogitsHeadSpec;
 use super::prefill::{
-    qwen_llm_prefill_uses_flash_attention_for_backend,
+    even_prefill_chunk_len, qwen_llm_prefill_uses_flash_attention_for_backend,
     qwen_llm_safe_gpu_prefill_query_tokens_for_backend,
 };
 use super::step::{build_fused_logits_top1, validate_fused_top1_token_id};
@@ -17,7 +17,7 @@ use super::{
     QwenDecoderContractGeometry, QwenFamilyLlmLayerTensorNames,
     QwenPreparedDecoderGraphCompileRequest, QwenQkvExecutionMode, QwenQkvWeightHandles,
     QwenWholeDecoderPlan, compile_qwen_whole_decoder_graph_from_prepared_plan,
-    even_prefill_chunk_len, quoted_qwen_decoder_system_memory_bytes, qwen_decoder_graph_config,
+    quoted_qwen_decoder_system_memory_bytes, qwen_decoder_graph_config,
     qwen_llm_graph_context_bytes, qwen_llm_stack_config, qwen_llm_uses_resident_kv_graph,
     resolve_qwen_family_production_kv_cache_policy,
 };
@@ -830,7 +830,7 @@ impl LlmWholeDecoderGraphExecutor {
             materialization_peak_staging_bytes: 0,
         };
         // Shared production policy for every family that builds this executor
-        // (qwen/mimo/firered2/moss/serve-batch). Discrete GPU and the
+        // (Qwen, MiMo, FireRed LLM and MOSS). Discrete GPU and the
         // unsupported geometries stay on Default.
         let policy = resolve_qwen_family_production_kv_cache_policy(
             executor.runner.backend_kind(),

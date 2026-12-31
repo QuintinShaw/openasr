@@ -1096,10 +1096,6 @@ mod pool {
     }
 
     impl<R: 'static> SessionWorker<R> {
-        pub(crate) fn same_owner(&self, other: &Self) -> bool {
-            Arc::ptr_eq(&self.worker, &other.worker)
-        }
-
         fn start<E: Send + 'static>(
             name: &'static str,
             owner: Option<RuntimeOwnerDescriptor>,
@@ -2119,7 +2115,7 @@ mod pool {
             assert_eq!(get().call_mut(|id| *id).unwrap(), id);
             journal.finish(false);
             let second = get();
-            assert!(!first.same_owner(&second));
+            assert!(!Arc::ptr_eq(&first.worker, &second.worker));
             assert_ne!(second.call_mut(|id| *id).unwrap(), id);
             let journal = ExecutionCacheJournalScope::begin();
             second.call_mut(|_| ()).unwrap();
@@ -2153,7 +2149,7 @@ mod pool {
             };
             let first = get();
             let peer = get();
-            assert!(first.same_owner(&peer));
+            assert!(Arc::ptr_eq(&first.worker, &peer.worker));
             let original = first.call_mut(|id| **id).unwrap();
             let flag = Arc::new(AtomicBool::new(true));
             {

@@ -2802,8 +2802,7 @@ fn resolved_family_runtime_output_plan_never_uses_provider_name_as_capability() 
 fn shipped_planner_cpu_supports_op_selects_native_first_max() {
     use super::{
         GgmlDecodeOutputContract, GgmlDecodeOutputPlan, RequestBackendPreference,
-        ResolvedFamilyRuntimeInput, native_argmax_first_op_supported_for_name,
-        native_first_max_compact_is_proven,
+        ResolvedFamilyRuntimeInput, native_first_max_compact_is_proven,
     };
     use crate::ggml_runtime::{GgmlBackendKind, ggml_available_devices};
 
@@ -2815,10 +2814,6 @@ fn shipped_planner_cpu_supports_op_selects_native_first_max() {
         cpu_device.supports_argmax_first(),
         "CPU must declare GGML_OP_ARGMAX_FIRST"
     );
-    assert!(native_argmax_first_op_supported_for_name(
-        GgmlCpuGraphBackend::Cpu,
-        &cpu_device.name,
-    ));
     assert!(native_first_max_compact_is_proven(
         GgmlCpuGraphBackend::Cpu,
         crate::device::execution_route::ExecutionProvider::Cpu,

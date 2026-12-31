@@ -362,7 +362,7 @@ where
 }
 
 /// Decode the accumulated audio for a streaming partial/final. Family-specific
-/// streaming decode keeps live-session semantics such as serve-batch bypass, while
+/// streaming decode keeps its live-session configuration, while
 /// the returned FINAL remains byte-identical to offline `execute()`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum StreamingDecodeKind {

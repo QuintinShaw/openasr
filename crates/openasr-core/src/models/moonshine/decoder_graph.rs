@@ -22,7 +22,6 @@ use crate::models::seq2seq_greedy_decode::{
     Seq2SeqGreedyDecodeError, Seq2SeqGreedyDecodeStepExecutor, Seq2SeqGreedyDecodeStepInput,
     Seq2SeqGreedyDecodeStepLogitsOutput, Seq2SeqGreedyDecodeStopReason,
 };
-use crate::models::seq2seq_step::{BatchStep, Prefill, StepError};
 use crate::models::seq2seq_word_timestamps::seq2seq_word_timestamps_from_generated_tokens;
 use crate::nn::decoder::{
     LlmResidentKvArena, Seq2SeqReusableDecodeGraph, allocate_zeroed_llm_resident_kv_arena,
@@ -424,30 +423,19 @@ impl MoonshineDecoderGraphRuntime {
         Ok(())
     }
 
-    pub(crate) fn new(
-        input: MoonshineDecoderRuntimeInput<'_>,
-        runtime_preflight: &GgufRuntimeSourcePreflight,
-    ) -> Result<Self, MoonshineDecoderGraphError> {
-        Self::new_with_greedy_step_output_mode(
-            input,
-            runtime_preflight,
-            DeviceGreedyStepOutputMode::FullLogits,
-        )
-    }
-
     pub(crate) fn new_with_greedy_step_output_mode(
         input: MoonshineDecoderRuntimeInput<'_>,
         runtime_preflight: &GgufRuntimeSourcePreflight,
         greedy_step_output_mode: DeviceGreedyStepOutputMode,
     ) -> Result<Self, MoonshineDecoderGraphError> {
-        Self::new_with_n_seq_and_runtime_config(
+        Self::new_with_n_seq_impl(
             input.decoder_weights,
             input.metadata,
             input.decoder_state,
             input.backend,
             input.graph_config,
             input.reuse_mode,
-            runtime_preflight,
+            RuntimeWeightSource::Verified(runtime_preflight),
             1,
             greedy_step_output_mode,
         )
@@ -468,55 +456,6 @@ impl MoonshineDecoderGraphRuntime {
             input.reuse_mode,
             RuntimeWeightSource::Reused(shared_weights, runtime_preflight),
             1,
-            greedy_step_output_mode,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    #[cfg(test)]
-    pub(crate) fn new_with_n_seq(
-        decoder_weights: &MoonshineDecoderWeights,
-        metadata: MoonshineExecutionMetadata,
-        decoder_state: Seq2SeqDecoderState,
-        backend: GgmlCpuGraphBackend,
-        runtime_preflight: &GgufRuntimeSourcePreflight,
-        n_seq: usize,
-        greedy_step_output_mode: DeviceGreedyStepOutputMode,
-    ) -> Result<Self, MoonshineDecoderGraphError> {
-        Self::new_with_n_seq_and_runtime_config(
-            decoder_weights,
-            metadata,
-            decoder_state,
-            backend,
-            moonshine_decoder_graph_config(backend),
-            GgmlDecodeReuseMode::ReusableGraph,
-            runtime_preflight,
-            n_seq,
-            greedy_step_output_mode,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn new_with_n_seq_and_runtime_config(
-        decoder_weights: &MoonshineDecoderWeights,
-        metadata: MoonshineExecutionMetadata,
-        decoder_state: Seq2SeqDecoderState,
-        backend: GgmlCpuGraphBackend,
-        graph_config: GgmlCpuGraphConfig,
-        reuse_mode: GgmlDecodeReuseMode,
-        runtime_preflight: &GgufRuntimeSourcePreflight,
-        n_seq: usize,
-        greedy_step_output_mode: DeviceGreedyStepOutputMode,
-    ) -> Result<Self, MoonshineDecoderGraphError> {
-        Self::new_with_n_seq_impl(
-            decoder_weights,
-            metadata,
-            decoder_state,
-            backend,
-            graph_config,
-            reuse_mode,
-            RuntimeWeightSource::Verified(runtime_preflight),
-            n_seq,
             greedy_step_output_mode,
         )
     }
@@ -790,7 +729,7 @@ impl MoonshineDecoderGraphRuntime {
         self.populate_cross_attention_cache_slot(0, encoder_output)
     }
 
-    pub(super) fn populate_cross_attention_cache_slot(
+    fn populate_cross_attention_cache_slot(
         &mut self,
         slot_index: usize,
         encoder_output: &MoonshineEncoderOutput,
@@ -909,20 +848,6 @@ impl MoonshineDecoderGraphRuntime {
         }
     }
 
-    pub(super) fn compute_incremental_step_logits(
-        &mut self,
-        token_id: u32,
-        position: usize,
-    ) -> Result<Vec<f32>, MoonshineDecoderGraphError> {
-        Ok(self
-            .compute_incremental_step_output_with_mode(
-                token_id,
-                position,
-                DeviceGreedyStepOutputMode::FullLogits,
-            )?
-            .logits)
-    }
-
     fn compute_incremental_step_output(
         &mut self,
         token_id: u32,
@@ -1023,143 +948,6 @@ impl MoonshineDecoderGraphRuntime {
             logits,
             top1,
         )
-    }
-
-    // Wired by the moonshine serve-batch owner thread in the follow-up step.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(super) fn compute_reused_batched_step_logits(
-        &mut self,
-        token_ids: &[u32],
-        positions: &[usize],
-        total_tokens_by_sequence: &[usize],
-    ) -> Result<Vec<f32>, MoonshineDecoderGraphError> {
-        if !self.supports_reusable_decode_graph() {
-            return Err(MoonshineDecoderGraphError::InvalidInput {
-                reason: "moonshine batched decode requires ReusableGraph evidence".to_string(),
-            });
-        }
-        let logical_max_positions = self.decoder_state.self_attention.logical_positions;
-        let step = BatchStep::new(
-            "moonshine",
-            self.n_seq,
-            logical_max_positions,
-            token_ids,
-            positions,
-            total_tokens_by_sequence,
-        )?;
-        let needs_build = self
-            .reuse
-            .as_ref()
-            .map(|reuse| {
-                reuse.is_poisoned()
-                    || reuse.max_positions != logical_max_positions
-                    || reuse.n_seq != self.n_seq
-            })
-            .unwrap_or(true);
-        if needs_build {
-            self.build_reusable_decode_graph(DeviceGreedyStepOutputMode::FullLogits)?;
-        }
-
-        let reuse = self
-            .reuse
-            .as_mut()
-            .expect("moonshine batched reusable decode graph built above");
-        step.run(reuse, self.metadata.vocab_size)
-            .map_err(Into::into)
-    }
-
-    pub(super) fn compute_batched_prefill_logits(
-        &mut self,
-        prompt_tokens: &[u32],
-    ) -> Result<Vec<f32>, MoonshineDecoderGraphError> {
-        if !self.supports_reusable_decode_graph() {
-            return Err(MoonshineDecoderGraphError::InvalidInput {
-                reason: "moonshine batched prefill requires ReusableGraph evidence".to_string(),
-            });
-        }
-        let token_count = prompt_tokens.len();
-        let prefill = Prefill::new(
-            "moonshine",
-            self.n_seq,
-            self.decoder_state.self_attention.logical_positions,
-            prompt_tokens,
-        )?;
-        self.reuse = None;
-        self.ensure_resident_self_kv_arena()?;
-        let resident_layers = self
-            .resident_kv
-            .as_ref()
-            .expect("moonshine resident self-KV arena initialized above")
-            .graph_tensors();
-
-        let d_model = self.metadata.d_model;
-        let heads = self.metadata.n_heads;
-        let head_dim = self.metadata.head_dim;
-        let frame_count = self.cross_frame_count;
-
-        let mut graph = self.runner.start_graph();
-        let attention_mask = graph
-            .new_tensor_4d_f16(
-                token_count,
-                token_count,
-                1,
-                self.n_seq,
-                "moonshine_prefill_self_mask",
-            )
-            .map_err(build_err("ggml_new_tensor_4d(prefill_mask)"))?;
-        let inputs = prefill.inputs(&mut graph, attention_mask)?;
-        let mut state = graph
-            .get_rows(self.embedding.as_graph_tensor(), inputs.token)
-            .map_err(build_err("ggml_get_rows(prefill_emb)"))?;
-
-        for (layer_idx, layer) in self.layers.iter().enumerate() {
-            let cross = &self.cross_layers[layer_idx];
-            let (self_k, self_v) = resident_layers[layer_idx];
-            state = run_resident_decoder_layer(
-                &mut graph,
-                &self.arena,
-                state,
-                layer,
-                cross,
-                self_k,
-                self_v,
-                inputs.row,
-                inputs.position,
-                Some(attention_mask),
-                ResidentPass::Prefill { token_count },
-                frame_count,
-                d_model,
-                heads,
-                head_dim,
-                self.metadata.decoder_ffn_dim,
-                self.metadata.rotary_dim,
-                self.metadata.decoder_max_context,
-                self.decoder_state.self_attention.resident_positions,
-                self.metadata.rope_theta,
-                self.n_seq,
-            )?;
-        }
-
-        state = apply_weighted_norm(
-            &graph,
-            state,
-            self.arena.graph_tensor(self.out_norm),
-            "prefill_dec_out_norm",
-        )?;
-        let last = view_batched_last_token(&graph, state, d_model, token_count, self.n_seq)?;
-        let logits = graph
-            .mul_mat(self.embedding.as_graph_tensor(), last)
-            .map_err(build_err("ggml_mul_mat(prefill_logits)"))?;
-        let mask_bits = build_batched_causal_mask_f16_bits(token_count, self.n_seq)?;
-        prefill
-            .run(
-                &mut graph,
-                inputs,
-                logits,
-                self.metadata.vocab_size,
-                &mask_bits,
-            )
-            .map_err(Into::into)
     }
 
     fn build_reusable_decode_graph(
@@ -1474,9 +1262,8 @@ impl MoonshineDecoderGraphRuntime {
         graph
             .set_output(output_root)
             .map_err(build_err("ggml_set_output(logits)"))?;
-        // Allocate the fresh step graph through the scheduler's gallocr
-        // before uploading inputs, mirroring the single-step reuse graph and
-        // batched prefill above.
+        // Plan the fresh step graph before uploading inputs, as for the
+        // reusable graph.
         graph
             .prepare_outputs_for_upload(&[output_root])
             .map_err(build_err("ggml_prepare_outputs(logits)"))?;
@@ -1524,7 +1311,6 @@ fn map_device_top1_token(
 /// KV window, which need not match the capacity of the resident allocation.
 #[derive(Clone, Copy)]
 enum ResidentPass {
-    Prefill { token_count: usize },
     Step { max_context: usize },
     CpuStep { visible: usize },
 }
@@ -1532,16 +1318,8 @@ enum ResidentPass {
 impl ResidentPass {
     fn lengths(self) -> (usize, usize) {
         match self {
-            Self::Prefill { token_count } => (token_count, token_count),
             Self::CpuStep { visible } => (1, visible),
             Self::Step { max_context } => (1, max_context),
-        }
-    }
-
-    fn label(self, step: &'static str, prefill: &'static str) -> &'static str {
-        match self {
-            Self::Prefill { .. } => prefill,
-            Self::Step { .. } | Self::CpuStep { .. } => step,
         }
     }
 }
@@ -1578,26 +1356,11 @@ fn run_resident_decoder_layer<'a>(
         graph,
         state,
         arena.graph_tensor(layer.attn_norm),
-        pass.label("dec_attn_norm", "prefill_dec_attn_norm"),
+        "dec_attn_norm",
     )?;
-    let q = matmul(
-        graph,
-        layer.attn_q,
-        normed,
-        pass.label("dec_q", "prefill_dec_q"),
-    )?;
-    let k = matmul(
-        graph,
-        layer.attn_k,
-        normed,
-        pass.label("dec_k", "prefill_dec_k"),
-    )?;
-    let v = matmul(
-        graph,
-        layer.attn_v,
-        normed,
-        pass.label("dec_v", "prefill_dec_v"),
-    )?;
+    let q = matmul(graph, layer.attn_q, normed, "dec_q")?;
+    let k = matmul(graph, layer.attn_k, normed, "dec_k")?;
+    let v = matmul(graph, layer.attn_v, normed, "dec_v")?;
 
     let q = rope_resident_heads_for_attn(
         graph,
@@ -1610,7 +1373,7 @@ fn run_resident_decoder_layer<'a>(
         rope_max_context,
         rope_theta,
         n_seq,
-        pass.label("dec_q_rope", "prefill_dec_q_rope"),
+        "dec_q_rope",
     )?;
     let k = rope_resident_heads_for_attn(
         graph,
@@ -1623,29 +1386,16 @@ fn run_resident_decoder_layer<'a>(
         rope_max_context,
         rope_theta,
         n_seq,
-        pass.label("dec_k_rope", "prefill_dec_k_rope"),
+        "dec_k_rope",
     )?;
-    let v = reshape_for_attn_with_n_seq(
-        graph,
-        v,
-        head_dim,
-        heads,
-        token_count,
-        n_seq,
-        pass.label("dec_v_attn", "prefill_dec_v_attn"),
-    )?;
+    let v =
+        reshape_for_attn_with_n_seq(graph, v, head_dim, heads, token_count, n_seq, "dec_v_attn")?;
     let k = graph
         .set_kv_rows(self_k_cache, k, row_index)
-        .map_err(build_err(pass.label(
-            "ggml_set_rows(dec_self_k_cache)",
-            "ggml_set_rows(prefill_dec_self_k_cache)",
-        )))?;
+        .map_err(build_err("ggml_set_rows(dec_self_k_cache)"))?;
     let v = graph
         .set_kv_rows(self_v_cache, v, row_index)
-        .map_err(build_err(pass.label(
-            "ggml_set_rows(dec_self_v_cache)",
-            "ggml_set_rows(prefill_dec_self_v_cache)",
-        )))?;
+        .map_err(build_err("ggml_set_rows(dec_self_v_cache)"))?;
     let element_size = match pass {
         ResidentPass::CpuStep { .. } => std::mem::size_of::<f32>(),
         _ => std::mem::size_of::<u16>(),
@@ -1659,7 +1409,7 @@ fn run_resident_decoder_layer<'a>(
         heads,
         resident_max_context,
         n_seq,
-        pass.label("dec_self_k_view", "prefill_dec_self_k_view"),
+        "dec_self_k_view",
     )?;
     let v = view_self_kv_prefix(
         graph,
@@ -1670,7 +1420,7 @@ fn run_resident_decoder_layer<'a>(
         heads,
         resident_max_context,
         n_seq,
-        pass.label("dec_self_v_view", "prefill_dec_self_v_view"),
+        "dec_self_v_view",
     )?;
 
     let context = if matches!(pass, ResidentPass::CpuStep { .. }) && self_mask.is_some() {
@@ -1697,18 +1447,13 @@ fn run_resident_decoder_layer<'a>(
             heads,
             d_model,
             n_seq,
-            pass.label("dec_self", "prefill_dec_self"),
+            "dec_self",
         )?
     };
-    let attn = matmul(
-        graph,
-        layer.attn_o,
-        context,
-        pass.label("dec_self_o", "prefill_dec_self_o"),
-    )?;
-    let state = graph.add(attn_input, attn).map_err(build_err(
-        pass.label("dec_self_residual", "prefill_dec_self_residual"),
-    ))?;
+    let attn = matmul(graph, layer.attn_o, context, "dec_self_o")?;
+    let state = graph
+        .add(attn_input, attn)
+        .map_err(build_err("dec_self_residual"))?;
 
     run_cross_attention_and_ffn(
         graph,
@@ -2099,16 +1844,10 @@ fn rope_resident_heads_for_attn<'a>(
     }
     let roped = graph
         .reshape_4d(roped, head_dim, heads, token_count, n_seq)
-        .map_err(build_err(pass.label(
-            "ggml_reshape_4d(rope_batch_attn)",
-            "ggml_reshape_4d(rope_prefill_attn)",
-        )))?;
+        .map_err(build_err("ggml_reshape_4d(rope_batch_attn)"))?;
     let permuted = graph
         .permute(roped, 0, 2, 1, 3)
-        .map_err(build_err(pass.label(
-            "ggml_permute(rope_batch_attn)",
-            "ggml_permute(rope_prefill_attn)",
-        )))?;
+        .map_err(build_err("ggml_permute(rope_batch_attn)"))?;
     graph.cont(permuted).map_err(build_err(step))
 }
 
@@ -2354,40 +2093,6 @@ fn view_last_token<'a>(
         .map_err(build_err("ggml_view_2d(last_token)"))
 }
 
-fn view_batched_last_token<'a>(
-    graph: &GgmlCpuGraphBuilder<'a>,
-    state: GgmlCpuTensor<'a>,
-    d_model: usize,
-    token_count: usize,
-    n_seq: usize,
-) -> Result<GgmlCpuTensor<'a>, MoonshineDecoderGraphError> {
-    if token_count == 0 || n_seq == 0 {
-        return Err(MoonshineDecoderGraphError::InvalidInput {
-            reason: "batched moonshine last-token view requires positive token_count and n_seq"
-                .to_string(),
-        });
-    }
-    if n_seq == 1 {
-        return view_last_token(graph, state, d_model, token_count);
-    }
-    let contiguous = graph
-        .cont(state)
-        .map_err(build_err("ggml_cont(batched_last_token)"))?;
-    let element_size = std::mem::size_of::<f32>();
-    let column_stride = d_model
-        .checked_mul(token_count)
-        .and_then(|value| value.checked_mul(element_size))
-        .ok_or(MoonshineDecoderGraphError::ShapeOverflow)?;
-    let offset = token_count
-        .checked_sub(1)
-        .and_then(|index| index.checked_mul(d_model))
-        .and_then(|value| value.checked_mul(element_size))
-        .ok_or(MoonshineDecoderGraphError::ShapeOverflow)?;
-    graph
-        .view_2d(contiguous, d_model, n_seq, column_stride, offset)
-        .map_err(build_err("ggml_view_2d(batched_last_token)"))
-}
-
 fn matmul<'a>(
     graph: &GgmlCpuGraphBuilder<'a>,
     weight: GgmlLoadedTensor,
@@ -2431,27 +2136,6 @@ fn build_causal_mask_f16_bits(
         }
     }
     Ok(Arc::<[u16]>::from(values.into_boxed_slice()))
-}
-
-fn build_batched_causal_mask_f16_bits(
-    token_count: usize,
-    n_seq: usize,
-) -> Result<Vec<u16>, MoonshineDecoderGraphError> {
-    if n_seq == 0 {
-        return Err(MoonshineDecoderGraphError::InvalidInput {
-            reason: "batched moonshine causal mask requires n_seq > 0".to_string(),
-        });
-    }
-    let single = build_causal_mask_f16_bits(token_count)?;
-    let total = single
-        .len()
-        .checked_mul(n_seq)
-        .ok_or(MoonshineDecoderGraphError::ShapeOverflow)?;
-    let mut values = Vec::with_capacity(total);
-    for _ in 0..n_seq {
-        values.extend_from_slice(single.as_ref());
-    }
-    Ok(values)
 }
 
 fn tokens_as_i32(tokens: &[u32]) -> Result<Vec<i32>, MoonshineDecoderGraphError> {
@@ -2542,17 +2226,6 @@ fn upload_layer(
     )
 }
 
-impl From<StepError> for MoonshineDecoderGraphError {
-    fn from(error: StepError) -> Self {
-        match error {
-            StepError::Invalid(reason) => Self::InvalidInput { reason },
-            StepError::Overflow => Self::ShapeOverflow,
-            StepError::Build(step, source) => Self::GraphBuildFailed { step, source },
-            StepError::Execution(reason) => Self::GraphExecutionFailed { reason },
-        }
-    }
-}
-
 fn build_err(step: &'static str) -> impl Fn(GgmlCpuGraphError) -> MoonshineDecoderGraphError {
     move |source| MoonshineDecoderGraphError::GraphBuildFailed { step, source }
 }
@@ -2575,14 +2248,7 @@ mod tests {
         ));
     }
 
-    const MOONSHINE_BATCH_REAL_PACK_ENV: &str = "OPENASR_MOONSHINE_BATCH_REAL_PACK";
-
-    #[test]
-    fn fresh_graph_rejects_batch_prefill_before_resident_state_allocation() {
-        assert!(!reuse_mode_allows_persistent_graph(
-            GgmlDecodeReuseMode::FreshGraph,
-        ));
-    }
+    const MOONSHINE_REAL_PACK_ENV: &str = "OPENASR_MOONSHINE_REAL_PACK";
 
     fn read_runtime_source_preflight(runtime_path: &Path) -> GgufRuntimeSourcePreflight {
         let runtime_source =
@@ -2667,20 +2333,19 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires OPENASR_MOONSHINE_BATCH_REAL_PACK pointing to a verified Moonshine pack"]
+    #[ignore = "requires OPENASR_MOONSHINE_REAL_PACK pointing to a verified Moonshine pack"]
     fn fresh_cpu_self_kv_matches_full_prefix_after_restart() {
         cpu_self_kv_after_restart(GgmlDecodeReuseMode::FreshGraph);
     }
 
     #[test]
-    #[ignore = "manual real-pack backend harness: set OPENASR_MOONSHINE_BATCH_REAL_PACK"]
+    #[ignore = "manual real-pack backend harness: set OPENASR_MOONSHINE_REAL_PACK"]
     fn reusable_cpu_self_kv_matches_full_prefix_after_restart() {
         cpu_self_kv_after_restart(GgmlDecodeReuseMode::ReusableGraph);
     }
 
     fn cpu_self_kv_after_restart(reuse_mode: GgmlDecodeReuseMode) {
-        let path =
-            PathBuf::from(std::env::var_os(MOONSHINE_BATCH_REAL_PACK_ENV).expect("pack path"));
+        let path = PathBuf::from(std::env::var_os(MOONSHINE_REAL_PACK_ENV).expect("pack path"));
         let preflight = read_runtime_source_preflight(&path);
         use crate::models::native_execution_services::{
             install_native_execution_services, test_native_execution_services,
@@ -2699,7 +2364,7 @@ mod tests {
         let mut state = decoder_state(metadata, 32);
         state.self_attention.logical_positions = 8;
         let new_runtime = || {
-            MoonshineDecoderGraphRuntime::new(
+            MoonshineDecoderGraphRuntime::new_with_greedy_step_output_mode(
                 MoonshineDecoderRuntimeInput {
                     decoder_weights: &prepared.decoder_weights,
                     metadata,
@@ -2709,6 +2374,7 @@ mod tests {
                     reuse_mode,
                 },
                 &preflight,
+                DeviceGreedyStepOutputMode::FullLogits,
             )
             .expect("CPU runtime")
         };
@@ -2823,245 +2489,6 @@ mod tests {
             runtime
                 .compute_fresh_step_output(&[3], Some(8), DeviceGreedyStepOutputMode::FullLogits)
                 .is_err()
-        );
-    }
-
-    #[test]
-    #[ignore = "manual real-pack backend harness: set OPENASR_MOONSHINE_BATCH_REAL_PACK and OPENASR_GGML_BACKEND=cpu, hip, or vulkan"]
-    fn moonshine_decoder_runtime_batched_real_pack_selected_backend_logits_match_serial_argmax() {
-        let runtime_path = std::env::var_os(MOONSHINE_BATCH_REAL_PACK_ENV)
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                panic!("{MOONSHINE_BATCH_REAL_PACK_ENV} must point to a moonshine .oasr model pack")
-            });
-        let preflight = read_runtime_source_preflight(&runtime_path);
-        let prepared = super::super::prepared_runtime::build_moonshine_prepared_runtime(&preflight)
-            .expect("prepared runtime");
-        let metadata = prepared.metadata;
-        let encoder_output_0 = sample_encoder_output(metadata, 0.0, 32);
-        let encoder_output_1 = sample_encoder_output(metadata, 0.25, 32);
-
-        let mut serial_runtime_0 = MoonshineDecoderGraphRuntime::new(
-            MoonshineDecoderRuntimeInput {
-                decoder_weights: &prepared.decoder_weights,
-                metadata,
-                decoder_state: decoder_state(metadata, encoder_output_0.frame_count),
-                backend: crate::ggml_runtime::GgmlCpuGraphConfig::runtime_default().backend,
-                graph_config: moonshine_decoder_graph_config(
-                    crate::ggml_runtime::GgmlCpuGraphConfig::runtime_default().backend,
-                ),
-                reuse_mode: GgmlDecodeReuseMode::ReusableGraph,
-            },
-            &preflight,
-        )
-        .expect("serial runtime 0");
-        serial_runtime_0
-            .populate_cross_attention_cache(&encoder_output_0)
-            .expect("serial cross cache 0");
-        let serial_logits_0 = serial_runtime_0
-            .compute_incremental_step_logits(metadata.bos_token_id, 0)
-            .expect("serial logits 0");
-
-        let mut serial_runtime_1 = MoonshineDecoderGraphRuntime::new(
-            MoonshineDecoderRuntimeInput {
-                decoder_weights: &prepared.decoder_weights,
-                metadata,
-                decoder_state: decoder_state(metadata, encoder_output_1.frame_count),
-                backend: crate::ggml_runtime::GgmlCpuGraphConfig::runtime_default().backend,
-                graph_config: moonshine_decoder_graph_config(
-                    crate::ggml_runtime::GgmlCpuGraphConfig::runtime_default().backend,
-                ),
-                reuse_mode: GgmlDecodeReuseMode::ReusableGraph,
-            },
-            &preflight,
-        )
-        .expect("serial runtime 1");
-        serial_runtime_1
-            .populate_cross_attention_cache(&encoder_output_1)
-            .expect("serial cross cache 1");
-        let serial_logits_1 = serial_runtime_1
-            .compute_incremental_step_logits(metadata.bos_token_id, 0)
-            .expect("serial logits 1");
-
-        let mut batched_runtime = MoonshineDecoderGraphRuntime::new_with_n_seq(
-            &prepared.decoder_weights,
-            metadata,
-            decoder_state(metadata, encoder_output_0.frame_count),
-            crate::ggml_runtime::GgmlCpuGraphConfig::runtime_default().backend,
-            &preflight,
-            2,
-            DeviceGreedyStepOutputMode::FullLogits,
-        )
-        .expect("batched runtime");
-        batched_runtime
-            .populate_cross_attention_cache_slot(0, &encoder_output_0)
-            .expect("batched cross cache 0");
-        batched_runtime
-            .populate_cross_attention_cache_slot(1, &encoder_output_1)
-            .expect("batched cross cache 1");
-        let batched_logits = batched_runtime
-            .compute_reused_batched_step_logits(
-                &[metadata.bos_token_id, metadata.bos_token_id],
-                &[0, 0],
-                &[1, 1],
-            )
-            .expect("batched logits");
-
-        assert_eq!(batched_logits.len(), metadata.vocab_size * 2);
-        assert_argmax_matches(&batched_logits[0..metadata.vocab_size], &serial_logits_0);
-        assert_argmax_matches(&batched_logits[metadata.vocab_size..], &serial_logits_1);
-
-        // Isolate stale cross-KV by comparing with a fresh graph at the same
-        // batch width. Quantized serial and batched kernels can round differently.
-        let mut state = decoder_state(metadata, 32);
-        for frames in [17, 41, 48, 32] {
-            state.cross_attention.logical_positions = frames;
-            batched_runtime.activate_decoder_state(state).unwrap();
-            assert!(batched_runtime.reuse.is_none());
-            let mut fresh = MoonshineDecoderGraphRuntime::new_with_n_seq(
-                &prepared.decoder_weights,
-                metadata,
-                decoder_state(metadata, frames),
-                crate::ggml_runtime::GgmlCpuGraphConfig::runtime_default().backend,
-                &preflight,
-                2,
-                DeviceGreedyStepOutputMode::FullLogits,
-            )
-            .unwrap();
-            for slot in 0..2 {
-                let output = sample_encoder_output(metadata, slot as f32 * 0.25, frames);
-                fresh
-                    .populate_cross_attention_cache_slot(slot, &output)
-                    .unwrap();
-                batched_runtime
-                    .populate_cross_attention_cache_slot(slot, &output)
-                    .unwrap();
-            }
-            let logits = batched_runtime
-                .compute_reused_batched_step_logits(&[metadata.bos_token_id; 2], &[0; 2], &[1; 2])
-                .unwrap();
-            let expected = fresh
-                .compute_reused_batched_step_logits(&[metadata.bos_token_id; 2], &[0; 2], &[1; 2])
-                .unwrap();
-            assert_eq!(logits.len(), 2 * metadata.vocab_size);
-            for (row, reference) in logits
-                .chunks_exact(metadata.vocab_size)
-                .zip(expected.chunks_exact(metadata.vocab_size))
-            {
-                assert_argmax_matches(row, reference);
-            }
-        }
-    }
-
-    #[test]
-    #[ignore = "manual real-pack backend harness: set OPENASR_MOONSHINE_BATCH_REAL_PACK and OPENASR_GGML_BACKEND=cpu, hip, or vulkan"]
-    fn moonshine_decoder_runtime_batched_prefill_real_pack_logits_match_serial_argmax() {
-        let runtime_path = std::env::var_os(MOONSHINE_BATCH_REAL_PACK_ENV)
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                panic!("{MOONSHINE_BATCH_REAL_PACK_ENV} must point to a moonshine .oasr model pack")
-            });
-        let preflight = read_runtime_source_preflight(&runtime_path);
-        let prepared = super::super::prepared_runtime::build_moonshine_prepared_runtime(&preflight)
-            .expect("prepared runtime");
-        let metadata = prepared.metadata;
-        let encoder_output_0 = sample_encoder_output(metadata, 0.0, 32);
-        let encoder_output_1 = sample_encoder_output(metadata, 0.25, 32);
-        let prompt = vec![metadata.bos_token_id, metadata.bos_token_id];
-        let followup = metadata.bos_token_id;
-
-        let mut serial_runtime_0 = MoonshineDecoderGraphRuntime::new(
-            MoonshineDecoderRuntimeInput {
-                decoder_weights: &prepared.decoder_weights,
-                metadata,
-                decoder_state: decoder_state(metadata, encoder_output_0.frame_count),
-                backend: crate::ggml_runtime::GgmlCpuGraphConfig::runtime_default().backend,
-                graph_config: moonshine_decoder_graph_config(
-                    crate::ggml_runtime::GgmlCpuGraphConfig::runtime_default().backend,
-                ),
-                reuse_mode: GgmlDecodeReuseMode::ReusableGraph,
-            },
-            &preflight,
-        )
-        .expect("serial runtime 0");
-        serial_runtime_0
-            .populate_cross_attention_cache(&encoder_output_0)
-            .expect("serial cross cache 0");
-        let serial_prefill_logits_0 = serial_runtime_0
-            .compute_full_prefix_step_logits(&prompt)
-            .expect("serial prefill logits 0");
-        let mut serial_followup_0 = prompt.clone();
-        serial_followup_0.push(followup);
-        let serial_followup_logits_0 = serial_runtime_0
-            .compute_full_prefix_step_logits(&serial_followup_0)
-            .expect("serial followup logits 0");
-
-        let mut serial_runtime_1 = MoonshineDecoderGraphRuntime::new(
-            MoonshineDecoderRuntimeInput {
-                decoder_weights: &prepared.decoder_weights,
-                metadata,
-                decoder_state: decoder_state(metadata, encoder_output_1.frame_count),
-                backend: crate::ggml_runtime::GgmlCpuGraphConfig::runtime_default().backend,
-                graph_config: moonshine_decoder_graph_config(
-                    crate::ggml_runtime::GgmlCpuGraphConfig::runtime_default().backend,
-                ),
-                reuse_mode: GgmlDecodeReuseMode::ReusableGraph,
-            },
-            &preflight,
-        )
-        .expect("serial runtime 1");
-        serial_runtime_1
-            .populate_cross_attention_cache(&encoder_output_1)
-            .expect("serial cross cache 1");
-        let serial_prefill_logits_1 = serial_runtime_1
-            .compute_full_prefix_step_logits(&prompt)
-            .expect("serial prefill logits 1");
-        let mut serial_followup_1 = prompt.clone();
-        serial_followup_1.push(followup);
-        let serial_followup_logits_1 = serial_runtime_1
-            .compute_full_prefix_step_logits(&serial_followup_1)
-            .expect("serial followup logits 1");
-
-        let mut batched_runtime = MoonshineDecoderGraphRuntime::new_with_n_seq(
-            &prepared.decoder_weights,
-            metadata,
-            decoder_state(metadata, encoder_output_0.frame_count),
-            crate::ggml_runtime::GgmlCpuGraphConfig::runtime_default().backend,
-            &preflight,
-            2,
-            DeviceGreedyStepOutputMode::FullLogits,
-        )
-        .expect("batched runtime");
-        batched_runtime
-            .populate_cross_attention_cache_slot(0, &encoder_output_0)
-            .expect("batched cross cache 0");
-        batched_runtime
-            .populate_cross_attention_cache_slot(1, &encoder_output_1)
-            .expect("batched cross cache 1");
-        let batched_prefill_logits = batched_runtime
-            .compute_batched_prefill_logits(&prompt)
-            .expect("batched prefill logits");
-        assert_eq!(batched_prefill_logits.len(), metadata.vocab_size * 2);
-        assert_argmax_matches(
-            &batched_prefill_logits[0..metadata.vocab_size],
-            &serial_prefill_logits_0,
-        );
-        assert_argmax_matches(
-            &batched_prefill_logits[metadata.vocab_size..],
-            &serial_prefill_logits_1,
-        );
-
-        let batched_followup_logits = batched_runtime
-            .compute_reused_batched_step_logits(&[followup, followup], &[2, 2], &[3, 3])
-            .expect("batched followup logits");
-        assert_eq!(batched_followup_logits.len(), metadata.vocab_size * 2);
-        assert_argmax_matches(
-            &batched_followup_logits[0..metadata.vocab_size],
-            &serial_followup_logits_0,
-        );
-        assert_argmax_matches(
-            &batched_followup_logits[metadata.vocab_size..],
-            &serial_followup_logits_1,
         );
     }
 }
