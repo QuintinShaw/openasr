@@ -91,6 +91,7 @@ pub struct ExecutionInventoryV1 {
     pub phrase_bias_required_tensor: Option<String>,
     pub supports_translation_task: bool,
     pub supports_source_language_hint: bool,
+    /// All built-in families own their prepared runtimes. Retained for v1 compatibility.
     pub prepared_runtime: String,
     pub word_timestamp_strategy: String,
     pub invocation_span: InvocationSpanInventoryV1,
@@ -318,16 +319,7 @@ fn project_descriptor(descriptor: OpenAsrArchitectureDescriptor) -> ModelFamilyI
             phrase_bias_required_tensor,
             supports_translation_task: execution_contract.supports_translation_task,
             supports_source_language_hint: execution_contract.supports_source_language_hint,
-            prepared_runtime: match execution_contract.prepared_runtime {
-                crate::arch::OpenAsrPreparedRuntimeStrategy::FamilyOwned => "family-owned",
-                crate::arch::OpenAsrPreparedRuntimeStrategy::SharedCohereTranscribeV1 => {
-                    "shared-cohere-transcribe-v1"
-                }
-                crate::arch::OpenAsrPreparedRuntimeStrategy::SharedQwen3AsrV1 => {
-                    "shared-qwen3-asr-v1"
-                }
-            }
-            .to_string(),
+            prepared_runtime: "family-owned".to_string(),
             word_timestamp_strategy: match execution_contract.word_timestamps {
                 crate::arch::OpenAsrWordTimestampStrategy::DecodeInvariant => "decode-invariant",
                 crate::arch::OpenAsrWordTimestampStrategy::DecodeSensitive => "decode-sensitive",

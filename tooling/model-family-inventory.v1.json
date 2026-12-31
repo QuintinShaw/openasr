@@ -118,7 +118,7 @@
         "phrase_bias_required_tensor": null,
         "supports_translation_task": false,
         "supports_source_language_hint": true,
-        "prepared_runtime": "shared-cohere-transcribe-v1",
+        "prepared_runtime": "family-owned",
         "word_timestamp_strategy": "decode-invariant",
         "invocation_span": {
           "policy": "elastic",
@@ -1903,7 +1903,7 @@
         "phrase_bias_required_tensor": null,
         "supports_translation_task": false,
         "supports_source_language_hint": false,
-        "prepared_runtime": "shared-qwen3-asr-v1",
+        "prepared_runtime": "family-owned",
         "word_timestamp_strategy": "decode-invariant",
         "invocation_span": {
           "policy": "elastic",

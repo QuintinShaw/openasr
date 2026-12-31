@@ -130,7 +130,6 @@ impl Cache {
         let source = &p.runtime_source;
         let cache = Arc::clone(self);
         let preflight = p.clone();
-        let model_architecture = req.selected_family.model_architecture;
         let backend = lane.backend();
         let config = CohereV2WeightOwner::config(&lane);
         let id = source.content_id();
@@ -165,7 +164,6 @@ impl Cache {
                     &build_ticket,
                     || control.is_canceled(),
                     PreparedRuntimeQuoteContext {
-                        model_architecture,
                         metadata: &preflight.metadata,
                         tensor_index: &preflight.tensor_index,
                         backend,

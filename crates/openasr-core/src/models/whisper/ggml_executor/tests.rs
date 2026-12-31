@@ -469,7 +469,6 @@ fn host_f16_quote_tracks_transposes_and_decoder_clones_keep_the_mapping() {
         let source = validate_ggml_runtime_source_path(&path).unwrap();
         let preflight = GgufRuntimeSourcePreflight::from_runtime_source(&source).unwrap();
         let context = PreparedRuntimeQuoteContext {
-            model_architecture: crate::WHISPER_GGML_ARCHITECTURE_ID,
             metadata: preflight.metadata(),
             tensor_index: preflight.tensor_index(),
             backend: GgmlCpuGraphBackend::Cpu,

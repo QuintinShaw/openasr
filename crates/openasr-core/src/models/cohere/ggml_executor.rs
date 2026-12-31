@@ -569,6 +569,53 @@ mod migration_behavior_tests {
     use crate::models::runtime_preflight::verified_pack_from_preflight_for_test;
 
     #[test]
+    fn family_loading_quotes_registered_architecture_and_rejects_bad_tensors() {
+        let dir = tempfile::tempdir().unwrap();
+        for case in ["valid", "missing", "shape"] {
+            let path = dir.path().join(format!("{case}.gguf"));
+            let mut spec =
+                crate::testing::TinyGgufFixtureSpec::cohere_oasr_v1_runtime_ready("cohere-fixture");
+            if case == "missing" {
+                spec = spec.without_tensor("enc.proj.bias");
+            } else if case == "shape" {
+                spec = spec.with_tensor_shape("enc.proj.bias", [1_u64]);
+            }
+            crate::testing::write_tiny_gguf_runtime_source(&path, &spec).unwrap();
+            let proof =
+                crate::ggml_runtime::load_runtime_source_metadata_and_tensor_index(&path).unwrap();
+            let validation = super::super::runtime_contract::validate_runtime_pack_contract(&proof);
+            if case != "valid" {
+                assert!(validation.is_err(), "{case} must fail closed");
+                continue;
+            }
+            validation.unwrap();
+            let assets = CohereStages::load_model(&proof, GgmlCpuGraphBackend::Cpu).unwrap();
+            assert_eq!(assets.frontend.n_mels, 32);
+            assert_eq!(assets.frontend.window.len(), 400);
+            assert_eq!(assets.frontend.mel_filters.len(), 32 * 201);
+            assert_eq!(
+                assets.tokenizer.token_id_by_content("<|endoftext|>"),
+                Some(8)
+            );
+            let context = PreparedRuntimeQuoteContext {
+                metadata: proof.metadata(),
+                tensor_index: proof.tensor_index(),
+                backend: GgmlCpuGraphBackend::Cpu,
+            };
+            assert_ne!(
+                COHERE_TRANSCRIBE_GGML_ARCHITECTURE_ID,
+                crate::arch::hparams::COHERE_TRANSCRIBE_ARCHITECTURE_VALUE
+            );
+            let quote = LoadedModel::<CohereAssets>::system_memory_quote(
+                context,
+                proof.runtime_source().content_id(),
+            )
+            .unwrap();
+            assert!(quote.retained_bytes > 0);
+        }
+    }
+
+    #[test]
     fn public_dispatch_cohere_carry_truncates_and_respects_switch() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("cohere.gguf");

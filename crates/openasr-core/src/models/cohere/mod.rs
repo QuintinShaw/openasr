@@ -48,6 +48,3 @@ pub use package_import::{
     CohereLocalSourceError, CohereLocalSourceImportRequest, CohereLocalSourceImportRuntimeResult,
     CohereRuntimeQuantizationMode, convert_local_cohere_source_to_runtime_pack,
 };
-pub(crate) use prepared_runtime::{
-    CoherePreparedRuntime, CoherePreparedRuntimeError, build_cohere_prepared_runtime,
-};

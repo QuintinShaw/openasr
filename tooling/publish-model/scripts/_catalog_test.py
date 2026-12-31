@@ -152,13 +152,7 @@ class ModelFamilyInventoryTest(unittest.TestCase):
             word_timestamp_strategies,
             {"decode-invariant", "decode-sensitive"},
         )
-        self.assertIn("family-owned", prepared_runtime_strategies)
-        self.assertTrue(
-            any(
-                prepared_runtime.startswith("shared-")
-                for prepared_runtime in prepared_runtime_strategies
-            )
-        )
+        self.assertEqual(prepared_runtime_strategies, {"family-owned"})
 
         for family in inventory.values():
             execution = family["execution"]

@@ -132,7 +132,7 @@ The execution facet also requires explicit typed capability choices:
 - `phrase_bias`: `Unsupported`, `Always`, `PromptOnly`, or `RequiresTensor { tensor_name }`;
   the last case is valid only when pack preflight proves that tensor exists.
 - `word_timestamps`: `DecodeInvariant` or `DecodeSensitive`.
-- `prepared_runtime`: `FamilyOwned` or an existing shared reusable component.
+- `prepared_runtime`: the v1 inventory retains this field for compatibility; built-in families emit `family-owned`.
 
 These fields replace runtime family-id whitelists and branches. A new family
 that reuses an existing component must not edit a central family match; only a

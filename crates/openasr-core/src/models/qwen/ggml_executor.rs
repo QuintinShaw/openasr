@@ -16,6 +16,7 @@ use super::graph_config::qwen_encoder_graph_config;
 use super::greedy_decode::{greedy_decode_message, run_qwen3_greedy_decode_loop};
 use super::prepared_runtime::{
     Qwen3AsrPreparedRuntime, Qwen3AsrPreparedRuntimeError, Qwen3AsrWeights,
+    build_qwen_prepared_runtime,
 };
 use super::runtime_contract::Qwen3AsrExecutionMetadata;
 use crate::arch::block_stack::{OpenAsrBlockKind, OpenAsrOrchestrationShape};
@@ -38,11 +39,6 @@ use crate::models::decode_policy_component_registry::{
 };
 use crate::models::incremental_streaming_driver::{
     STREAMING_PARTIAL_TUNING_HEAVY_SEQ2SEQ, build_seq2seq_streaming_session,
-};
-#[cfg(test)]
-use crate::models::runtime_prepared_registry::BuiltinPreparedRuntime;
-use crate::models::runtime_prepared_registry::{
-    BuiltinPreparedRuntimeRegistryError, PreparedRuntimeLookup, build_builtin_prepared_runtime,
 };
 use crate::models::seq2seq_greedy_decode::{Seq2SeqGreedyDecodeError, Seq2SeqGreedyDecodeResult};
 use crate::models::seq2seq_word_timestamps::seq2seq_word_timestamps_from_generated_tokens;
@@ -240,8 +236,7 @@ impl ModelStages for QwenStages {
         proof: &GgufRuntimeSourcePreflight,
         backend: GgmlCpuGraphBackend,
     ) -> Result<Self::ModelData, Self::Error> {
-        build_prepared_runtime(QWEN3_ASR_GGML_ARCHITECTURE_ID, proof, backend)
-            .map(|model| model.weights)
+        build_prepared_runtime(proof, backend).map(|model| model.weights)
     }
     fn graph_variant(&self) -> u8 {
         u8::from(self.qkv_mode == QwenQkvExecutionMode::SplitLoaded)
@@ -677,22 +672,10 @@ impl Qwen3AsrGgmlExecutor {
 }
 
 fn build_prepared_runtime(
-    model_architecture: &str,
     preflight: &GgufRuntimeSourcePreflight,
     backend: GgmlCpuGraphBackend,
 ) -> Result<Qwen3AsrPreparedRuntime, Qwen3AsrGgmlExecutorError> {
-    build_builtin_prepared_runtime(PreparedRuntimeLookup {
-        model_architecture,
-        preflight,
-        backend,
-    })
-    .map_err(map_prepared_runtime_registry_error)?
-    .into_qwen3_asr()
-    .ok_or_else(|| Qwen3AsrGgmlExecutorError::RuntimeContractViolation {
-        reason: format!(
-            "prepared runtime registry returned non-qwen runtime for architecture '{model_architecture}'"
-        ),
-    })
+    build_qwen_prepared_runtime(preflight, backend).map_err(map_prepared_runtime_error)
 }
 
 fn qwen3_generated_token_budget(
@@ -763,19 +746,6 @@ fn map_prepared_runtime_error(error: Qwen3AsrPreparedRuntimeError) -> Qwen3AsrGg
         Qwen3AsrPreparedRuntimeError::LlmTransformerDecodeStepFailed { reason } => {
             Qwen3AsrGgmlExecutorError::LlmTransformerDecodeStepFailed { reason }
         }
-    }
-}
-
-fn map_prepared_runtime_registry_error(
-    error: BuiltinPreparedRuntimeRegistryError,
-) -> Qwen3AsrGgmlExecutorError {
-    match error {
-        BuiltinPreparedRuntimeRegistryError::Qwen3AsrBuild { source } => {
-            map_prepared_runtime_error(source)
-        }
-        other => Qwen3AsrGgmlExecutorError::RuntimeContractViolation {
-            reason: other.to_string(),
-        },
     }
 }
 
@@ -1357,14 +1327,10 @@ mod tests {
                 qwen_tensor_ready_fixture_spec().with_metadata("fixture.unused", "x".repeat(extra));
             write_tiny_gguf_runtime_source(&path, &spec).unwrap();
             let request = qwen_request(path);
-            build_prepared_runtime(
-                request.selected_family.model_architecture,
-                request.runtime_source_preflight(),
-                GgmlCpuGraphBackend::Cpu,
-            )
-            .unwrap()
-            .retained_system_memory_bytes()
-            .unwrap()
+            build_prepared_runtime(request.runtime_source_preflight(), GgmlCpuGraphBackend::Cpu)
+                .unwrap()
+                .retained_system_memory_bytes()
+                .unwrap()
         };
         assert!(retained(256 * 1024) >= retained(1) + 256 * 1024 - 1);
     }
@@ -1404,19 +1370,17 @@ mod tests {
             assert_eq!(runtime.decoder_plan.layer_count(), 2);
 
             let context = PreparedRuntimeQuoteContext {
-                model_architecture: QWEN3_ASR_GGML_ARCHITECTURE_ID,
                 metadata: preflight.metadata(),
                 tensor_index: preflight.tensor_index(),
                 backend,
             };
             let content_id = preflight.runtime_source().content_id();
-            let quote = BuiltinPreparedRuntime::system_memory_quote(context, content_id)
-                .expect("shared prepared-runtime quote");
-            assert_eq!(
-                quote,
-                Qwen3AsrPreparedRuntime::system_memory_quote(context, content_id)
-                    .expect("qwen quote")
+            assert_ne!(
+                QWEN3_ASR_GGML_ARCHITECTURE_ID,
+                crate::arch::hparams::QWEN3_ARCHITECTURE_VALUE
             );
+            let quote = Qwen3AsrPreparedRuntime::system_memory_quote(context, content_id)
+                .expect("qwen quote with registered architecture");
             let retained = runtime
                 .retained_system_memory_bytes()
                 .expect("actual retained bytes");
@@ -1611,12 +1575,8 @@ mod tests {
                 .expect("write gguf fixture");
             let request = qwen_request(runtime_path);
             let preflight = request.runtime_source_preflight();
-            build_prepared_runtime(
-                request.selected_family.model_architecture,
-                preflight,
-                GgmlCpuGraphBackend::Cpu,
-            )
-            .expect("prepared runtime should build");
+            build_prepared_runtime(preflight, GgmlCpuGraphBackend::Cpu)
+                .expect("prepared runtime should build");
         }
     }
 
@@ -1628,12 +1588,8 @@ mod tests {
         write_tiny_gguf_runtime_source(&runtime_path, &fixture_spec).expect("write gguf fixture");
         let request = qwen_request(runtime_path);
         let preflight = request.runtime_source_preflight();
-        let prepared = build_prepared_runtime(
-            request.selected_family.model_architecture,
-            preflight,
-            GgmlCpuGraphBackend::Cpu,
-        )
-        .expect("prepared runtime should build");
+        let prepared = build_prepared_runtime(preflight, GgmlCpuGraphBackend::Cpu)
+            .expect("prepared runtime should build");
         assert!(
             prepared
                 .audio_encoder_weights

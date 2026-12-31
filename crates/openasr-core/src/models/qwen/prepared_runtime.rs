@@ -246,7 +246,7 @@ mod tests {
     use super::*;
     #[test]
     fn qwen_descriptor_selects_the_typed_pack_and_runtime_contracts() {
-        use crate::arch::{OpenAsrArchitectureRegistry, OpenAsrPreparedRuntimeStrategy};
+        use crate::arch::OpenAsrArchitectureRegistry;
         let registry = OpenAsrArchitectureRegistry::with_builtins();
         let descriptor = registry
             .find_by_model_architecture(QWEN3_ASR_GGML_ARCHITECTURE_ID)
@@ -264,19 +264,11 @@ mod tests {
             crate::arch::QWEN3_ASR_TOKENIZER_ID
         );
         assert_eq!(
-            descriptor.execution_contract.prepared_runtime,
-            OpenAsrPreparedRuntimeStrategy::SharedQwen3AsrV1
-        );
-        assert_eq!(
             descriptor.execution_contract.executor_component_id,
             crate::arch::QWEN3_ASR_EXECUTOR_COMPONENT_ID
         );
         for other in registry.descriptors() {
             if other.identity.model_architecture != QWEN3_ASR_GGML_ARCHITECTURE_ID {
-                assert_ne!(
-                    other.execution_contract.prepared_runtime,
-                    OpenAsrPreparedRuntimeStrategy::SharedQwen3AsrV1
-                );
                 assert_ne!(
                     other.pack_contract.runtime_tensor_contract_id,
                     descriptor.pack_contract.runtime_tensor_contract_id

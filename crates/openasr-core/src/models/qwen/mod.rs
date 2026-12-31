@@ -46,9 +46,6 @@ pub use package_import::{
     Qwen3AsrLocalSourceImportRuntimeResult, Qwen3AsrRuntimeQuantizationMode,
     convert_local_qwen_source_to_runtime_pack,
 };
-pub(crate) use prepared_runtime::{
-    Qwen3AsrPreparedRuntime, Qwen3AsrPreparedRuntimeError, build_qwen_prepared_runtime,
-};
 pub(crate) use tokenizer::Qwen3AsrTokenizer;
 
 pub const QWEN3_ASR_MODEL_FAMILY: &str = "qwen3-asr";

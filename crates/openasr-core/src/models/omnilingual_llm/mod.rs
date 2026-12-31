@@ -19,9 +19,9 @@ use crate::arch::{
     OpenAsrDecoderStateTopology, OpenAsrDialectCapability, OpenAsrEncoderAttentionSpan,
     OpenAsrExecutionContract, OpenAsrIdentityContract, OpenAsrInvocationSpan,
     OpenAsrLongformSliceShape, OpenAsrOptimizationContract, OpenAsrPackContract,
-    OpenAsrPackImportSurface, OpenAsrPhraseBiasStrategy, OpenAsrPreparedRuntimeStrategy,
-    OpenAsrQuantizationContract, OpenAsrTopologyContract, OpenAsrWordTimestampStrategy,
-    SpeakerSegmentationSource, StreamingPartialGranularity, WordTimestampSource,
+    OpenAsrPackImportSurface, OpenAsrPhraseBiasStrategy, OpenAsrQuantizationContract,
+    OpenAsrTopologyContract, OpenAsrWordTimestampStrategy, SpeakerSegmentationSource,
+    StreamingPartialGranularity, WordTimestampSource,
 };
 use crate::device::execution_policy::ExecutionCapabilities;
 use crate::ggml_runtime::AutoGpuPolicy;
@@ -143,7 +143,6 @@ pub(crate) const OMNILINGUAL_LLM_FIXTURE_DESCRIPTOR: OpenAsrArchitectureDescript
             phrase_bias: OpenAsrPhraseBiasStrategy::Unsupported,
             supports_translation_task: false,
             supports_source_language_hint: false,
-            prepared_runtime: OpenAsrPreparedRuntimeStrategy::FamilyOwned,
             word_timestamps: OpenAsrWordTimestampStrategy::DecodeInvariant,
             streaming_partial_granularity: StreamingPartialGranularity::RevisableSnapshot,
             speaker_segmentation: SpeakerSegmentationSource::External,

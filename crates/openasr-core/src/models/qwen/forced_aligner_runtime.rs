@@ -607,7 +607,6 @@ impl Qwen3ForcedAlignerPreparedAssets {
             })?
             .as_embedding_execution_metadata();
         let context = crate::models::prepared_runtime_cache::PreparedRuntimeQuoteContext {
-            model_architecture: super::QWEN3_FORCED_ALIGNER_GGML_ARCHITECTURE_ID,
             metadata: preflight.metadata.as_ref(),
             tensor_index: preflight.tensor_index.as_ref(),
             backend: runtime.backend(),

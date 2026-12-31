@@ -3125,7 +3125,6 @@ mod cache {
             index: &'a crate::GgufTensorIndex,
         ) -> PreparedRuntimeQuoteContext<'a> {
             PreparedRuntimeQuoteContext {
-                model_architecture: "fixture",
                 metadata,
                 tensor_index: index,
                 backend: GgmlCpuGraphBackend::Cpu,

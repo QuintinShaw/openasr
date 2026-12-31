@@ -111,7 +111,6 @@ fn model_quote_charges_preflight_binding_and_materialized_tokenizer() {
     .unwrap();
     let id = "sha256:granite-memory-fixture";
     let context = PreparedRuntimeQuoteContext {
-        model_architecture: crate::arch::GRANITE_SPEECH_GGML_ARCHITECTURE_ID,
         metadata: &metadata,
         tensor_index: &index,
         backend: crate::ggml_runtime::GgmlCpuGraphBackend::Cpu,

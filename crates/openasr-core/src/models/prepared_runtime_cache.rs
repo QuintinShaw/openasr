@@ -47,10 +47,6 @@ pub(crate) trait SystemMemoryMaterialization: Send + Sync + 'static {
 /// infer heap growth from the pack's file size.
 #[derive(Clone, Copy)]
 pub(crate) struct PreparedRuntimeQuoteContext<'a> {
-    /// Engine architecture identity selected by the architecture registry.
-    /// This is intentionally distinct from GGUF `general.architecture`, whose
-    /// runtime-format alias is family-specific.
-    pub(crate) model_architecture: &'a str,
     pub(crate) metadata: &'a GgufMetadata,
     pub(crate) tensor_index: &'a GgufTensorIndex,
     pub(crate) backend: GgmlCpuGraphBackend,
@@ -421,23 +417,6 @@ impl<T: HostNeutralPreparedRuntime> PreparedRuntimeCache<T> {
         )
     }
 
-    /// Probe an already-admitted runtime by the validated source identity.
-    /// A cold/building/staged entry is a miss: capacity planning must never
-    /// trigger model materialization or wait behind it.
-    #[cfg(test)]
-    pub(crate) fn ready(
-        &self,
-        runtime_source: &GgmlRuntimeSource,
-    ) -> Option<PreparedRuntimeHandle<T>> {
-        let pack_content_id = runtime_source.content_id();
-        is_cacheable_pack_content_id(pack_content_id)
-            .then(|| {
-                self.admitted_by_content_id
-                    .ready(&Self::key(runtime_source))
-            })
-            .flatten()
-    }
-
     /// `runtime_source` must be the already-open, already-validated source
     /// for the pack being built -- never re-derive a fresh source from a
     /// path just to call this. Both cache key components come from this
@@ -699,7 +678,6 @@ mod tests {
                 GgufTensorIndex::empty_for_test(PathBuf::from("stub.gguf"))
             });
         PreparedRuntimeQuoteContext {
-            model_architecture: "test-stub",
             metadata: &METADATA,
             tensor_index: &TENSOR_INDEX,
             backend: GgmlCpuGraphBackend::Cpu,
@@ -769,13 +747,13 @@ mod tests {
                 .expect("mapped runtime")
         };
         let owner = load(&first);
-        assert!(cache.ready(&second).is_none());
         assert!(Arc::ptr_eq(&owner, &load(&source_for(&a))));
         let other = load(&second);
         assert!(!Arc::ptr_eq(&owner, &other));
-        assert!(Arc::ptr_eq(&other, &cache.ready(&second).unwrap()));
+        assert!(Arc::ptr_eq(&other, &load(&second)));
         cache.evict_content_id(first.content_id());
-        assert!(cache.ready(&first).is_none() && cache.ready(&second).is_none());
+        assert!(!Arc::ptr_eq(&owner, &load(&first)));
+        assert!(!Arc::ptr_eq(&other, &load(&second)));
     }
 
     #[test]

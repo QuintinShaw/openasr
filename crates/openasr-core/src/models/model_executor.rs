@@ -455,10 +455,9 @@ where
         };
         let id = source.content_id();
         let context = if resolved.backend() == GgmlCpuGraphBackend::Cpu {
-            cpu_quote_context(pack.model_architecture(), proof)
+            cpu_quote_context(proof)
         } else {
             PreparedRuntimeQuoteContext {
-                model_architecture: pack.model_architecture(),
                 metadata: &proof.metadata,
                 tensor_index: &proof.tensor_index,
                 backend,

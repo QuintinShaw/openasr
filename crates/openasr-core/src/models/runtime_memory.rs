@@ -14,12 +14,10 @@ use super::system_memory_owner::{
     SystemMemoryAllocationQuote, SystemMemoryAllocationTransactionError, SystemMemoryOwnerError,
 };
 
-pub(crate) fn cpu_quote_context<'a>(
-    model_architecture: &'a str,
-    proof: &'a GgufRuntimeSourcePreflight,
-) -> PreparedRuntimeQuoteContext<'a> {
+pub(crate) fn cpu_quote_context(
+    proof: &GgufRuntimeSourcePreflight,
+) -> PreparedRuntimeQuoteContext<'_> {
     PreparedRuntimeQuoteContext {
-        model_architecture,
         metadata: proof.metadata(),
         tensor_index: proof.tensor_index(),
         backend: GgmlCpuGraphBackend::Cpu,
