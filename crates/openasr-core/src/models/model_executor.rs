@@ -1152,10 +1152,33 @@ mod tests {
         drop(stream);
         assert_eq!(executor.resident.usage_for_test().0, 0);
 
-        assert!(crate::content_store::remove_object(&root, digest).unwrap() > 0);
-        assert!(checkout(&replacement).is_err());
-        assert_eq!(observe(&replacement_stream).1, magic);
-        drop(replacement_stream);
+        #[cfg(unix)]
+        {
+            assert!(crate::content_store::remove_object(&root, digest).unwrap() > 0);
+            assert!(checkout(&replacement).is_err());
+            assert_eq!(observe(&replacement_stream).1, magic);
+            drop(replacement_stream);
+        }
+        #[cfg(windows)]
+        {
+            use crate::content_store::{ContentStoreError, remove_object};
+            assert!(matches!(
+                remove_object(&root, digest), Err(ContentStoreError::Io { source, .. })
+                    if source.kind() == std::io::ErrorKind::PermissionDenied
+            ));
+            assert_eq!(observe(&replacement_stream).1, magic);
+            // Keep a proof for the stale checkout without pinning the Windows mapping.
+            let snapshot = replacement
+                .preflight()
+                .immutable_snapshot_matching_content_id(replacement.content_id())
+                .unwrap();
+            let stale = VerifiedPack::from_unverified_preflight_for_test(snapshot, ARCH);
+            drop(replacement_stream);
+            executor.evict(replacement.content_id());
+            drop(replacement);
+            assert!(remove_object(&root, digest).unwrap() > 0);
+            assert!(checkout(&stale).is_err());
+        }
         assert_eq!(executor.resident.usage_for_test().0, 0);
     }
 
