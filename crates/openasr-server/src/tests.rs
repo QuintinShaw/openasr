@@ -3017,10 +3017,13 @@ async fn default_activation_releases_idle_residency_before_quote_and_preserves_s
             previous_path.clone(),
         )
         .unwrap();
-        runtime.publish_attested_native_model(resolved.facts().identity().clone(), None);
+        runtime.publish_attested_native_model(
+            resolved.facts().identity().clone(),
+            ServedPackFileStamp::read(&previous_path),
+        );
         let previous_snapshot = runtime.model_pack_path.served_snapshot().unwrap();
         idle_activity::mark_native_model_warm(previous_snapshot.residency_key());
-        assert!(runtime.model_is_resident());
+        assert_eq!(runtime.health_model_state(), (true, true));
         runtime
             .model_pack_path
             .set_activation_failpoint_for_test(Some(failpoint));
@@ -3057,7 +3060,7 @@ async fn default_activation_releases_idle_residency_before_quote_and_preserves_s
             }
         );
         assert_eq!(
-            runtime.model_is_resident(),
+            runtime.health_model_state().1,
             remains_resident,
             "unexpected residency for {pull} / {failpoint:?} / busy={busy}"
         );
@@ -4345,7 +4348,7 @@ async fn boot_reactivation_attests_v2_before_publishing_active_runtime() {
         Some(pack_path.as_path())
     );
     assert!(
-        runtime.model_is_resident(),
+        runtime.health_model_state().1,
         "successful reactivation must publish the exact candidate resident marker without staling its warmup generation"
     );
     assert_eq!(
@@ -4475,7 +4478,6 @@ async fn issue_376_idle_unload_keeps_served_identity_on_models_default_and_realt
         .served_snapshot()
         .expect("bound pack");
     idle_activity::mark_native_model_warm(snapshot.residency_key());
-    assert!(runtime.model_is_resident());
 
     let app = app_with_runtime_and_distribution(
         runtime.clone(),
@@ -4486,6 +4488,7 @@ async fn issue_376_idle_unload_keeps_served_identity_on_models_default_and_realt
         },
     );
 
+    assert_eq!(runtime.health_model_state(), (true, true));
     let (status, models_before) = issue_376_get_json(app.clone(), "/v1/models").await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(models_before["data"][0]["id"], "moonshine-tiny");
@@ -4503,7 +4506,7 @@ async fn issue_376_idle_unload_keeps_served_identity_on_models_default_and_realt
         .execution_services()
         .unload_idle_native_model_runtime_caches();
     assert!(
-        !runtime.model_is_resident(),
+        !runtime.health_model_state().1,
         "idle unload must evict residency"
     );
     assert_eq!(
@@ -5668,43 +5671,78 @@ async fn spawn_ggml_backend_boot_log_joins_injected_probe_summary() {
     );
 }
 
-#[tokio::test]
-async fn health_uses_verified_binding_while_device_probe_is_blocked() {
+#[test]
+fn health_rechecks_changes_without_waiting_for_blocking_work() {
+    tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(check_health_revalidation());
+}
+
+async fn check_health_revalidation() {
+    use std::fs::{self, File, FileTimes};
+    use std::time::SystemTime;
+
+    let _generation_lock = idle_activity::native_unload_generation_test_lock().await;
     let temp = tempfile::tempdir().unwrap();
     let pack = write_valid_installed_pack_for_test(temp.path(), "moonshine-tiny", "q8_0", "q8");
     let runtime = rt377_native_runtime(pack.path.clone());
     let app = rt377_app(runtime.clone(), temp.path());
-    let (entered, probe_entered) = tokio::sync::oneshot::channel();
-    let (release, probe_release) = std::sync::mpsc::channel();
-    let probe = spawn_ggml_backend_boot_log(move || {
-        entered.send(()).unwrap();
-        let _ = probe_release.recv();
-        "test device probe".to_string()
-    });
-    probe_entered.await.unwrap();
-    // In the old implementation this request enters the blocking pack
-    // resolver. Fail at entry instead of relying on a wall-clock timeout.
+    let slot = &runtime.model_pack_path;
+    idle_activity::mark_native_model_warm(slot.served_snapshot().unwrap().residency_key());
+    // The old handler enters the synchronous resolver before it can respond.
+    // Fail at entry rather than depending on a wall-clock timeout.
     runtime
         .model_pack_path
         .forbid_served_pack_resolution
         .store(true, Ordering::SeqCst);
-    let (status, health) = issue_376_get_json(app.clone(), "/health").await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(health["status"], "ok");
-    assert_eq!(health["model_installed"], true);
-    assert_eq!(health["model_resident"], false);
-
-    // Even a same-size in-place corruption invalidates the health snapshot.
-    let mut bytes = std::fs::read(&pack.path).unwrap();
-    bytes[0] ^= 0xff;
-    std::fs::write(&pack.path, bytes).unwrap();
-    let (status, health) = issue_376_get_json(app, "/health").await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(health["model_installed"], false);
-    assert_eq!(health["model_resident"], false);
-    assert!(!probe.is_finished());
-    release.send(()).unwrap();
-    probe.await.unwrap();
+    let mut bytes = fs::read(&pack.path).unwrap();
+    for phase in 0..3 {
+        // Hold the only blocking worker. Neither the device probe nor a
+        // queued pack verifier can finish until the HTTP responses arrive.
+        let (entered, probe_entered) = tokio::sync::oneshot::channel();
+        let (release, probe_release) = std::sync::mpsc::channel();
+        let probe = spawn_ggml_backend_boot_log(move || {
+            entered.send(()).unwrap();
+            let _ = probe_release.recv();
+            "test device probe".to_string()
+        });
+        probe_entered.await.unwrap();
+        if phase == 0 {
+            let (_, health) = issue_376_get_json(app.clone(), "/health").await;
+            assert_eq!(health["model_installed"], true);
+            assert_eq!(health["model_resident"], true);
+            File::options()
+                .write(true)
+                .open(&pack.path)
+                .unwrap()
+                .set_times(
+                    FileTimes::new()
+                        .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000)),
+                )
+                .unwrap();
+        } else if phase == 1 {
+            bytes[0] ^= 0xff;
+            fs::write(&pack.path, &bytes).unwrap();
+        }
+        for _ in 0..3 {
+            let (status, health) = issue_376_get_json(app.clone(), "/health").await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(health["status"], "ok");
+            assert_eq!(health["model_installed"], false);
+            assert_eq!(health["model_resident"], false);
+            assert_eq!(slot.health_recheck.try_lock().is_err(), phase != 2);
+        }
+        release.send(()).unwrap();
+        probe.await.unwrap();
+        drop(slot.health_recheck.lock().await);
+        let (status, health) = issue_376_get_json(app.clone(), "/health").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(health["model_installed"], phase == 0);
+        assert_eq!(health["model_resident"], phase == 0);
+    }
 }
 
 #[tokio::test]
