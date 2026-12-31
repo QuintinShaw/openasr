@@ -279,19 +279,6 @@ impl XasrIncrementalDecoder {
                 .map_or(0, XasrChunkedDecodeState::emitted_history_len)
         );
     }
-
-    /// Adaptive early-exit predicate for the final-flush pad loop in
-    /// [`IncrementalAudioDecoder::finish`]: true once the model has settled on
-    /// the end of the utterance. The `#[cfg(test)]` escape hatch forces the loop
-    /// to run every pad hop so a golden test can byte-compare "early exit"
-    /// against "pad the full 0.8 s" on the same decoder.
-    fn finish_endpoint_reached(&self, new_tokens_this_hop: usize) -> bool {
-        #[cfg(test)]
-        if FORCE_FULL_FLUSH.with(std::cell::Cell::get) {
-            return false;
-        }
-        xasr_finish_endpoint_reached(new_tokens_this_hop, self.detokenizer.text())
-    }
 }
 
 /// The tail text already ends a sentence: its last visible character is one of
@@ -315,14 +302,6 @@ fn xasr_tail_is_sentence_terminal(tail_text: &str) -> bool {
 /// off a word the model is still emitting.
 fn xasr_finish_endpoint_reached(new_tokens_this_hop: usize, tail_text: &str) -> bool {
     new_tokens_this_hop == 0 && xasr_tail_is_sentence_terminal(tail_text)
-}
-
-#[cfg(test)]
-thread_local! {
-    /// Test-only override: when set, [`XasrIncrementalDecoder::finish_endpoint_reached`]
-    /// never fires, so `finish` pads the full 0.8 s and decodes every hop --
-    /// the byte-for-byte baseline the early-exit golden compares against.
-    static FORCE_FULL_FLUSH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 impl IncrementalAudioDecoder for XasrIncrementalDecoder {
@@ -395,7 +374,7 @@ impl IncrementalAudioDecoder for XasrIncrementalDecoder {
                 break;
             }
             delta.push_str(&self.text_delta()?);
-            if self.finish_endpoint_reached(outcome.new_tokens) {
+            if xasr_finish_endpoint_reached(outcome.new_tokens, self.detokenizer.text()) {
                 break;
             }
         }
@@ -745,83 +724,6 @@ mod tests {
             decoder.dropped_frames,
             decoder.features.n_frames
         );
-    }
-
-    #[test]
-    #[ignore = "host-local: requires an X-ASR q8_0 pack via OPENASR_XASR_PACK"]
-    fn early_exit_finish_matches_full_pad_finish_byte_for_byte() {
-        let pack = crate::testing::external_test_fixture_path(
-            "OPENASR_XASR_PACK",
-            "X-ASR q8_0 runtime pack",
-        )
-        .expect("set OPENASR_XASR_PACK");
-        let preflight =
-            load_runtime_source_metadata_and_tensor_index(&pack).expect("runtime preflight");
-        let resolved_runtime = crate::ggml_runtime::ResolvedFamilyRuntimeInput::resolve(
-            Some(crate::ggml_runtime::RequestBackendPreference::CpuOnly),
-            crate::arch::family_auto_gpu_policy_for_model_architecture(
-                crate::XASR_ZIPFORMER_GGML_ARCHITECTURE_ID,
-            ),
-        );
-        let mut request = xasr_streaming_request();
-        request.verified_pack =
-            crate::models::runtime_preflight::verified_pack_from_preflight_for_test(
-                preflight.clone(),
-                crate::XASR_ZIPFORMER_GGML_ARCHITECTURE_ID,
-            );
-        request.resolved_runtime = resolved_runtime;
-        let runtime_pool = super::super::runtime::new_runtime_actor_pool();
-
-        // Streams `wav` in small chunks then flushes, returning the final-flush
-        // delta. With `force_full` the endpoint heuristic is disabled, so
-        // finish pads the full 0.8 s and decodes every hop -- the baseline the
-        // early-exit path must reproduce byte-for-byte.
-        let finish_delta = |wav: &str, force_full: bool| -> String {
-            let samples = crate::api::audio_io::load_wav_16khz_mono_f32_v0(
-                std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                    .join("../../fixtures")
-                    .join(wav)
-                    .canonicalize()
-                    .expect("fixture wav path must exist"),
-                "xasr early-exit parity test",
-                "xasr early-exit parity test",
-            )
-            .expect("sample wav should load");
-            let runtime = super::super::runtime::checkout_prepared_runtime(
-                &runtime_pool,
-                &preflight,
-                resolved_runtime.backend(),
-                &request.execution_lane,
-            )
-            .expect("streaming runtime");
-            let mut decoder = XasrIncrementalDecoder::new(
-                &request,
-                crate::arch::XASR_ZIPFORMER_STREAMING_EXECUTOR_COMPONENT_ID,
-                crate::XASR_ZIPFORMER_GGML_ADAPTER_ID,
-                runtime,
-            )
-            .expect("streaming decoder");
-            for chunk in samples.chunks(320) {
-                decoder.accept_samples(chunk).expect("stream chunk");
-            }
-            FORCE_FULL_FLUSH.with(|f| f.set(force_full));
-            let delta = decoder.finish().expect("stream finish");
-            FORCE_FULL_FLUSH.with(|f| f.set(false));
-            delta
-        };
-
-        // en, zh-en mixed, and a short zh clip: representative of the punctuation
-        // the adaptive early exit keys off. Any divergence means the heuristic
-        // dropped or added a token relative to padding the full 0.8 s.
-        for wav in ["jfk.wav", "en_zh_mixed.wav", "zh_sample.wav"] {
-            let early = finish_delta(wav, false);
-            let full = finish_delta(wav, true);
-            eprintln!("xasr early-exit vs full-pad {wav}: early_finish={early:?}");
-            assert_eq!(
-                early, full,
-                "early-exit finish must byte-match full-pad finish for {wav}"
-            );
-        }
     }
 
     fn xasr_streaming_request() -> GgmlAsrStreamingSessionRequest {

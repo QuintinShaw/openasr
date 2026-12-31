@@ -1,7 +1,8 @@
 #[cfg(test)]
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
-use std::time::{Duration, Instant};
+use std::sync::Arc;
+
+use crate::models::frame_sync_streaming_driver::FrameSyncDecodeState;
 
 use crate::ggml_runtime::{
     GgmlCpuGraphBackend, GgufMetadata, GgufRuntimeSourcePreflight, GgufTensorDataReader,
@@ -40,7 +41,6 @@ use super::tokenizer::XasrZipformerTokenizer;
 use super::weights::{load_xasr_decoder_weights, load_xasr_joiner_weights};
 
 const XASR_ZIPFORMER_STREAMING_WARMUP_FRAMES: usize = 13;
-const XASR_PROFILE_ENV: &str = "OPENASR_XASR_PROFILE";
 const XASR_RUNTIME_ACTOR_CACHE_MAX_IDLE_ENTRIES: usize = 4;
 const XASR_RUNTIME_ACTOR_MAX_INSTANCES_PER_KEY: usize = 4;
 
@@ -191,11 +191,6 @@ pub(super) struct HopDecodeOutcome {
     /// False once the loop's break conditions are met and no hop was decoded;
     /// callers stop iterating when this is false.
     pub processed: bool,
-    /// This hop's greedy decode time, so the multi-hop
-    /// [`XasrZipformerPreparedRuntime::decode_available_chunks`] caller can keep
-    /// logging the same aggregate `greedy` profile line it did before the loop
-    /// body was split into this single-step entry point.
-    greedy_elapsed: Duration,
 }
 
 impl HopDecodeOutcome {
@@ -203,7 +198,6 @@ impl HopDecodeOutcome {
         Self {
             new_tokens: 0,
             processed: false,
-            greedy_elapsed: Duration::ZERO,
         }
     }
 }
@@ -219,8 +213,7 @@ pub(super) struct XasrChunkedDecodeState {
     emitted_frames: Vec<usize>,
     /// Joiner softmax probability of each emission, parallel to `emitted`.
     emitted_probabilities: Vec<f32>,
-    encoder_frames: usize,
-    chunk_index: usize,
+    search: FrameSyncDecodeState,
 }
 
 impl XasrChunkedDecodeState {
@@ -233,8 +226,7 @@ impl XasrChunkedDecodeState {
             emitted: Vec::new(),
             emitted_frames: Vec::new(),
             emitted_probabilities: Vec::new(),
-            encoder_frames: 0,
-            chunk_index: 0,
+            search: FrameSyncDecodeState::default(),
         }
     }
 
@@ -349,8 +341,7 @@ pub(super) fn checkout_prepared_runtime(
     let graph_config = plan.graph_config;
     let preflight = preflight.clone();
     let pack_content_id = preflight.runtime_source.content_id().to_string();
-    let checkout_profile = xasr_profile_start();
-    let result = pool.checkout_or_try_build_with(
+    pool.checkout_or_try_build_with(
         plan.key,
         move || {
             let reader = build_runtime_tensor_reader_from_preflight(&preflight)
@@ -388,9 +379,7 @@ pub(super) fn checkout_prepared_runtime(
             }
         },
         |error| error.to_string(),
-    );
-    xasr_profile_log("runtime_checkout", checkout_profile, format_args!(""));
-    result
+    )
 }
 
 pub(super) fn xasr_runtime_system_memory_quote(
@@ -610,10 +599,8 @@ impl XasrZipformerPreparedRuntime {
             parse_xasr_zipformer_execution_metadata(gguf_metadata).map_err(|e| e.to_string())?;
         let tokenizer = XasrZipformerTokenizer::from_metadata(gguf_metadata, metadata.blank_id)?;
         let backend = graph_config.backend;
-        let weights_profile = xasr_profile_start();
         let encoder_weights =
             load_xasr_encoder_weights(reader, &metadata).map_err(|e| e.to_string())?;
-        xasr_profile_log("encoder_weights", weights_profile, format_args!(""));
         let mut retained = crate::models::system_memory_owner::SystemMemoryCapacity::default();
         retained.add(metadata.retained_system_memory_bytes()?, "xasr metadata")?;
         retained.add(tokenizer.retained_system_memory_bytes()?, "xasr tokenizer")?;
@@ -637,10 +624,8 @@ impl XasrZipformerPreparedRuntime {
             XasrHeadPlan::Graph {
                 speculative_blank_batch,
             } => {
-                let head_profile = xasr_profile_start();
                 let device =
                     XasrDeviceHead::new(reader, &metadata, backend, speculative_blank_batch)?;
-                xasr_profile_log("device_head_init", head_profile, format_args!(""));
                 retained.add(
                     device.retained_system_memory_bytes(),
                     "xasr device predictor and joiner",
@@ -670,7 +655,6 @@ impl XasrZipformerPreparedRuntime {
     }
 
     pub(super) fn prepare_features(samples: &[f32]) -> Result<XasrFbankFeatures, String> {
-        let fbank_profile = xasr_profile_start();
         let frontend = XasrFbankFrontend::new();
         // Batch decode is one shot, so the whole input is the final flush:
         // append the tail padding here (the streaming path adds the same
@@ -685,16 +669,9 @@ impl XasrZipformerPreparedRuntime {
             padded = buffer;
             padded.as_slice()
         };
-        let features = frontend
+        frontend
             .features_from_samples(samples)
-            .map_err(|e| e.to_string())?;
-        xasr_profile_log(
-            "fbank",
-            fbank_profile,
-            format_args!("samples={} frames={}", samples.len(), features.n_frames),
-        );
-
-        Ok(features)
+            .map_err(|e| e.to_string())
     }
 
     pub(super) fn transcribe_features(
@@ -703,7 +680,6 @@ impl XasrZipformerPreparedRuntime {
         is_canceled: &dyn Fn() -> bool,
         decode_work_progress: Option<&crate::api::backend::WorkProgressObserver>,
     ) -> Result<XasrGreedyDecodeResult, DecodeError> {
-        let total_profile = xasr_profile_start();
         let mut state = self.new_decode_state();
         self.decode_available_chunks(
             &mut state,
@@ -713,19 +689,11 @@ impl XasrZipformerPreparedRuntime {
             decode_work_progress,
         )?;
         let text = self.decode_text(state.emitted_token_ids())?;
-        xasr_profile_log(
-            "decode_total",
-            total_profile,
-            format_args!(
-                "chunks={} encoder_frames={}",
-                state.chunk_index, state.encoder_frames
-            ),
-        );
         Ok(XasrGreedyDecodeResult {
             token_ids: state.emitted,
             emit_frames: state.emitted_frames,
             emit_probabilities: state.emitted_probabilities,
-            encoder_frames: state.encoder_frames,
+            encoder_frames: state.search.frame,
             text,
         })
     }
@@ -756,7 +724,7 @@ impl XasrZipformerPreparedRuntime {
     /// process-lifetime resident graph -- see `encoder_graph_runner_init` in
     /// `encoder_graph.rs`) has already been initialized. Lets a warm-up test
     /// assert the expensive first-encode cost already happened, instead of
-    /// scraping `OPENASR_XASR_PROFILE` log lines.
+    /// relying on timing.
     #[cfg(test)]
     pub(super) fn encoder_runner_is_initialized(&self) -> bool {
         self.encoder.full_encoder_runner_is_initialized()
@@ -771,8 +739,6 @@ impl XasrZipformerPreparedRuntime {
         decode_work_progress: Option<&crate::api::backend::WorkProgressObserver>,
     ) -> Result<usize, DecodeError> {
         let mut new_tokens = 0usize;
-        let mut greedy_elapsed = Duration::ZERO;
-        let mut processed_chunks = 0usize;
 
         loop {
             let outcome = self.decode_next_chunk(state, features, final_flush, is_canceled)?;
@@ -782,10 +748,6 @@ impl XasrZipformerPreparedRuntime {
             new_tokens = new_tokens
                 .checked_add(outcome.new_tokens)
                 .ok_or_else(|| "xasr emitted token count overflows".to_string())?;
-            greedy_elapsed += outcome.greedy_elapsed;
-            processed_chunks = processed_chunks
-                .checked_add(1)
-                .ok_or_else(|| "xasr processed chunk count overflows".to_string())?;
             if let Some(observer) = decode_work_progress {
                 observer.report(
                     state.feature_cursor.min(features.n_frames),
@@ -794,13 +756,6 @@ impl XasrZipformerPreparedRuntime {
             }
         }
 
-        if processed_chunks > 0 {
-            xasr_profile_log_duration(
-                "greedy",
-                greedy_elapsed,
-                format_args!("chunks={processed_chunks} new_tokens={new_tokens}"),
-            );
-        }
         Ok(new_tokens)
     }
 
@@ -863,7 +818,6 @@ impl XasrZipformerPreparedRuntime {
             )?,
         )
         .map_err(|e| e.to_string())?;
-        let chunk_profile = xasr_profile_start();
         let chunk = self
             .encoder
             .encode_streaming_chunk_from_features(&input, state.encoder_state.as_ref())
@@ -874,27 +828,7 @@ impl XasrZipformerPreparedRuntime {
                 } => DecodeError::Canceled,
                 other => DecodeError::Failed(other.to_string()),
             })?;
-        xasr_profile_log(
-            "encoder_chunk",
-            chunk_profile,
-            format_args!(
-                "chunk={} cursor={} real_frames={} padded_frames={} output_frames={}",
-                state.chunk_index,
-                state.feature_cursor,
-                real_chunk_frames,
-                chunk_input_frames,
-                chunk.output.frames
-            ),
-        );
 
-        // The chunk's emissions index encoder frames from the offset the
-        // stream had before this chunk's output was appended.
-        let chunk_frame_offset = state.encoder_frames;
-        state.encoder_frames = state
-            .encoder_frames
-            .checked_add(chunk.output.frames)
-            .ok_or_else(|| "xasr encoder frame count overflows".to_string())?;
-        let greedy_profile = xasr_profile_start();
         let emitted = match &mut self.decode_backend {
             XasrPreparedDecodeBackend::Host(host) => greedy_decode_frames_incremental(
                 &chunk.output.rows,
@@ -908,7 +842,7 @@ impl XasrZipformerPreparedRuntime {
                 &mut state.emitted,
                 &mut state.emitted_frames,
                 &mut state.emitted_probabilities,
-                chunk_frame_offset,
+                &mut state.search,
                 is_canceled,
             )?,
             XasrPreparedDecodeBackend::Device(device) => {
@@ -923,13 +857,11 @@ impl XasrZipformerPreparedRuntime {
                     &mut state.emitted,
                     &mut state.emitted_frames,
                     &mut state.emitted_probabilities,
-                    chunk_frame_offset,
+                    &mut state.search,
                     is_canceled,
                 )?
             }
         };
-        let greedy_elapsed =
-            greedy_profile.map_or(Duration::ZERO, |started_at| started_at.elapsed());
         state.encoder_state = Some(chunk.state);
         let advance = chunk_hop.min(remaining);
         state.feature_cursor = state
@@ -937,15 +869,10 @@ impl XasrZipformerPreparedRuntime {
             .checked_add(advance)
             .ok_or_else(|| "xasr chunk cursor overflows".to_string())?;
         state.first_chunk = false;
-        state.chunk_index = state
-            .chunk_index
-            .checked_add(1)
-            .ok_or_else(|| "xasr chunk index overflows".to_string())?;
 
         Ok(HopDecodeOutcome {
             new_tokens: emitted,
             processed: true,
-            greedy_elapsed,
         })
     }
 
@@ -1012,41 +939,6 @@ fn feature_chunk_rows(
         rows.extend_from_slice(&features.data[start..end]);
     }
     Ok(rows)
-}
-
-fn xasr_profile_enabled() -> bool {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| env_truthy(XASR_PROFILE_ENV))
-}
-
-fn env_truthy(name: &str) -> bool {
-    std::env::var_os(name)
-        .and_then(|value| value.into_string().ok())
-        .is_some_and(|value| {
-            let value = value.trim();
-            !value.is_empty()
-                && !value.eq_ignore_ascii_case("0")
-                && !value.eq_ignore_ascii_case("false")
-        })
-}
-
-fn xasr_profile_start() -> Option<Instant> {
-    xasr_profile_enabled().then(Instant::now)
-}
-
-fn xasr_profile_log(stage: &str, started_at: Option<Instant>, detail: std::fmt::Arguments<'_>) {
-    if let Some(started_at) = started_at {
-        xasr_profile_log_duration(stage, started_at.elapsed(), detail);
-    }
-}
-
-fn xasr_profile_log_duration(stage: &str, elapsed: Duration, detail: std::fmt::Arguments<'_>) {
-    if xasr_profile_enabled() {
-        eprintln!(
-            "openasr_xasr_profile stage={stage} elapsed_ms={:.3} {detail}",
-            elapsed.as_secs_f64() * 1000.0
-        );
-    }
 }
 
 #[cfg(test)]

@@ -789,7 +789,7 @@ mod tests {
             &mut emitted,
             &mut emit_frames,
             &mut probabilities,
-            0,
+            &mut crate::models::frame_sync_streaming_driver::FrameSyncDecodeState::default(),
             &|| false,
         )
         .expect("real device-head decode");

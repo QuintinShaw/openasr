@@ -22,11 +22,8 @@ use crate::ggml_runtime::{
     GgmlStaticTensorArena,
 };
 use std::cell::{Cell, RefCell};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::thread::ThreadId;
-use std::time::Instant;
-
-const XASR_PROFILE_ENV: &str = "OPENASR_XASR_PROFILE";
 
 /// Records the OS thread a set of thread-affine ggml runners was last built on
 /// and reports whether execution has since moved to a different thread.
@@ -398,8 +395,6 @@ impl XasrZipformerEncoderGraph {
             input.feature_dim,
             "encoder embed feature input",
         )?;
-        let total_profile = xasr_encoder_profile_start();
-        let runner_profile = xasr_encoder_profile_start();
         // Dedicated embed backend: keep this fixed-geometry persistent graph
         // off the full-encoder sessions' runner so neither prepared graph can
         // invalidate the other's frozen buffers.
@@ -419,23 +414,6 @@ impl XasrZipformerEncoderGraph {
                 build_xasr_embed_weight_arena(&runner, &self.weights.embed),
             )?);
             *runner_slot = Some(runner);
-            xasr_encoder_profile_log(
-                "encoder_graph_runner_init",
-                runner_profile,
-                format_args!(
-                    "frames={} dim={} capture_caches=true backend={:?}",
-                    input.frames, input.feature_dim, config.backend
-                ),
-            );
-        } else {
-            xasr_encoder_profile_log(
-                "encoder_graph_runner_reuse",
-                runner_profile,
-                format_args!(
-                    "frames={} dim={} capture_caches=true backend={:?}",
-                    input.frames, input.feature_dim, config.backend
-                ),
-            );
         }
         let runner = runner_slot
             .as_mut()
@@ -457,7 +435,6 @@ impl XasrZipformerEncoderGraph {
             // the actor's SystemMemory lease prices one embed session, not an
             // overlapping old/new geometry pair.
             *reuse_slot = None;
-            let build_profile = xasr_encoder_profile_start();
             let mut session = map_ggml_stage(
                 "encoder_embed_persistent_session",
                 runner.start_persistent_graph_session(embed_config.context_bytes),
@@ -507,14 +484,6 @@ impl XasrZipformerEncoderGraph {
                 .ok_or_else(|| XasrEncoderGraphError::Shape {
                     reason: "xasr encoder embed cache length overflows".to_string(),
                 })?;
-            xasr_encoder_profile_log(
-                "encoder_embed_graph_build",
-                build_profile,
-                format_args!(
-                    "input_frames={} embed_frames={} output_dim={}",
-                    input.frames, binding.shape.embed_frames, binding.shape.output_dim
-                ),
-            );
             *reuse_slot = Some(XasrEncoderEmbedPersistentGraph {
                 session,
                 binding,
@@ -556,7 +525,6 @@ impl XasrZipformerEncoderGraph {
             reuse
                 .binding
                 .upload_cache(graph, reuse.expected_cache, embed_states)?;
-            let compute_profile = xasr_encoder_profile_start();
             let outputs = map_ggml_stage(
                 "encoder_embed_compute",
                 graph.compute_outputs_f32(&[
@@ -564,14 +532,6 @@ impl XasrZipformerEncoderGraph {
                     (reuse.output.new_embed_states, reuse.expected_cache),
                 ]),
             )?;
-            xasr_encoder_profile_log(
-                "encoder_embed_graph_compute",
-                compute_profile,
-                format_args!(
-                    "input_frames={} embed_frames={} output_dim={}",
-                    input.frames, reuse.binding.shape.embed_frames, reuse.binding.shape.output_dim
-                ),
-            );
             Ok::<_, XasrEncoderGraphError>((outputs, reuse.binding.shape))
         })();
         let (mut outputs, shape) = match compute_result {
@@ -583,14 +543,6 @@ impl XasrZipformerEncoderGraph {
                 return Err(error);
             }
         };
-        xasr_encoder_profile_log(
-            "encoder_embed_graph_total",
-            total_profile,
-            format_args!(
-                "input_frames={} embed_frames={} output_dim={}",
-                input.frames, shape.embed_frames, shape.output_dim
-            ),
-        );
         Ok(XasrEncoderEmbedOwnedOutput {
             frames: shape.embed_frames,
             dim: shape.output_dim,
@@ -967,7 +919,6 @@ impl XasrZipformerEncoderGraph {
                 downsample_uploads,
                 out_combiner_uploads,
             } = session;
-            let upload_profile = xasr_encoder_profile_start();
             let needs_static_upload = !*static_uploaded;
             let graph = session.builder();
             map_ggml_stage(
@@ -997,12 +948,6 @@ impl XasrZipformerEncoderGraph {
                     upload_f32(graph, upload.scale, scale, "xasr_out_combiner_scale")?;
                 }
             }
-            xasr_encoder_profile_log(
-                "resident_upload",
-                upload_profile,
-                format_args!("static={needs_static_upload}"),
-            );
-            let compute_profile = xasr_encoder_profile_start();
             let computed = graph.compute_output_f32(
                 *output,
                 output_frames.checked_mul(*output_dim).ok_or_else(|| {
@@ -1013,11 +958,6 @@ impl XasrZipformerEncoderGraph {
             );
             match computed {
                 Ok(output_rows) => {
-                    xasr_encoder_profile_log(
-                        "resident_compute_readback",
-                        compute_profile,
-                        format_args!(""),
-                    );
                     *static_uploaded = true;
                     reuse.active_bank = *write_bank;
                     reuse.expected_hop = next_hop;
@@ -1054,7 +994,6 @@ impl XasrZipformerEncoderGraph {
         layer_caches: Option<&[XasrEncoderLayerCache]>,
     ) -> Result<XasrEncoderChunkGraphOutput, XasrEncoderGraphError> {
         let config = self.ggml_config;
-        let total_profile = xasr_encoder_profile_start();
         {
             let mut reuse_slot = self.full_encoder_reuse.borrow_mut();
             let needs_rebuild = !reuse_slot
@@ -1065,7 +1004,6 @@ impl XasrZipformerEncoderGraph {
                 // actor lease prices only one persistent session. Drop the
                 // old owner before allocating its replacement.
                 reuse_slot.take();
-                let runner_profile = xasr_encoder_profile_start();
                 let mut runner_slot = self.ggml_runner.borrow_mut();
                 let mut arena_slot = self.weight_arena.borrow_mut();
                 if runner_slot.is_none() {
@@ -1082,23 +1020,6 @@ impl XasrZipformerEncoderGraph {
                         build_xasr_weight_arena(&runner, &self.weights),
                     )?);
                     *runner_slot = Some(runner);
-                    xasr_encoder_profile_log(
-                        "encoder_graph_runner_init",
-                        runner_profile,
-                        format_args!(
-                            "frames={frames} dim={dim} capture_caches=true backend={:?} scheduler={}",
-                            config.backend, config.use_scheduler
-                        ),
-                    );
-                } else {
-                    xasr_encoder_profile_log(
-                        "encoder_graph_runner_reuse",
-                        runner_profile,
-                        format_args!(
-                            "frames={frames} dim={dim} capture_caches=true backend={:?} scheduler={}",
-                            config.backend, config.use_scheduler
-                        ),
-                    );
                 }
                 let runner = runner_slot
                     .as_mut()
@@ -1112,7 +1033,6 @@ impl XasrZipformerEncoderGraph {
                             reason: "GGML full encoder weight arena was not initialized"
                                 .to_string(),
                         })?;
-                let build_profile = xasr_encoder_profile_start();
                 let mut session = map_ggml_stage(
                     "full_encoder_persistent_session",
                     runner.start_persistent_graph_session(config.context_bytes),
@@ -1146,16 +1066,6 @@ impl XasrZipformerEncoderGraph {
                     "full_encoder_prepare_outputs",
                     graph.prepare_outputs_for_upload(&output_tensors),
                 )?;
-                xasr_encoder_profile_log(
-                    "encoder_graph_build",
-                    build_profile,
-                    format_args!(
-                        "frames={frames} output_frames={} output_specs={} layers={} persistent_ops=true prepared=true",
-                        plan.output.frames,
-                        output_specs.len(),
-                        plan.layer_uploads.len()
-                    ),
-                );
                 *reuse_slot = Some(XasrFullEncoderReusableGraph {
                     session,
                     frames,
@@ -1173,7 +1083,6 @@ impl XasrZipformerEncoderGraph {
             }
         }
 
-        let upload_profile = xasr_encoder_profile_start();
         let mut reuse_slot = self.full_encoder_reuse.borrow_mut();
         let reuse = reuse_slot
             .as_mut()
@@ -1225,16 +1134,6 @@ impl XasrZipformerEncoderGraph {
                 upload.binding.upload_dynamic_caches(graph, caches)?;
             }
         }
-        xasr_encoder_profile_log(
-            "encoder_graph_upload",
-            upload_profile,
-            format_args!(
-                "frames={frames} output_frames={output_frames} output_specs={} layers={} static={needs_static_upload}",
-                output_specs.len(),
-                layer_uploads.len()
-            ),
-        );
-        let compute_profile = xasr_encoder_profile_start();
         let mut outputs = match map_ggml_stage(
             "full_encoder_compute",
             graph.compute_outputs_f32(&output_specs),
@@ -1247,14 +1146,6 @@ impl XasrZipformerEncoderGraph {
                 return Err(error);
             }
         };
-        xasr_encoder_profile_log(
-            "encoder_graph_compute",
-            compute_profile,
-            format_args!(
-                "frames={frames} output_frames={output_frames} output_specs={}",
-                output_specs.len()
-            ),
-        );
         let rows = outputs.remove(0);
         let mut new_layer_caches = Vec::with_capacity(layer_uploads.len());
         for _ in &layer_uploads {
@@ -1267,11 +1158,6 @@ impl XasrZipformerEncoderGraph {
                 cached_conv2: outputs.remove(0),
             });
         }
-        xasr_encoder_profile_log(
-            "encoder_graph_total",
-            total_profile,
-            format_args!("frames={frames} output_frames={output_frames} capture_caches=true"),
-        );
         Ok(XasrEncoderChunkGraphOutput {
             output: XasrEncoderGraphOutput {
                 frames: output_frames,
@@ -1712,37 +1598,6 @@ fn full_encoder_output_specs<'a>(
     Ok(output_specs)
 }
 
-fn xasr_encoder_profile_enabled() -> bool {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        std::env::var_os(XASR_PROFILE_ENV)
-            .and_then(|value| value.into_string().ok())
-            .is_some_and(|value| {
-                let value = value.trim();
-                !value.is_empty()
-                    && !value.eq_ignore_ascii_case("0")
-                    && !value.eq_ignore_ascii_case("false")
-            })
-    })
-}
-
-fn xasr_encoder_profile_start() -> Option<Instant> {
-    xasr_encoder_profile_enabled().then(Instant::now)
-}
-
-fn xasr_encoder_profile_log(
-    stage: &str,
-    started_at: Option<Instant>,
-    detail: std::fmt::Arguments<'_>,
-) {
-    if let Some(started_at) = started_at {
-        eprintln!(
-            "openasr_xasr_profile stage={stage} elapsed_ms={:.3} {detail}",
-            started_at.elapsed().as_secs_f64() * 1000.0
-        );
-    }
-}
-
 fn check_cancel() -> Result<(), GgmlCpuGraphError> {
     if crate::ggml_runtime::thread_job_cancel_requested() {
         Err(GgmlCpuGraphError::Aborted)
@@ -1902,7 +1757,6 @@ struct XasrDeviceEncoderCacheArena {
 
 impl XasrDeviceEncoderCacheArena {
     fn reset_source_bank(&mut self) -> Result<(), GgmlCpuGraphError> {
-        let reset_profile = xasr_encoder_profile_start();
         let max_elements = self
             .layouts
             .iter()
@@ -1935,7 +1789,6 @@ impl XasrDeviceEncoderCacheArena {
         for (tensors, layout) in source.iter().copied().zip(self.layouts.iter().copied()) {
             zero_device_layer_cache_tensors(&mut self._arena, tensors, layout, &zeros)?;
         }
-        xasr_encoder_profile_log("resident_reset", reset_profile, format_args!("mode=upload"));
         Ok(())
     }
 }
