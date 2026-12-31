@@ -5,37 +5,14 @@
 //! allocations: those are quoted by the selected backend and admitted in the
 //! corresponding physical memory domain.
 
-use crate::device::pack_weight_residency::PackWeightResidencyHandle;
 use crate::ggml_runtime::{
     GgmlCpuGraphBackend, GgufMetadata, GgufRuntimeSourcePreflight, GgufTensorIndex,
 };
 
-use super::native_execution_services::session::LoadedModel;
 use super::prepared_runtime_cache::PreparedRuntimeQuoteContext;
 use super::system_memory_owner::{
     SystemMemoryAllocationQuote, SystemMemoryAllocationTransactionError, SystemMemoryOwnerError,
 };
-
-pub(crate) type SealedPackBinding = LoadedModel<PackWeightResidencyHandle>;
-
-/// The caller acquires residency before loading any dependent components.
-pub(crate) fn bind_resident_pack(
-    preflight: &GgufRuntimeSourcePreflight,
-    weights: PackWeightResidencyHandle,
-) -> SealedPackBinding {
-    LoadedModel {
-        preflight: preflight.clone(),
-        weights,
-    }
-}
-
-pub(crate) fn retained_binding_bytes(proof: &GgufRuntimeSourcePreflight) -> Result<u64, String> {
-    SealedPackBinding::binding_bytes(
-        proof.metadata(),
-        proof.tensor_index(),
-        proof.runtime_source().content_id(),
-    )
-}
 
 pub(crate) fn cpu_quote_context<'a>(
     model_architecture: &'a str,
