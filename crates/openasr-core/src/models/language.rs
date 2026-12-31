@@ -280,39 +280,6 @@ pub(crate) fn language_display_label(code: &str) -> Option<LanguageDisplayLabel>
     Some(LanguageDisplayLabel { en, zh_cn })
 }
 
-/// The explicit set of registered dialect recognition codes: base-language codes
-/// carrying a `-region` subtag that a model may advertise -- either as a
-/// selectable source language (Dolphin's `<REGION>` prompt tokens; see
-/// `DOLPHIN_CN_DIALECT_CODES` in `models::dolphin::language` for exactly which
-/// of these its own vocab can select) or as benchmark-verified recognized
-/// coverage for a fixed/auto-detecting family (FireRedASR2, Qwen3-ASR). The
-/// This union is referenced by the Dolphin vocabulary conformance test.
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) const REGISTERED_DIALECT_CODES: &[&str] = &[
-    "zh-anhui",
-    "zh-dongbei",
-    "zh-fujian",
-    "zh-gansu",
-    "zh-guangdong",
-    "zh-guizhou",
-    "zh-hebei",
-    "zh-henan",
-    "zh-hubei",
-    "zh-hunan",
-    "zh-jiangsu",
-    "zh-jiangxi",
-    "zh-ningxia",
-    "zh-shaanxi",
-    "zh-shandong",
-    "zh-shanghai",
-    "zh-shanxi",
-    "zh-sichuan",
-    "zh-tianjin",
-    "zh-tw",
-    "zh-yunnan",
-    "zh-zhejiang",
-];
-
 /// The Whisper language-code set (the codes whose `<|code|>` token can appear at
 /// the SOT position). Used by whisper LID to build the id->code mask. Kept in sync
 /// with `english_name_for_code` by a test below. Order matches Whisper's LANGUAGES.

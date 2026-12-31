@@ -278,9 +278,8 @@ fn read_units_txt(path: &std::path::Path) -> Result<Vec<String>, LocalSourceImpo
 /// a region token, the import fails here rather than shipping a pack whose picker
 /// lies. It runs on the full baked vocab (no single region is baked as *the*
 /// default; the region is selected per request at decode time). Checked against
-/// this family's OWN dialect-code list, not the model-agnostic
-/// `REGISTERED_DIALECT_CODES` union -- see `DOLPHIN_CN_DIALECT_CODES`'s doc
-/// comment for why the two lists diverge.
+/// this family's OWN dialect-code list, not the wider catalog dialect code set
+/// -- see `DOLPHIN_CN_DIALECT_CODES`'s doc comment for why the lists diverge.
 fn assert_every_advertised_dialect_code_resolves(
     vocab_tokens: &[String],
 ) -> Result<(), LocalSourceImportError> {

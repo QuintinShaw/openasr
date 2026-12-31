@@ -128,15 +128,34 @@ fn embedded_catalog_fingerprint_matches_committed_public_catalog_and_signature()
 /// add, drop, or misspell a label without the other.
 #[test]
 fn bundled_catalog_language_labels_match_rust_display_table() {
-    use crate::models::language::{REGISTERED_DIALECT_CODES, language_display_label};
+    use crate::models::dolphin::language::DOLPHIN_CN_DIALECT_CODES;
+    use crate::models::language::language_display_label;
 
     let catalog = bundled_catalog();
     let labels = &catalog.language_labels;
 
     // Exactly the curated set: Sinitic base codes + every registered dialect.
+    // Dolphin's selectable prompt codes are the Rust production list; the
+    // remaining dialect codes are advertised as catalog-declared recognition
+    // coverage by FireRedASR2 / Qwen3-ASR and still carry curated labels.
     let mut expected_codes: Vec<String> =
         vec!["zh".into(), "yue".into(), "wuu".into(), "nan".into()];
-    expected_codes.extend(REGISTERED_DIALECT_CODES.iter().map(|code| code.to_string()));
+    expected_codes.extend(DOLPHIN_CN_DIALECT_CODES.iter().map(|code| code.to_string()));
+    expected_codes.extend(
+        [
+            "zh-dongbei",
+            "zh-fujian",
+            "zh-gansu",
+            "zh-guizhou",
+            "zh-henan",
+            "zh-hunan",
+            "zh-jiangxi",
+            "zh-yunnan",
+            "zh-zhejiang",
+        ]
+        .into_iter()
+        .map(str::to_string),
+    );
     expected_codes.sort_unstable();
     expected_codes.dedup();
     let mut got_codes: Vec<String> = labels.keys().cloned().collect();
