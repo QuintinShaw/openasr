@@ -170,6 +170,7 @@ pub(crate) const OMNILINGUAL_LLM_FIXTURE_DESCRIPTOR: OpenAsrArchitectureDescript
             },
         },
         optimization_contract: OpenAsrOptimizationContract {
+            decoder_reuse: crate::arch::OpenAsrDecoderReuse::ProviderDefault,
             prefer_cpu_decoder_for_multichunk_metal: false,
             auto_gpu_policy: AutoGpuPolicy::AllBackends,
             encoder_attention_span: OpenAsrEncoderAttentionSpan::GlobalQuadratic {

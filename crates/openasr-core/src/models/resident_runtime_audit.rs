@@ -462,16 +462,6 @@ fn resident_inventory_set() -> BTreeSet<(String, String, String)> {
         ),
         ("models/parakeet_tdt/executor.rs", "ParakeetTdtRuntimePool"),
         (
-            "models/qwen/ggml_executor.rs",
-            "Qwen3AsrAudioEncoderRuntimePool",
-        ),
-        (
-            "models/qwen/ggml_executor.rs",
-            "Qwen3AsrDecoderActorCheckout",
-        ),
-        ("models/qwen/ggml_executor.rs", "Qwen3AsrDecoderRuntimePool"),
-        ("models/qwen/ggml_executor.rs", "Qwen3AsrRuntimeOwnerPool"),
-        (
             "models/whisper/ggml_executor.rs",
             "WhisperDecoderRuntimePool",
         ),
@@ -999,6 +989,15 @@ fn k3_registered_families_reference_physical_execution_lane_identity() {
         let mut uses_shared_owner = false;
         for file in rs_files {
             let syntax = ProductionSyntax::collect(&file);
+            // The auxiliary forced aligner is not a Qwen ASR executor. It
+            // has a distinct resident owner whose per-stage lanes still
+            // have to go through the same central resolver.
+            if file == models_dir.join("qwen/forced_aligner_runtime.rs") {
+                assert!(!syntax.references_identifier("ModelExecutor"));
+                assert!(syntax.references_identifier("ExecutionLaneKey"));
+                assert!(syntax.calls_or_invokes_method("current_execution_lane_key"));
+                continue;
+            }
             uses_shared_owner |= syntax.references_identifier("ModelExecutor");
             references_lane_key |= syntax.references_identifier("ExecutionLaneKey");
             derives_lane_key |= syntax.calls_or_invokes_method("current_execution_lane_key")

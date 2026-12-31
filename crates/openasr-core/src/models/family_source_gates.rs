@@ -1077,7 +1077,6 @@ fn resident_model_actor_keys_exclude_request_capacity() {
             "granite_speech/executor.rs",
             "GraniteSpeechPreparedRuntimeCacheKey",
         ),
-        ("qwen/ggml_executor.rs", "Qwen3AsrDecoderRuntimeCacheKey"),
     ] {
         let source = parse_source(&root.join(relative));
         let key = source

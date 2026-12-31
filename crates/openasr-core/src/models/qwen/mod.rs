@@ -39,7 +39,7 @@ pub(crate) use forced_aligner_runtime::{
     validate_forced_aligner_quantization_contract, validate_forced_aligner_runtime_pack_contract,
     verify_forced_aligner_pack,
 };
-pub(crate) use ggml_executor::{Qwen3AsrGgmlExecutor, qwen_serial_decoder_runtime};
+pub(crate) use ggml_executor::Qwen3AsrGgmlExecutor;
 pub(crate) use package_import::TENSOR_QUANTIZATION_CONTRACT;
 pub use package_import::{
     Qwen3AsrLocalSourceError, Qwen3AsrLocalSourceImportRequest,

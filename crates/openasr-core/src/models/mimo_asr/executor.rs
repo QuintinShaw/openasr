@@ -974,6 +974,8 @@ mod tests {
     #[test]
     #[ignore = "host-local: needs OPENASR_MIMO_ASR_PACK and Metal"]
     fn metal_rvq_host_oracle_matches_scalar_oracle_on_same_metal_hidden_rows() {
+        use crate::ggml_runtime::GgmlCpuGraphBackend;
+
         let Some(pack_path) = dev_pack_path() else {
             return;
         };

@@ -829,9 +829,18 @@ pub(crate) struct OpenAsrTopologyContract {
     pub block_stack: OpenAsrBlockStackStrategy,
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OpenAsrDecoderReuse {
+    #[default]
+    ProviderDefault,
+    SerialCpuLlm,
+    SerialCpuLlmAndReusableCompact,
+}
+
 /// Required strategy and deep runtime optimization facts for one native family.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct OpenAsrOptimizationContract {
+    pub decoder_reuse: OpenAsrDecoderReuse,
     pub prefer_cpu_decoder_for_multichunk_metal: bool,
     pub auto_gpu_policy: crate::ggml_runtime::AutoGpuPolicy,
     pub encoder_attention_span: OpenAsrEncoderAttentionSpan,
@@ -1690,6 +1699,7 @@ macro_rules! core_pack {
 }
 
 const ALL_BACKENDS_GLOBAL_ATTENTION: OpenAsrOptimizationContract = OpenAsrOptimizationContract {
+    decoder_reuse: OpenAsrDecoderReuse::ProviderDefault,
     prefer_cpu_decoder_for_multichunk_metal: false,
     auto_gpu_policy: AutoGpuPolicy::AllBackends,
     encoder_attention_span: OpenAsrEncoderAttentionSpan::GlobalQuadratic {
@@ -1786,6 +1796,7 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
             // composing them (taking the min) is a no-op here.
         },
         optimization_contract: OpenAsrOptimizationContract {
+            decoder_reuse: OpenAsrDecoderReuse::ProviderDefault,
             prefer_cpu_decoder_for_multichunk_metal: true,
             auto_gpu_policy: AutoGpuPolicy::AllBackends,
             // The decoder does have a speaker-token mode (`<|diarize|>` ->
@@ -1863,6 +1874,7 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
             },
         },
         optimization_contract: OpenAsrOptimizationContract {
+            decoder_reuse: OpenAsrDecoderReuse::ProviderDefault,
             prefer_cpu_decoder_for_multichunk_metal: false,
             auto_gpu_policy: AutoGpuPolicy::AllBackends,
             encoder_attention_span: OpenAsrEncoderAttentionSpan::GlobalQuadratic {
@@ -1940,6 +1952,7 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
             // is, so it needs no additional longform safety cap.
         },
         optimization_contract: OpenAsrOptimizationContract {
+            decoder_reuse: OpenAsrDecoderReuse::ProviderDefault,
             prefer_cpu_decoder_for_multichunk_metal: false,
             auto_gpu_policy: AutoGpuPolicy::AllBackends,
             encoder_attention_span: OpenAsrEncoderAttentionSpan::FixedWindow,
@@ -2016,6 +2029,7 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
             // attention, so it does not change this classification.
         },
         optimization_contract: OpenAsrOptimizationContract {
+            decoder_reuse: OpenAsrDecoderReuse::SerialCpuLlmAndReusableCompact,
             prefer_cpu_decoder_for_multichunk_metal: false,
             // Left un-gated (`AllBackends`) for now: the measured 1.71x Metal
             // slowdown at qwen's recommended 1.7B @ q8_0 config looks like a
@@ -2161,6 +2175,7 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
             },
         },
         optimization_contract: OpenAsrOptimizationContract {
+            decoder_reuse: OpenAsrDecoderReuse::ProviderDefault,
             prefer_cpu_decoder_for_multichunk_metal: false,
             auto_gpu_policy: AutoGpuPolicy::Never,
             encoder_attention_span: OpenAsrEncoderAttentionSpan::LocalChunked,
@@ -2227,6 +2242,7 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
             // applies (issue #68).
         },
         optimization_contract: OpenAsrOptimizationContract {
+            decoder_reuse: OpenAsrDecoderReuse::ProviderDefault,
             prefer_cpu_decoder_for_multichunk_metal: false,
             // Was measured CPU-favored on the M1 host, but that measurement
             // predates the encoder-weight-placement fix (#139): the encoder
@@ -2309,6 +2325,7 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
             // default, so composing them (taking the min) is a no-op here.
         },
         optimization_contract: OpenAsrOptimizationContract {
+            decoder_reuse: OpenAsrDecoderReuse::ProviderDefault,
             prefer_cpu_decoder_for_multichunk_metal: false,
             // Host waveform/token preparation sits outside Moonshine's neural
             // graphs. Metal/CUDA/HIP run the complete encoder and decoder on
@@ -2391,6 +2408,7 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
             // (issue #68).
         },
         optimization_contract: OpenAsrOptimizationContract {
+            decoder_reuse: OpenAsrDecoderReuse::ProviderDefault,
             prefer_cpu_decoder_for_multichunk_metal: false,
             // Auto prefers the accelerator: once the E-Branchformer encoder + CTC
             // head weights live in a WEIGHTS-usage static arena (so the ggml
@@ -2690,7 +2708,10 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
             // in chunk length), plus the upstream's own ~40s HARD cap
             // (`FunasrNanoGgmlExecutor` fails closed above it). 30s stays under both.
         },
-        optimization_contract: ALL_BACKENDS_GLOBAL_ATTENTION,
+        optimization_contract: OpenAsrOptimizationContract {
+            decoder_reuse: OpenAsrDecoderReuse::SerialCpuLlm,
+            ..ALL_BACKENDS_GLOBAL_ATTENTION
+        },
         quantization_contract: quantization(crate::models::funasr_nano::package_import::TENSOR_QUANTIZATION_CONTRACT),
         conformance_contract: with_fixture(
             "funasr-nano",
@@ -2859,6 +2880,7 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
             // same classification as `whisper` itself.
         },
         optimization_contract: OpenAsrOptimizationContract {
+            decoder_reuse: OpenAsrDecoderReuse::ProviderDefault,
             prefer_cpu_decoder_for_multichunk_metal: false,
             // Auto selects Metal/GPU when available. Correctness blockers that
             // once justified ExceptMetal are closed (encoder divergence falsified;
@@ -2964,6 +2986,7 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
             // quadratic-over-the-whole-chunk encoder.
         },
         optimization_contract: OpenAsrOptimizationContract {
+            decoder_reuse: OpenAsrDecoderReuse::ProviderDefault,
             prefer_cpu_decoder_for_multichunk_metal: false,
             // Perf/backend tuning is out of scope for this landing (the decoder
             // is still the O(n^2) recompute-per-step prefill executor, see
