@@ -271,7 +271,6 @@ const LEASE_CONSTRUCTION_INVENTORY: &[(&str, &str)] = &[
         "try_allocate_transaction",
     ),
     ("models/cohere/ggml_executor.rs", "try_allocate_transaction"),
-    ("models/firered_aed/executor.rs", "try_allocate_transaction"),
     ("models/firered_punc/runtime.rs", "try_allocate_transaction"),
     ("models/granite_speech/decode_session.rs", "try_allocate"),
     (
@@ -425,16 +424,6 @@ fn resident_inventory_set() -> BTreeSet<(String, String, String)> {
             "CohereV2WeightOwnerActorPool",
         ),
         (
-            "models/firered_aed/executor.rs",
-            "FireRedAedDecoderRuntimePool",
-        ),
-        (
-            "models/firered_aed/executor.rs",
-            "FireRedAedEncoderRuntimePool",
-        ),
-        (
-            "models/firered_aed/executor.rs",
-            "FireRedAedRuntimeOwnerPool",
         ),
         (
             "models/whisper/ggml_executor.rs",
