@@ -414,22 +414,11 @@ fn resident_inventory_set() -> BTreeSet<(String, String, String)> {
             })
         })
         .collect();
-    for (path, symbol) in [
-        (
-            "models/cohere_v2/weight_owner.rs",
-            "CohereV2WeightOwnerActorPool",
-        ),
-    ] {
-        inventory.insert((
-            path.to_string(),
-            symbol.to_string(),
-            if symbol.ends_with("ActorCheckout") {
-                "actor-checkout".to_string()
-            } else {
-                "actor-pool".to_string()
-            },
-        ));
-    }
+    inventory.insert((
+        "models/cohere_v2/weight_owner.rs".to_string(),
+        "CohereV2WeightOwnerActorPool".to_string(),
+        "actor-pool".to_string(),
+    ));
     inventory
 }
 
