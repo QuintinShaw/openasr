@@ -1,0 +1,20 @@
+{
+  "version": 1,
+  "entries": [
+    {
+      "id": "hist-1798691949871",
+      "kind": "file",
+      "model": "whisper-small",
+      "created_at_unix_seconds": 1798691949,
+      "source_name": "synthetic",
+      "duration_seconds": 1.0,
+      "output_format": "text",
+      "diarization_active": false,
+      "provenance": "auto_saved",
+      "formats": [
+        "text"
+      ],
+      "preview": "Synthetic migration example"
+    }
+  ]
+}

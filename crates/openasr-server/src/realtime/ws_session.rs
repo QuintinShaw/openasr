@@ -3353,13 +3353,10 @@ impl WsSession {
             Ok(Some(entry)) => entry,
             Ok(None) => return Ok(()),
             Err(error) => {
-                self.emit_error(
-                    RealtimeErrorCode::BackendCrashed,
-                    &format!("Could not write realtime transcription history: {error}"),
-                    false,
-                )
-                .await?;
-                return Err(());
+                eprintln!(
+                    "openasr-server: could not record realtime transcription history (continuing): {error}"
+                );
+                return Ok(());
             }
         };
         self.history_recorded = true;

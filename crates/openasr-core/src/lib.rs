@@ -517,3 +517,6 @@ pub use transport::{
     CHINA_CATALOG_ENDPOINT, CHINA_DL_ENDPOINT, CatalogTransportPreference, DL_ENDPOINT_ENV,
     MODELSCOPE_DEFAULT_REVISION, MODELSCOPE_ORIGIN, MODELSCOPE_OWNER, prefer_china_transport,
 };
+
+mod user_data;
+pub use user_data::prepare_user_data;

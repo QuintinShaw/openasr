@@ -573,10 +573,7 @@ async fn wait_for_terminal_job(app: axum::Router, job_id: &str) -> Value {
 async fn catalog_endpoint_serves_configured_catalog() {
     let temp = tempfile::tempdir().unwrap();
     let (_, distribution) = write_moonshine_pull_fixture(temp.path());
-    let app = openasr_server::app_with_runtime_and_distribution(
-        openasr_server::ServerRuntime::default(),
-        distribution,
-    );
+    let app = prepared_app(openasr_server::ServerRuntime::default(), distribution);
 
     let response = app
         .oneshot(
@@ -607,10 +604,7 @@ async fn config_endpoint_roundtrips_versioned_preferences() {
         catalog_local_override: None,
     };
     let home = distribution.openasr_home.as_ref().unwrap().clone();
-    let app = openasr_server::app_with_runtime_and_distribution(
-        openasr_server::ServerRuntime::default(),
-        distribution,
-    );
+    let app = prepared_app(openasr_server::ServerRuntime::default(), distribution);
 
     let response = app
         .clone()
@@ -701,7 +695,7 @@ async fn config_endpoint_honors_v2_unset_over_stale_legacy_config_on_get_put() {
     )
     .unwrap();
 
-    let app = openasr_server::app_with_runtime_and_distribution(
+    let app = prepared_app(
         openasr_server::ServerRuntime::default(),
         openasr_server::DistributionRuntime {
             openasr_home: Some(home.clone()),
@@ -755,10 +749,7 @@ async fn config_endpoint_rejects_invalid_whole_object_update() {
         catalog_url: None,
         catalog_local_override: None,
     };
-    let app = openasr_server::app_with_runtime_and_distribution(
-        openasr_server::ServerRuntime::default(),
-        distribution,
-    );
+    let app = prepared_app(openasr_server::ServerRuntime::default(), distribution);
 
     let mut document = serde_json::json!({
         "default_model": null,
@@ -795,10 +786,7 @@ async fn preferences_only_put_preserves_daemon_managed_config() {
         catalog_url: None,
         catalog_local_override: None,
     };
-    let app = openasr_server::app_with_runtime_and_distribution(
-        openasr_server::ServerRuntime::default(),
-        distribution,
-    );
+    let app = prepared_app(openasr_server::ServerRuntime::default(), distribution);
 
     // Establish a daemon/CLI-owned setting via a full-document PUT.
     let response = app
@@ -869,10 +857,7 @@ async fn preferences_only_put_merges_partial_preferences() {
         catalog_local_override: None,
     };
     let home = distribution.openasr_home.as_ref().unwrap().clone();
-    let app = openasr_server::app_with_runtime_and_distribution(
-        openasr_server::ServerRuntime::default(),
-        distribution,
-    );
+    let app = prepared_app(openasr_server::ServerRuntime::default(), distribution);
 
     let initial = serde_json::json!({
         "default_model": null,
@@ -941,7 +926,7 @@ async fn preferences_only_put_merges_partial_preferences() {
 #[tokio::test]
 async fn capabilities_endpoint_exposes_transcription_capability_contract() {
     let temp = tempfile::tempdir().unwrap();
-    let response = openasr_server::app_with_runtime_and_distribution(
+    let response = prepared_app(
         openasr_server::ServerRuntime::default(),
         openasr_server::DistributionRuntime {
             openasr_home: Some(temp.path().to_path_buf()),
@@ -1041,7 +1026,7 @@ async fn config_endpoint_reports_malformed_stored_config_as_server_error() {
     let home = temp.path().join("home");
     std::fs::create_dir_all(&home).unwrap();
     std::fs::write(home.join("config.json"), b"{not json").unwrap();
-    let app = openasr_server::app_with_runtime_and_distribution(
+    let app = prepared_app(
         openasr_server::ServerRuntime::default(),
         openasr_server::DistributionRuntime {
             openasr_home: Some(home),
@@ -1072,7 +1057,7 @@ async fn transcription_degrades_to_defaults_when_stored_config_is_malformed() {
     let home = temp.path().join("home");
     std::fs::create_dir_all(&home).unwrap();
     std::fs::write(home.join("config.json"), b"{not json").unwrap();
-    let app = openasr_server::app_with_runtime_and_distribution(
+    let app = prepared_app(
         openasr_server::ServerRuntime::default(),
         openasr_server::DistributionRuntime {
             openasr_home: Some(home),
@@ -1105,7 +1090,7 @@ async fn native_transcription_without_installed_model_fails_closed_and_never_dow
     // fail closed rather than auto-pull a model. The server never downloads --
     // consent-pull lives only in the CLI handlers, so this is structurally true,
     // and this test locks it as a safety invariant.
-    let app = openasr_server::app_with_runtime_and_distribution(
+    let app = prepared_app(
         openasr_server::ServerRuntime {
             backend: openasr_core::BackendKind::Native,
             native_execution: openasr_server::NativeExecutionSupervisor::default(),
@@ -1176,7 +1161,7 @@ async fn daemon_starts_and_reports_ready_with_zero_models_installed() {
         .validate()
         .expect("serve must not fail closed at startup just because zero models are installed");
 
-    let app = openasr_server::app_with_runtime_and_distribution(
+    let app = prepared_app(
         runtime,
         openasr_server::DistributionRuntime {
             openasr_home: Some(home),
@@ -1291,7 +1276,7 @@ async fn transcription_succeeds_when_history_cannot_be_recorded() {
     // exercising the history-write-failure path regardless of CI uid.
     let home = temp.path().join("home-as-file");
     std::fs::write(&home, b"not a directory").unwrap();
-    let app = openasr_server::app_with_runtime_and_distribution(
+    let app = prepared_app(
         openasr_server::ServerRuntime::default(),
         openasr_server::DistributionRuntime {
             openasr_home: Some(home),
@@ -1318,10 +1303,7 @@ async fn transcription_succeeds_when_history_cannot_be_recorded() {
 async fn pull_job_from_local_pack_installs_streams_and_deletes() {
     let temp = tempfile::tempdir().unwrap();
     let (source_pack, distribution) = write_moonshine_pull_fixture(temp.path());
-    let app = openasr_server::app_with_runtime_and_distribution(
-        openasr_server::ServerRuntime::default(),
-        distribution,
-    );
+    let app = prepared_app(openasr_server::ServerRuntime::default(), distribution);
 
     let response = app
         .clone()
@@ -1488,10 +1470,7 @@ async fn pull_job_events_stream_latest_snapshot_during_pause_cancel_race() {
     let temp = tempfile::tempdir().unwrap();
     let (source_pack, distribution) = write_moonshine_pull_fixture(temp.path());
     pad_pull_fixture_pack_to(&source_pack, &distribution, LIVE_PULL_FIXTURE_SIZE_BYTES);
-    let app = openasr_server::app_with_runtime_and_distribution(
-        openasr_server::ServerRuntime::default(),
-        distribution,
-    );
+    let app = prepared_app(openasr_server::ServerRuntime::default(), distribution);
 
     let response = app
         .clone()
@@ -1601,10 +1580,7 @@ async fn pull_request_catalog_url_body_field_is_ignored() {
         .unwrap(),
     )
     .unwrap();
-    let app = openasr_server::app_with_runtime_and_distribution(
-        openasr_server::ServerRuntime::default(),
-        distribution,
-    );
+    let app = prepared_app(openasr_server::ServerRuntime::default(), distribution);
 
     let response = app
         .clone()
@@ -1644,7 +1620,7 @@ async fn content_addressed_refs_drive_local_and_default_model_endpoints() {
         r#"{"default_model":"moonshine-tiny"}"#,
     )
     .unwrap();
-    let app = openasr_server::app_with_runtime_and_distribution(
+    let app = prepared_app(
         openasr_server::ServerRuntime::default(),
         openasr_server::DistributionRuntime {
             openasr_home: Some(home.clone()),
@@ -1725,10 +1701,7 @@ async fn default_model_endpoint_marks_local_pack_and_clears_default_on_delete() 
     let temp = tempfile::tempdir().unwrap();
     let (source_pack, distribution) = write_moonshine_pull_fixture(temp.path());
     let home = distribution.openasr_home.as_ref().unwrap().clone();
-    let app = openasr_server::app_with_runtime_and_distribution(
-        openasr_server::ServerRuntime::default(),
-        distribution,
-    );
+    let app = prepared_app(openasr_server::ServerRuntime::default(), distribution);
 
     let response = app
         .clone()
@@ -1870,10 +1843,7 @@ async fn default_model_endpoint_rejects_uninstalled_pack() {
     let _openasr_device = OpenasrDeviceEnvGuard::unset();
     let temp = tempfile::tempdir().unwrap();
     let (_, distribution) = write_moonshine_pull_fixture(temp.path());
-    let app = openasr_server::app_with_runtime_and_distribution(
-        openasr_server::ServerRuntime::default(),
-        distribution,
-    );
+    let app = prepared_app(openasr_server::ServerRuntime::default(), distribution);
 
     let response = app
         .oneshot(
@@ -2002,7 +1972,7 @@ async fn set_default_rebinds_native_bound_pack_without_restart() {
     runtime
         .model_pack_path
         .set_activation_probe_failpoint(Some(Ok(())));
-    let app = openasr_server::app_with_runtime_and_distribution(
+    let app = prepared_app(
         runtime.clone(),
         openasr_server::DistributionRuntime {
             openasr_home: Some(home),
@@ -2059,7 +2029,7 @@ async fn set_default_binds_unbound_native_runtime_without_restart() {
     runtime
         .model_pack_path
         .set_activation_probe_failpoint(Some(Ok(())));
-    let app = openasr_server::app_with_runtime_and_distribution(
+    let app = prepared_app(
         runtime.clone(),
         openasr_server::DistributionRuntime {
             openasr_home: Some(home),
@@ -2103,7 +2073,7 @@ async fn set_default_binds_unbound_native_runtime_without_restart() {
 async fn pull_job_snapshot_survives_app_recreation() {
     let temp = tempfile::tempdir().unwrap();
     let (source_pack, distribution) = write_moonshine_pull_fixture(temp.path());
-    let app = openasr_server::app_with_runtime_and_distribution(
+    let app = prepared_app(
         openasr_server::ServerRuntime::default(),
         distribution.clone(),
     );
@@ -2129,10 +2099,7 @@ async fn pull_job_snapshot_survives_app_recreation() {
     let completed = wait_for_terminal_job(app, &job_id).await;
     assert_eq!(completed["state"], "completed");
 
-    let recreated = openasr_server::app_with_runtime_and_distribution(
-        openasr_server::ServerRuntime::default(),
-        distribution,
-    );
+    let recreated = prepared_app(openasr_server::ServerRuntime::default(), distribution);
     let persisted = job_snapshot(recreated, &job_id).await;
     assert_eq!(persisted["state"], "completed");
     assert_eq!(persisted["pull"], "moonshine-tiny:q8");
@@ -2153,10 +2120,7 @@ async fn interrupted_pull_job_waits_for_explicit_resume_after_app_recreation() {
         &source_pack,
     );
 
-    let app = openasr_server::app_with_runtime_and_distribution(
-        openasr_server::ServerRuntime::default(),
-        distribution,
-    );
+    let app = prepared_app(openasr_server::ServerRuntime::default(), distribution);
 
     // A restart-interrupted download is NOT silently resumed anymore: it
     // stays queued (visible through the listing route) until the client
@@ -2213,10 +2177,7 @@ async fn interrupted_pull_job_explicit_resume_uses_persisted_resolved_spec_not_m
     );
     mutate_fixture_catalog_pack_identity(&distribution);
 
-    let app = openasr_server::app_with_runtime_and_distribution(
-        openasr_server::ServerRuntime::default(),
-        distribution,
-    );
+    let app = prepared_app(openasr_server::ServerRuntime::default(), distribution);
     let parked = job_snapshot(app.clone(), "pull-resume-stable-spec").await;
     assert_eq!(parked["state"], "queued");
 
@@ -2260,10 +2221,7 @@ async fn interrupted_local_source_pull_job_explicit_resume_uses_persisted_source
         &source_pack,
     );
 
-    let app = openasr_server::app_with_runtime_and_distribution(
-        openasr_server::ServerRuntime::default(),
-        distribution,
-    );
+    let app = prepared_app(openasr_server::ServerRuntime::default(), distribution);
     let parked = job_snapshot(app.clone(), "pull-local-restart-resume").await;
     assert_eq!(parked["state"], "queued");
 
@@ -2302,10 +2260,7 @@ async fn paused_local_source_pull_job_manual_resume_uses_persisted_source_path()
         &source_pack,
     );
 
-    let app = openasr_server::app_with_runtime_and_distribution(
-        openasr_server::ServerRuntime::default(),
-        distribution,
-    );
+    let app = prepared_app(openasr_server::ServerRuntime::default(), distribution);
     let response = app
         .clone()
         .oneshot(
@@ -2335,10 +2290,7 @@ async fn restart_resumable_job_without_resolved_spec_fails_closed() {
     let home = distribution.openasr_home.as_ref().unwrap().clone();
     write_persisted_pull_job(&home, "pull-old-snapshot", "verifying", 4, 10);
 
-    let app = openasr_server::app_with_runtime_and_distribution(
-        openasr_server::ServerRuntime::default(),
-        distribution,
-    );
+    let app = prepared_app(openasr_server::ServerRuntime::default(), distribution);
     let failed = job_snapshot(app, "pull-old-snapshot").await;
 
     assert_eq!(failed["state"], "failed");
@@ -2357,10 +2309,7 @@ async fn paused_pull_job_is_not_resumed_after_app_recreation() {
     let home = distribution.openasr_home.as_ref().unwrap().clone();
     write_persisted_pull_job(&home, "pull-paused", "paused", 4, 10);
 
-    let app = openasr_server::app_with_runtime_and_distribution(
-        openasr_server::ServerRuntime::default(),
-        distribution,
-    );
+    let app = prepared_app(openasr_server::ServerRuntime::default(), distribution);
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     let paused = job_snapshot(app, "pull-paused").await;
     assert_eq!(paused["state"], "paused");
@@ -2418,7 +2367,7 @@ fn seed_voice_id_person(home: &std::path::Path) -> (String, u64) {
 
 #[tokio::test]
 async fn legacy_speaker_routes_are_not_registered() {
-    let app = openasr_server::app_with_runtime_and_distribution(
+    let app = prepared_app(
         openasr_server::ServerRuntime::default(),
         openasr_server::DistributionRuntime::default(),
     );
@@ -2446,7 +2395,7 @@ async fn legacy_speaker_routes_are_not_registered() {
 
 #[tokio::test]
 async fn idless_transcription_progress_route_is_not_registered() {
-    let app = openasr_server::app_with_runtime_and_distribution(
+    let app = prepared_app(
         openasr_server::ServerRuntime::default(),
         openasr_server::DistributionRuntime::default(),
     );
@@ -2465,7 +2414,7 @@ async fn idless_transcription_progress_route_is_not_registered() {
 #[tokio::test]
 async fn voice_id_routes_require_operator_credentials_for_paired_devices() {
     let temp = tempfile::tempdir().unwrap();
-    let app = openasr_server::app_with_runtime_and_distribution_and_launch_options(
+    let app = prepared_app_with_options(
         openasr_server::ServerRuntime::default(),
         openasr_server::DistributionRuntime {
             openasr_home: Some(temp.path().join("home")),
@@ -2529,7 +2478,7 @@ async fn voice_id_rename_revision_conflict_returns_409() {
     // Seed a person directly via the store so rename has a target without
     // needing the embedder pack.
     let (person_id, revision) = seed_voice_id_person(&home);
-    let app = openasr_server::app_with_runtime_and_distribution(
+    let app = prepared_app(
         openasr_server::ServerRuntime::default(),
         openasr_server::DistributionRuntime {
             openasr_home: Some(home),
@@ -2568,7 +2517,7 @@ async fn voice_id_person_patch_supports_atomic_name_and_color_edits() {
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path().join("home");
     let (person_id, revision) = seed_voice_id_person(&home);
-    let app = openasr_server::app_with_runtime_and_distribution(
+    let app = prepared_app(
         openasr_server::ServerRuntime::default(),
         openasr_server::DistributionRuntime {
             openasr_home: Some(home),
@@ -2721,7 +2670,7 @@ async fn voice_id_sample_patch_updates_only_label_with_owner_etag() {
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path().join("home");
     seed_voice_id_person(&home);
-    let app = openasr_server::app_with_runtime_and_distribution(
+    let app = prepared_app(
         openasr_server::ServerRuntime::default(),
         openasr_server::DistributionRuntime {
             openasr_home: Some(home),
@@ -3027,10 +2976,7 @@ async fn health_catalog_degraded_is_null_with_no_recorded_status() {
         catalog_url: None,
         catalog_local_override: None,
     };
-    let app = openasr_server::app_with_runtime_and_distribution(
-        openasr_server::ServerRuntime::default(),
-        distribution,
-    );
+    let app = prepared_app(openasr_server::ServerRuntime::default(), distribution);
 
     let response = app
         .oneshot(
@@ -3062,10 +3008,7 @@ async fn health_surfaces_catalog_degraded_reason_when_recorded() {
         catalog_url: None,
         catalog_local_override: None,
     };
-    let app = openasr_server::app_with_runtime_and_distribution(
-        openasr_server::ServerRuntime::default(),
-        distribution,
-    );
+    let app = prepared_app(openasr_server::ServerRuntime::default(), distribution);
 
     let response = app
         .oneshot(
@@ -3134,7 +3077,7 @@ async fn health_returns_identity_json_without_instance_token() {
 #[tokio::test]
 async fn health_echoes_launch_instance_token_without_env() {
     let app = with_server_instance_token_env(None, || {
-        openasr_server::app_with_runtime_and_distribution_and_launch_options(
+        prepared_app_with_options(
             openasr_server::ServerRuntime::default(),
             openasr_server::DistributionRuntime::default(),
             openasr_server::ServerLaunchOptions {
@@ -3175,7 +3118,7 @@ async fn health_echoes_launch_instance_token_without_env() {
 #[tokio::test]
 async fn health_prefers_env_instance_token_over_launch_option() {
     let app = with_server_instance_token_env(Some("env-health-token"), || {
-        openasr_server::app_with_runtime_and_distribution_and_launch_options(
+        prepared_app_with_options(
             openasr_server::ServerRuntime::default(),
             openasr_server::DistributionRuntime::default(),
             openasr_server::ServerLaunchOptions {
@@ -3217,7 +3160,7 @@ async fn health_prefers_env_instance_token_over_launch_option() {
 
 #[tokio::test]
 async fn bearer_auth_protects_v1_routes_when_enabled() {
-    let app = openasr_server::app_with_runtime_and_distribution_and_launch_options(
+    let app = prepared_app_with_options(
         openasr_server::ServerRuntime::default(),
         openasr_server::DistributionRuntime::default(),
         openasr_server::ServerLaunchOptions {
@@ -3285,7 +3228,7 @@ async fn bearer_auth_protects_v1_routes_when_enabled() {
 
 #[tokio::test]
 async fn runtime_receipts_require_operator_auth_and_bound_query() {
-    let app = openasr_server::app_with_runtime_and_distribution_and_launch_options(
+    let app = prepared_app_with_options(
         openasr_server::ServerRuntime::default(),
         openasr_server::DistributionRuntime::default(),
         openasr_server::ServerLaunchOptions {
@@ -3421,7 +3364,7 @@ async fn runtime_receipts_require_operator_auth_and_bound_query() {
 
 #[tokio::test]
 async fn pairing_auth_issues_and_revokes_device_bearer_credentials() {
-    let app = openasr_server::app_with_runtime_and_distribution_and_launch_options(
+    let app = prepared_app_with_options(
         openasr_server::ServerRuntime::default(),
         openasr_server::DistributionRuntime::default(),
         openasr_server::ServerLaunchOptions {
@@ -3656,7 +3599,7 @@ async fn pairing_auth_issues_and_revokes_device_bearer_credentials() {
 
 #[tokio::test]
 async fn pairing_credential_claim_stays_pending_until_admin_approval() {
-    let app = openasr_server::app_with_runtime_and_distribution_and_launch_options(
+    let app = prepared_app_with_options(
         openasr_server::ServerRuntime::default(),
         openasr_server::DistributionRuntime::default(),
         openasr_server::ServerLaunchOptions {
@@ -3698,7 +3641,7 @@ async fn pairing_credential_claim_stays_pending_until_admin_approval() {
 
 #[tokio::test]
 async fn pairing_route_ids_are_normalized_and_fail_closed() {
-    let app = openasr_server::app_with_runtime_and_distribution_and_launch_options(
+    let app = prepared_app_with_options(
         openasr_server::ServerRuntime::default(),
         openasr_server::DistributionRuntime::default(),
         openasr_server::ServerLaunchOptions {
@@ -3782,7 +3725,7 @@ async fn pairing_auth_returns_safety_code_derived_from_server_identity() {
     let safety_code = openasr_server::pairing_safety_code_for_certificate_fingerprint(
         "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
     );
-    let app = openasr_server::app_with_runtime_and_distribution_and_launch_options(
+    let app = prepared_app_with_options(
         openasr_server::ServerRuntime::default(),
         openasr_server::DistributionRuntime::default(),
         openasr_server::ServerLaunchOptions {
@@ -3870,7 +3813,7 @@ async fn serve_rejects_non_loopback_tls_without_device_authentication() {
 #[tokio::test]
 async fn transcriptions_returns_mock_json_by_default() {
     let temp = tempfile::tempdir().unwrap();
-    let app = openasr_server::app_with_runtime_and_distribution(
+    let app = prepared_app(
         openasr_server::ServerRuntime::default(),
         openasr_server::DistributionRuntime {
             openasr_home: Some(temp.path().join("home")),
@@ -3895,7 +3838,7 @@ async fn transcriptions_returns_mock_json_by_default() {
 #[tokio::test]
 async fn failed_native_transcription_clears_id_scoped_progress_and_control() {
     let temp = tempfile::tempdir().unwrap();
-    let app = openasr_server::app_with_runtime_and_distribution(
+    let app = prepared_app(
         openasr_server::ServerRuntime {
             backend: openasr_core::BackendKind::Native,
             native_execution: openasr_server::NativeExecutionSupervisor::default(),
@@ -3960,7 +3903,7 @@ async fn failed_native_transcription_clears_id_scoped_progress_and_control() {
 #[tokio::test]
 async fn transcriptions_accept_filename_with_cjk_characters_and_space() {
     let temp = tempfile::tempdir().unwrap();
-    let app = openasr_server::app_with_runtime_and_distribution(
+    let app = prepared_app(
         openasr_server::ServerRuntime::default(),
         openasr_server::DistributionRuntime {
             openasr_home: Some(temp.path().join("home")),
@@ -3994,7 +3937,7 @@ async fn transcriptions_accept_filename_with_cjk_characters_and_space() {
 #[tokio::test]
 async fn transcriptions_accept_upload_past_old_64mb_limit() {
     let temp = tempfile::tempdir().unwrap();
-    let app = openasr_server::app_with_runtime_and_distribution(
+    let app = prepared_app(
         openasr_server::ServerRuntime::default(),
         openasr_server::DistributionRuntime {
             openasr_home: Some(temp.path().join("home")),
@@ -4030,7 +3973,7 @@ async fn transcriptions_accept_upload_past_old_64mb_limit() {
 #[tokio::test]
 async fn transcriptions_reject_upload_past_body_limit_with_clear_message() {
     let temp = tempfile::tempdir().unwrap();
-    let app = openasr_server::app_with_runtime_and_distribution(
+    let app = prepared_app(
         openasr_server::ServerRuntime::default(),
         openasr_server::DistributionRuntime {
             openasr_home: Some(temp.path().join("home")),
@@ -4109,7 +4052,7 @@ fn oversized_streaming_multipart_request(total_file_bytes: u64) -> Request<Body>
 async fn transcriptions_large_upload_memory_stays_bounded() {
     let temp = tempfile::tempdir().unwrap();
     let build_app = || {
-        openasr_server::app_with_runtime_and_distribution(
+        prepared_app(
             openasr_server::ServerRuntime::default(),
             openasr_server::DistributionRuntime {
                 openasr_home: Some(temp.path().join("home")),
@@ -4228,7 +4171,7 @@ async fn yield_between_chunks(
 #[tokio::test]
 async fn transcriptions_accept_word_timestamp_granularity_for_json() {
     let temp = tempfile::tempdir().unwrap();
-    let app = openasr_server::app_with_runtime_and_distribution(
+    let app = prepared_app(
         openasr_server::ServerRuntime::default(),
         openasr_server::DistributionRuntime {
             openasr_home: Some(temp.path().join("home")),
@@ -4291,10 +4234,7 @@ async fn transcriptions_record_file_history_in_sqlite_store() {
         .to_string(),
     )
     .unwrap();
-    let app = openasr_server::app_with_runtime_and_distribution(
-        openasr_server::ServerRuntime::default(),
-        distribution,
-    );
+    let app = prepared_app(openasr_server::ServerRuntime::default(), distribution);
 
     let response = app
         .clone()
@@ -4438,6 +4378,7 @@ async fn history_delete_requires_matching_if_match_revision() {
     let temp = tempfile::tempdir().unwrap();
     enable_history(&temp);
     let home = temp.path().join("home");
+    openasr_core::prepare_user_data(&home).unwrap();
     let store = DaemonHistoryStore::open(&home);
     let entry = store
         .record(DaemonHistoryRecord {
@@ -4466,7 +4407,7 @@ async fn history_delete_requires_matching_if_match_revision() {
         )
         .unwrap();
 
-    let app = openasr_server::app_with_runtime_and_distribution(
+    let app = prepared_app(
         openasr_server::ServerRuntime::default(),
         openasr_server::DistributionRuntime {
             openasr_home: Some(home),
@@ -4575,7 +4516,7 @@ async fn transcriptions_skip_file_history_when_retention_off() {
         .to_string(),
     )
     .unwrap();
-    let app = openasr_server::app_with_runtime_and_distribution(
+    let app = prepared_app(
         openasr_server::ServerRuntime::default(),
         openasr_server::DistributionRuntime {
             openasr_home: Some(home.clone()),
@@ -4619,6 +4560,7 @@ async fn history_list_supports_search_pagination_and_kind_filter() {
     let temp = tempfile::tempdir().unwrap();
     enable_history(&temp);
     let home = temp.path().join("home");
+    openasr_core::prepare_user_data(&home).unwrap();
     let store = DaemonHistoryStore::open(&home);
     let record = |kind: DaemonHistoryKind, source: &str, text: &str| DaemonHistoryRecord {
         kind,
@@ -4656,7 +4598,7 @@ async fn history_list_supports_search_pagination_and_kind_filter() {
         ))
         .unwrap();
 
-    let app = openasr_server::app_with_runtime_and_distribution(
+    let app = prepared_app(
         openasr_server::ServerRuntime::default(),
         openasr_server::DistributionRuntime {
             openasr_home: Some(home),
@@ -4756,7 +4698,7 @@ async fn history_routes_report_errors_for_corrupt_database_without_crashing() {
     std::fs::create_dir_all(&history_dir).unwrap();
     std::fs::write(history_dir.join("history.db"), b"not a sqlite database").unwrap();
 
-    let app = openasr_server::app_with_runtime_and_distribution(
+    let app = prepared_app(
         openasr_server::ServerRuntime::default(),
         openasr_server::DistributionRuntime {
             openasr_home: Some(home),
@@ -4798,7 +4740,7 @@ async fn history_routes_report_errors_for_corrupt_database_without_crashing() {
 async fn static_bearer_remote_compute_transcription_records_server_history() {
     let temp = tempfile::tempdir().unwrap();
     enable_history(&temp);
-    let app = openasr_server::app_with_runtime_and_distribution_and_launch_options(
+    let app = prepared_app_with_options(
         openasr_server::ServerRuntime::default(),
         openasr_server::DistributionRuntime {
             openasr_home: Some(temp.path().join("home")),
@@ -4845,7 +4787,7 @@ async fn static_bearer_remote_compute_transcription_records_server_history() {
 #[tokio::test]
 async fn paired_device_remote_compute_transcription_skips_history_and_honors_revoke() {
     let temp = tempfile::tempdir().unwrap();
-    let app = openasr_server::app_with_runtime_and_distribution_and_launch_options(
+    let app = prepared_app_with_options(
         openasr_server::ServerRuntime::default(),
         openasr_server::DistributionRuntime {
             openasr_home: Some(temp.path().join("home")),
@@ -4917,7 +4859,7 @@ async fn paired_device_remote_compute_transcription_skips_history_and_honors_rev
 #[tokio::test]
 async fn paired_device_cannot_enable_voice_id_on_remote_compute_routes() {
     let temp = tempfile::tempdir().unwrap();
-    let app = openasr_server::app_with_runtime_and_distribution_and_launch_options(
+    let app = prepared_app_with_options(
         openasr_server::ServerRuntime::default(),
         openasr_server::DistributionRuntime {
             openasr_home: Some(temp.path().join("home")),
@@ -4972,7 +4914,7 @@ async fn paired_device_cannot_enable_voice_id_on_remote_compute_routes() {
 #[tokio::test]
 async fn return_speaker_embeddings_without_diarize_is_invalid_request() {
     let temp = tempfile::tempdir().unwrap();
-    let app = openasr_server::app_with_runtime_and_distribution(
+    let app = prepared_app(
         openasr_server::ServerRuntime::default(),
         openasr_server::DistributionRuntime {
             openasr_home: Some(temp.path().join("home")),
@@ -5005,7 +4947,7 @@ async fn return_speaker_embeddings_without_diarize_is_invalid_request() {
 #[tokio::test]
 async fn return_speaker_embeddings_requires_verbose_json() {
     let temp = tempfile::tempdir().unwrap();
-    let app = openasr_server::app_with_runtime_and_distribution(
+    let app = prepared_app(
         openasr_server::ServerRuntime::default(),
         openasr_server::DistributionRuntime {
             openasr_home: Some(temp.path().join("home")),
@@ -5039,7 +4981,7 @@ async fn return_speaker_embeddings_requires_verbose_json() {
 #[tokio::test]
 async fn paired_device_cannot_request_speaker_embeddings() {
     let temp = tempfile::tempdir().unwrap();
-    let app = openasr_server::app_with_runtime_and_distribution_and_launch_options(
+    let app = prepared_app_with_options(
         openasr_server::ServerRuntime::default(),
         openasr_server::DistributionRuntime {
             openasr_home: Some(temp.path().join("home")),
@@ -5109,7 +5051,7 @@ async fn paired_device_cannot_request_speaker_embeddings() {
 #[tokio::test]
 async fn operator_and_loopback_may_request_speaker_embeddings_without_403() {
     let temp = tempfile::tempdir().unwrap();
-    let pairing_app = openasr_server::app_with_runtime_and_distribution_and_launch_options(
+    let pairing_app = prepared_app_with_options(
         openasr_server::ServerRuntime::default(),
         openasr_server::DistributionRuntime {
             openasr_home: Some(temp.path().join("home")),
@@ -5146,7 +5088,7 @@ async fn operator_and_loopback_may_request_speaker_embeddings_without_403() {
         "operator must not be 403 for return_speaker_embeddings"
     );
 
-    let loopback_app = openasr_server::app_with_runtime_and_distribution(
+    let loopback_app = prepared_app(
         openasr_server::ServerRuntime::default(),
         openasr_server::DistributionRuntime {
             openasr_home: Some(temp.path().join("home-loopback")),
@@ -5178,7 +5120,7 @@ async fn operator_and_loopback_may_request_speaker_embeddings_without_403() {
 #[tokio::test]
 async fn streaming_return_speaker_embeddings_is_rejected() {
     let temp = tempfile::tempdir().unwrap();
-    let app = openasr_server::app_with_runtime_and_distribution(
+    let app = prepared_app(
         openasr_server::ServerRuntime::default(),
         openasr_server::DistributionRuntime {
             openasr_home: Some(temp.path().join("home")),
@@ -5220,7 +5162,7 @@ async fn streaming_return_speaker_embeddings_is_rejected() {
 #[tokio::test]
 async fn rt_379_translations_stream_rejects_speaker_embeddings() {
     let temp = tempfile::tempdir().unwrap();
-    let app = openasr_server::app_with_runtime_and_distribution(
+    let app = prepared_app(
         openasr_server::ServerRuntime::default(),
         openasr_server::DistributionRuntime {
             openasr_home: Some(temp.path().join("home")),
@@ -5270,7 +5212,7 @@ async fn rt_379_translations_stream_rejects_speaker_embeddings() {
 #[tokio::test]
 async fn rt_379_device_token_precise_timeline_rejects_speaker_embeddings() {
     let temp = tempfile::tempdir().unwrap();
-    let app = openasr_server::app_with_runtime_and_distribution_and_launch_options(
+    let app = prepared_app_with_options(
         openasr_server::ServerRuntime::default(),
         openasr_server::DistributionRuntime {
             openasr_home: Some(temp.path().join("home")),
@@ -5337,7 +5279,7 @@ async fn rt_379_device_token_precise_timeline_rejects_speaker_embeddings() {
 async fn remote_compute_header_without_auth_still_records_server_history() {
     let temp = tempfile::tempdir().unwrap();
     enable_history(&temp);
-    let app = openasr_server::app_with_runtime_and_distribution(
+    let app = prepared_app(
         openasr_server::ServerRuntime::default(),
         openasr_server::DistributionRuntime {
             openasr_home: Some(temp.path().join("home")),
@@ -5387,7 +5329,7 @@ async fn transcriptions_with_mock_backend_unknown_model_returns_registry_error()
 #[tokio::test]
 async fn transcriptions_mock_backend_formats_match_core_renderers() {
     let temp = tempfile::tempdir().unwrap();
-    let app = openasr_server::app_with_runtime_and_distribution(
+    let app = prepared_app(
         openasr_server::ServerRuntime::default(),
         openasr_server::DistributionRuntime {
             openasr_home: Some(temp.path().join("home")),
@@ -5443,7 +5385,7 @@ async fn transcriptions_mock_backend_formats_match_core_renderers() {
 #[tokio::test]
 async fn transcription_echoes_the_exact_request_attempt_without_reusing_control_id() {
     let temp = tempfile::tempdir().unwrap();
-    let app = openasr_server::app_with_runtime_and_distribution(
+    let app = prepared_app(
         openasr_server::ServerRuntime::default(),
         openasr_server::DistributionRuntime {
             openasr_home: Some(temp.path().join("home")),
@@ -5959,7 +5901,7 @@ async fn stream_transcription_succeeds_when_history_cannot_be_recorded() {
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path().join("home-as-file");
     std::fs::write(&home, b"not a directory").unwrap();
-    let app = openasr_server::app_with_runtime_and_distribution(
+    let app = prepared_app(
         openasr_server::ServerRuntime {
             backend: openasr_core::BackendKind::Mock,
             native_execution: openasr_server::NativeExecutionSupervisor::default(),
@@ -5997,7 +5939,7 @@ async fn stream_transcription_succeeds_when_history_cannot_be_recorded() {
 async fn static_bearer_remote_compute_stream_transcription_records_server_history() {
     let temp = tempfile::tempdir().unwrap();
     enable_history(&temp);
-    let app = openasr_server::app_with_runtime_and_distribution_and_launch_options(
+    let app = prepared_app_with_options(
         openasr_server::ServerRuntime {
             backend: openasr_core::BackendKind::Mock,
             native_execution: openasr_server::NativeExecutionSupervisor::default(),
@@ -6481,4 +6423,30 @@ async fn rumble_controls_reject_invalid_booleans_and_non_rumble_requests() {
             assert_eq!(message.contains("Rumble-2-Flash"), value == "false");
         }
     }
+}
+
+fn prepared_app(
+    runtime: openasr_server::ServerRuntime,
+    distribution: openasr_server::DistributionRuntime,
+) -> Router {
+    prepared_app_with_options(
+        runtime,
+        distribution,
+        openasr_server::ServerLaunchOptions::default(),
+    )
+}
+
+fn prepared_app_with_options(
+    runtime: openasr_server::ServerRuntime,
+    distribution: openasr_server::DistributionRuntime,
+    options: openasr_server::ServerLaunchOptions,
+) -> Router {
+    if let Some(home) = &distribution.openasr_home {
+        openasr_core::prepare_user_data(home).unwrap();
+    }
+    openasr_server::app_with_runtime_and_distribution_and_launch_options(
+        runtime,
+        distribution,
+        options,
+    )
 }

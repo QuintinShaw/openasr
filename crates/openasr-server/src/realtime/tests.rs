@@ -20,6 +20,7 @@ use std::path::PathBuf;
 fn test_distribution() -> DistributionContext {
     let temp = tempfile::tempdir().unwrap();
     let openasr_home = temp.path().to_path_buf();
+    openasr_core::prepare_user_data(&openasr_home).unwrap();
     std::mem::forget(temp);
     DistributionContext::new(crate::DistributionRuntime {
         openasr_home: Some(openasr_home),
@@ -4232,6 +4233,7 @@ async fn native_realtime_server_smoke_with_real_qwen_pack() {
 async fn native_streaming_finish_forwards_final_and_records_history() {
     let temp = tempfile::tempdir().unwrap();
     let openasr_home = temp.path().join("home");
+    openasr_core::prepare_user_data(&openasr_home).unwrap();
     let distribution = DistributionContext::new(crate::DistributionRuntime {
         openasr_home: Some(openasr_home.clone()),
         catalog_url: None,
@@ -5809,7 +5811,21 @@ async fn dictation_finish_does_not_force_transcribe_silence() {
 
 #[tokio::test]
 async fn finish_records_completed_websocket_session_history() {
+    finish_websocket_with_history(false).await;
+}
+
+#[tokio::test]
+async fn finish_completes_when_websocket_history_is_unavailable() {
+    finish_websocket_with_history(true).await;
+}
+
+async fn finish_websocket_with_history(corrupt: bool) {
     let temp = tempfile::tempdir().unwrap();
+    openasr_core::prepare_user_data(temp.path()).unwrap();
+    let broken_db = temp.path().join("history/history.db");
+    if corrupt {
+        std::fs::write(&broken_db, b"not a database").unwrap();
+    }
     let distribution = DistributionContext::new(crate::DistributionRuntime {
         openasr_home: Some(temp.path().to_path_buf()),
         catalog_url: None,
@@ -5847,6 +5863,20 @@ async fn finish_records_completed_websocket_session_history() {
     session.finish("client_closed", true).await.unwrap();
 
     let events = collect_events(&mut event_receiver).await;
+    if corrupt {
+        assert!(
+            events
+                .iter()
+                .any(|event| event.event_type == "session.closed")
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event.event_type, "error" | "history.recorded"))
+        );
+        assert_eq!(std::fs::read(broken_db).unwrap(), b"not a database");
+        return;
+    }
     let receipt_index = events
         .iter()
         .position(|event| event.event_type == "history.recorded")
@@ -5893,6 +5923,7 @@ async fn finish_records_completed_websocket_session_history() {
 #[tokio::test]
 async fn finish_skips_websocket_session_history_when_retention_off() {
     let temp = tempfile::tempdir().unwrap();
+    openasr_core::prepare_user_data(temp.path()).unwrap();
     let distribution = DistributionContext::new(crate::DistributionRuntime {
         openasr_home: Some(temp.path().to_path_buf()),
         catalog_url: None,
@@ -5943,6 +5974,7 @@ async fn finish_skips_websocket_session_history_when_retention_off() {
 #[tokio::test]
 async fn remote_compute_websocket_session_does_not_record_server_history() {
     let temp = tempfile::tempdir().unwrap();
+    openasr_core::prepare_user_data(temp.path()).unwrap();
     let distribution = DistributionContext::new(crate::DistributionRuntime {
         openasr_home: Some(temp.path().to_path_buf()),
         catalog_url: None,

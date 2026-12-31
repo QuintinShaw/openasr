@@ -316,10 +316,13 @@ pub struct ServerStartup {
 
 impl ServerStartup {
     pub fn prepare() -> anyhow::Result<Self> {
-        Ok(Self::prepare_at(openasr_home()?))
+        Self::prepare_at(openasr_home()?)
     }
 
-    fn prepare_at(home: PathBuf) -> Self {
+    fn prepare_at(home: PathBuf) -> anyhow::Result<Self> {
+        for warning in openasr_core::prepare_user_data(&home)? {
+            eprintln!("openasr-server: {warning}");
+        }
         match openasr_core::migrate_model_store_at_startup(&home) {
             Ok(report) => {
                 for failure in report.failures {
@@ -332,7 +335,7 @@ impl ServerStartup {
             }
             Err(error) => eprintln!("openasr-server: model store migration deferred: {error}"),
         }
-        Self { home }
+        Ok(Self { home })
     }
 
     pub fn home(&self) -> &Path {

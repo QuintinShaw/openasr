@@ -467,7 +467,7 @@ fn startup_migration_precedes_server_default_resolution() {
     assert!(openasr_core::list_installed_packs(home).unwrap().is_empty());
     assert!(pack.path.exists());
 
-    let startup = ServerStartup::prepare_at(home.to_path_buf());
+    let startup = ServerStartup::prepare_at(home.to_path_buf()).unwrap();
     let installed = openasr_core::default_selection::resolve_with_catalog(startup.home(), None)
         .unwrap()
         .into_installed_pack()
@@ -2145,6 +2145,7 @@ fn record_file_transcription_history_round_trips_structured_metadata() {
     record_file_transcription_history(&distribution, &request, &transcription, ResponseFormat::Vtt)
         .unwrap();
 
+    openasr_core::prepare_user_data(temp.path()).unwrap();
     let store = DaemonHistoryStore::open(temp.path());
     let entries = store.list().unwrap();
     assert_eq!(entries.len(), 1);
@@ -2198,6 +2199,7 @@ fn record_file_transcription_history_skips_write_when_retention_off() {
     )
     .unwrap();
 
+    openasr_core::prepare_user_data(temp.path()).unwrap();
     let store = DaemonHistoryStore::open(temp.path());
     assert!(store.list().unwrap().is_empty());
 }
@@ -2205,6 +2207,7 @@ fn record_file_transcription_history_skips_write_when_retention_off() {
 #[test]
 fn history_retention_last5_prunes_store() {
     let temp = tempfile::tempdir().unwrap();
+    openasr_core::prepare_user_data(temp.path()).unwrap();
     let store = DaemonHistoryStore::open(temp.path());
     for index in 0..6 {
         store
@@ -2247,6 +2250,7 @@ fn history_retention_last5_prunes_store() {
 #[test]
 fn history_retention_off_prunes_store_empty() {
     let temp = tempfile::tempdir().unwrap();
+    openasr_core::prepare_user_data(temp.path()).unwrap();
     let store = DaemonHistoryStore::open(temp.path());
     for index in 0..3 {
         store
