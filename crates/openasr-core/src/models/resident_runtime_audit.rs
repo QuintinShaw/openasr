@@ -1012,24 +1012,29 @@ fn k2_every_ggml_executor_family_is_registered() {
 /// peak memory still need a mixed-duration run on the target backend.
 fn k2_registered_families_reference_a_resident_cache() {
     let models_dir = models_dir();
+    let shared = ProductionSyntax::collect(&models_dir.join("model_executor.rs"));
+    assert!(shared.references_identifier(OFFLINE_SESSION_POOL));
+    assert!(shared.calls_or_invokes_method("checkout_session"));
     for family in registered_ggml_executor_families() {
         let family_dir = models_dir.join(&family);
         let mut rs_files = Vec::new();
         collect_rs_files(&family_dir, &mut rs_files);
         let mut actor = false;
+        let mut uses_shared_owner = false;
         let mut capacity_key = false;
         let mut common_shape = false;
         for file in rs_files {
             let production = ProductionSyntax::collect(&file);
             actor |= production.references_identifier(OFFLINE_SESSION_POOL);
+            uses_shared_owner |= production.references_identifier("ModelExecutor");
             capacity_key |= production.references_identifier("Seq2SeqResidentCapacity");
             common_shape |= production.references_identifier("CapacityKeyed")
                 || production.references_identifier("SharedDecoder");
         }
         assert!(
-            actor,
-            "K2 resident-runtime gate: family '{family}' needs an exclusive session pool \
-             for offline weight reuse"
+            actor ^ uses_shared_owner,
+            "K2 resident-runtime gate: family '{family}' must use exactly one of its own \
+             exclusive session pool and the shared model executor for offline weight reuse"
         );
         assert!(
             !capacity_key || common_shape,
@@ -1041,22 +1046,34 @@ fn k2_registered_families_reference_a_resident_cache() {
 
 /// K3: a resident native owner is valid only on the exact execution lane that
 /// built it. The source token check complements the Rust key type itself:
-/// adding a family to the inventory also requires its family module to derive
-/// cache keys through the central lane resolver.
+/// the cache owner, whether shared or family-local, derives its key through
+/// the central lane resolver.
 fn k3_registered_families_reference_physical_execution_lane_identity() {
     let models_dir = models_dir();
+    let shared = ProductionSyntax::collect(&models_dir.join("model_executor.rs"));
+    assert!(shared.references_identifier("ExecutionLaneKey"));
+    assert!(shared.calls_or_invokes_method("current_execution_lane_key"));
     for family in registered_ggml_executor_families() {
         let family_dir = models_dir.join(&family);
         let mut rs_files = Vec::new();
         collect_rs_files(&family_dir, &mut rs_files);
-        let references_lane_key = rs_files
-            .iter()
-            .any(|file| ProductionSyntax::collect(file).references_identifier("ExecutionLaneKey"));
-        let derives_lane_key = rs_files.iter().any(|file| {
-            let syntax = ProductionSyntax::collect(file);
-            syntax.calls_or_invokes_method("current_execution_lane_key")
-                || syntax.calls_or_invokes_method("native_execution_lane")
-        });
+        let mut references_lane_key = false;
+        let mut derives_lane_key = false;
+        let mut uses_shared_owner = false;
+        for file in rs_files {
+            let syntax = ProductionSyntax::collect(&file);
+            uses_shared_owner |= syntax.references_identifier("ModelExecutor");
+            references_lane_key |= syntax.references_identifier("ExecutionLaneKey");
+            derives_lane_key |= syntax.calls_or_invokes_method("current_execution_lane_key")
+                || syntax.calls_or_invokes_method("native_execution_lane");
+        }
+        if uses_shared_owner {
+            assert!(
+                !references_lane_key && !derives_lane_key,
+                "K3 execution-lane gate: family '{family}' must leave lane keys to its shared owner"
+            );
+            continue;
+        }
         assert!(
             references_lane_key && derives_lane_key,
             "K3 execution-lane gate: resident family '{family}' does not derive its \

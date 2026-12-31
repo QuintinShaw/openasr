@@ -37,6 +37,7 @@ pub(crate) mod language;
 pub(crate) mod local_source_import;
 pub(crate) mod mapped_token_embedding;
 pub(crate) mod mimo_asr;
+mod model_executor;
 pub mod moonshine;
 pub(crate) mod moss_transcribe_diarize;
 pub mod native_execution_services;

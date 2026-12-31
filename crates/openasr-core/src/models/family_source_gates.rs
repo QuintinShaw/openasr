@@ -1113,7 +1113,7 @@ fn resident_key_check_ignores_legal_components_and_visits_nested_request_types()
 fn resident_model_actor_keys_exclude_request_capacity() {
     let root = models_root();
     for (relative, alias) in [
-        ("sealed_cpu_session.rs", "StagesKey"),
+        ("model_executor.rs", "StagesKey"),
         ("mimo_asr/executor.rs", "MimoAsrPreparedRuntimeCacheKey"),
         ("firered_llm/executor.rs", "FireRedLlmDecoderCacheKey"),
         (

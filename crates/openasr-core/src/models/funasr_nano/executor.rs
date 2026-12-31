@@ -19,8 +19,8 @@ use crate::models::ggml_asr_executor::{
 use crate::models::incremental_streaming_driver::{
     STREAMING_PARTIAL_TUNING_HEAVY_SNAPSHOT, build_seq2seq_streaming_session,
 };
+use crate::models::model_executor::{ModelExecutor, ModelStages};
 use crate::models::native_execution_services::session::{SessionError, SessionPoolLimits};
-use crate::models::sealed_cpu_session::{ModelExecutor, ModelStages};
 use crate::models::seq2seq_greedy_decode::{Seq2SeqGreedyDecodeError, Seq2SeqGreedyDecodeResult};
 use crate::models::system_memory_owner::SystemMemoryAllocationQuote;
 use crate::nn::causal_lm::{
@@ -263,9 +263,20 @@ impl FunasrNanoGgmlExecutor {
                 qwen_decoder_graph_config(backend),
             ]
         });
-        // Fresh CPU graphs can materialize private decoder projections. Do
-        // not overlap their construction with the encoder.
-        let release_before_decode = backend == GgmlCpuGraphBackend::Cpu && !resident_cpu;
+        // FreshGraph (the streaming CPU plan) does not require rebuilding
+        // immutable graph bindings on every view. Only the mixed layouts
+        // outside the qualified F16/Q8 set need split-stage ownership.
+        let release_before_decode = backend == GgmlCpuGraphBackend::Cpu
+            && !resident_cpu
+            && !crate::nn::causal_lm::audio_decoder::cpu_split_weights(
+                true,
+                request
+                    .runtime_source_preflight()
+                    .tensor_index()
+                    .tensors()
+                    .iter()
+                    .map(|t| t.ggml_type),
+            );
         let state = request.decoder_state.clone();
         let context = Arc::clone(&request.execution_context);
         let result = self.0.execute(
