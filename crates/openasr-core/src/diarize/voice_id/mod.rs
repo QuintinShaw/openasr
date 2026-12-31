@@ -54,3 +54,20 @@ pub use store::{
     IdempotencyRequest, IdempotentPersonResult, NewSampleInput, PersonMetadataUpdate,
     VOICE_ID_DB_ENV, VOICE_ID_SCHEMA_VERSION, VoiceIdStore, VoiceIdStoreError, timestamp_now,
 };
+
+pub(crate) fn prepare_voice_id(
+    home: &std::path::Path,
+    warnings: &mut Vec<String>,
+    legacy_notices: &mut Vec<String>,
+) -> Result<(), VoiceIdStoreError> {
+    let legacy = std::env::var_os("OPENASR_SPEAKER_PROFILES")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| home.join("diarize/voiceprints.json"));
+    if legacy.is_file() {
+        legacy_notices.push(format!(
+            "Legacy voiceprints at {:?} were kept. Re-enroll speakers to use Voice ID.",
+            legacy
+        ));
+    }
+    VoiceIdStore::open(home).prepare(warnings)
+}

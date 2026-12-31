@@ -1553,7 +1553,10 @@ mod tests {
                 ("OPENASR_HOME", Some(dir.path().as_os_str().to_os_string())),
                 (super::super::VOICE_ID_DB_ENV, None),
             ],
-            run,
+            || {
+                crate::prepare_user_data(dir.path()).unwrap();
+                run()
+            },
         )
     }
 

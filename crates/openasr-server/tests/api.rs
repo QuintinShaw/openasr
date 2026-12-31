@@ -2358,6 +2358,7 @@ fn seed_voice_id_person(home: &std::path::Path) -> (String, u64) {
         notice_version: "voice-id-notice-v1".to_string(),
         capture_method: "test".to_string(),
     };
+    openasr_core::prepare_user_data(home).unwrap();
     let store = openasr_core::diarize::voice_id::VoiceIdStore::open_checked(home).unwrap();
     let person = store
         .enroll_person("Alice", consent, vec![sample], None)

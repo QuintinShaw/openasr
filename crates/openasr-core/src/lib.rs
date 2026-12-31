@@ -519,4 +519,4 @@ pub use transport::{
 };
 
 mod user_data;
-pub use user_data::prepare_user_data;
+pub use user_data::{UserDataError, prepare_user_data};
