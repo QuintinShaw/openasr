@@ -236,7 +236,7 @@ struct ProcessCpuThreadBudget {
 
 struct CpuSessionPermit<'a> {
     budget: &'a ProcessCpuThreadBudget,
-    model: String,
+    model: Option<String>,
     threads: Cell<usize>,
     requested: usize,
 }
@@ -294,7 +294,7 @@ impl ProcessCpuThreadBudget {
             if uncontended {
                 break model.to_owned();
             }
-            if let Some(index) = usage.next(self.limit - usage.threads)
+            if let Some(index) = usage.next(self.limit.saturating_sub(usage.threads))
                 && usage.queue[index].id == id
             {
                 let Usage {
@@ -319,7 +319,7 @@ impl ProcessCpuThreadBudget {
         let grant = if usage.threads == 0 && self.preparing.load(Ordering::Relaxed) > 1 {
             first_share
         } else {
-            self.limit - usage.threads
+            self.limit.saturating_sub(usage.threads)
         };
         let threads = requested.min(grant);
         usage.threads += threads;
@@ -329,10 +329,32 @@ impl ProcessCpuThreadBudget {
         }
         Ok(CpuSessionPermit {
             budget: self,
-            model: key,
+            model: Some(key),
             threads: Cell::new(threads),
             requested,
         })
+    }
+
+    fn acquire_operation(&self, max_sessions: usize, requested: usize) -> CpuSessionPermit<'_> {
+        let mut usage = self
+            .usage
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // A real-time push cannot queue behind a file that owns the entire
+        // budget. Charge the temporary overage so subsequent files wait.
+        let threads = requested.min(
+            self.limit
+                .saturating_sub(usage.threads)
+                .max(self.limit / max_sessions)
+                .max(1),
+        );
+        usage.threads += threads;
+        CpuSessionPermit {
+            budget: self,
+            model: None,
+            threads: Cell::new(threads),
+            requested,
+        }
     }
 }
 
@@ -394,7 +416,7 @@ impl CpuSessionPermit<'_> {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         // Our own frontend hint was dropped before dispatch.
         if usage.queue.is_empty() && self.budget.preparing.load(Ordering::Relaxed) == 0 {
-            let extra = (target - threads).min(self.budget.limit - usage.threads);
+            let extra = (target - threads).min(self.budget.limit.saturating_sub(usage.threads));
             usage.threads += extra;
             self.threads.set(threads + extra);
         }
@@ -403,7 +425,7 @@ impl CpuSessionPermit<'_> {
 
 impl CpuSessionPermit<'static> {
     fn acquire(
-        model: &str,
+        model: Option<&str>,
         max_sessions: usize,
         encoder: GgmlCpuGraphConfig,
         decoder: GgmlCpuGraphConfig,
@@ -419,7 +441,15 @@ impl CpuSessionPermit<'static> {
                 encoder.n_threads.max(decoder.n_threads).unwrap_or(4)
             }
         });
-        budget.acquire(model, max_sessions, requested, canceled)
+        if let Some(model) = model {
+            budget.acquire(model, max_sessions, requested, canceled)
+        } else if canceled() {
+            Err(SessionError::PoolFailure {
+                reason: "transcription canceled before CPU operation".into(),
+            })
+        } else {
+            Ok(budget.acquire_operation(max_sessions, requested))
+        }
     }
 
     /// Install on the dispatching thread only while publishing an actor job.
@@ -457,10 +487,11 @@ impl Drop for CpuSessionPermit<'_> {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         usage.threads -= self.threads.get();
-        if let Some(count) = usage.sessions.get_mut(&self.model) {
+        if let Some(model) = &self.model {
+            let count = usage.sessions.get_mut(model).expect("reserved model slot");
             *count -= 1;
             if *count == 0 {
-                usage.sessions.remove(&self.model);
+                usage.sessions.remove(model);
             }
         }
         self.budget.wake.notify_all();
@@ -523,13 +554,12 @@ pub(crate) enum CpuPermitScope {
     // Existing pools without a long-lived checkout keep their admission order.
     LegacySession,
     Session,
-    Operation,
+    Operation { cpu_lane: bool },
 }
 
 enum CpuAdmission {
     Reserved(CpuSessionPermit<'static>, [GgmlCpuGraphConfig; 2]),
     PerOperation {
-        content_id: String,
         max_sessions: usize,
         configs: [GgmlCpuGraphConfig; 2],
     },
@@ -584,9 +614,15 @@ impl<K: Clone + Eq + Hash + Send + 'static, R: 'static> SessionPool<K, R> {
             || control.is_canceled() || crate::ggml_runtime::thread_job_cancel_requested();
         let acquire = || {
             cpu.map(|[encoder, decoder]| {
-                CpuSessionPermit::acquire(content_id, max_sessions, encoder, decoder, canceled)
-                    .map(|permit| (permit, [encoder, decoder]))
-                    .map_err(map)
+                CpuSessionPermit::acquire(
+                    (!matches!(scope, CpuPermitScope::Operation { .. })).then_some(content_id),
+                    max_sessions,
+                    encoder,
+                    decoder,
+                    canceled,
+                )
+                .map(|permit| (permit, [encoder, decoder]))
+                .map_err(map)
             })
             .transpose()
         };
@@ -605,6 +641,7 @@ impl<K: Clone + Eq + Hash + Send + 'static, R: 'static> SessionPool<K, R> {
             key,
             None,
             max_sessions,
+            matches!(scope, CpuPermitScope::Operation { cpu_lane: true }),
             check,
             || {
                 // Reserve the owner slot before taking a CPU permit. Otherwise a
@@ -614,7 +651,7 @@ impl<K: Clone + Eq + Hash + Send + 'static, R: 'static> SessionPool<K, R> {
                 if !matches!(scope, CpuPermitScope::LegacySession) {
                     permit = acquire()?;
                 }
-                if matches!(scope, CpuPermitScope::Operation) {
+                if matches!(scope, CpuPermitScope::Operation { .. }) {
                     build_threads = permit.as_ref().map(|(p, cfg)| p.stage(Stage::Encoder, cfg));
                 }
                 Ok((quote.retained_bytes, quote))
@@ -630,10 +667,9 @@ impl<K: Clone + Eq + Hash + Send + 'static, R: 'static> SessionPool<K, R> {
                 }
                 permit.map(|(p, cfg)| CpuAdmission::Reserved(p, cfg))
             }
-            CpuPermitScope::Operation => {
+            CpuPermitScope::Operation { .. } => {
                 drop(permit);
                 cpu.map(|configs| CpuAdmission::PerOperation {
-                    content_id: content_id.to_owned(),
                     max_sessions,
                     configs,
                 })
@@ -654,13 +690,12 @@ impl<K: Clone + Eq + Hash + Send + 'static, R: 'static> Session<K, R> {
             None => None,
             Some(CpuAdmission::Reserved(permit, configs)) => Some(permit.stage(stage, configs)),
             Some(CpuAdmission::PerOperation {
-                content_id,
                 max_sessions,
                 configs,
             }) => {
                 let [encoder, decoder] = *configs;
                 job_permit = CpuSessionPermit::acquire(
-                    content_id,
+                    None,
                     *max_sessions,
                     encoder,
                     decoder,
@@ -965,7 +1000,7 @@ mod tests {
                     cpu: Some([GgmlCpuGraphConfig::conservative_default(); 2]),
                     max_sessions: 1,
                 },
-                CpuPermitScope::Operation,
+                CpuPermitScope::Operation { cpu_lane: true },
                 || Ok(()),
                 || Ok(SystemMemoryAllocationQuote::new(MODEL, 0, 0).unwrap()),
                 || Ok(std::thread::current().id()),
@@ -1018,6 +1053,14 @@ mod tests {
                 "an owner waiter cannot hold the stream's CPU permit"
             );
         });
+        let budget = ProcessCpuThreadBudget::process();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let file = budget
+            .acquire(MODEL, 1, budget.limit, || {
+                std::time::Instant::now() >= deadline
+            })
+            .unwrap();
+        assert_eq!(file.threads.get(), budget.limit);
         let mut stream = stream;
         for _ in 0..2 {
             let (entered, waiting) = mpsc::channel();
@@ -1038,11 +1081,39 @@ mod tests {
                 stream
             });
             waiting.recv_timeout(Duration::from_secs(5)).unwrap();
-            assert!(!can_take_model_slot(), "an in-flight push reserves CPU");
+            assert!(budget.usage.lock().unwrap().threads > budget.limit);
             resume.send(()).unwrap();
             stream = job.join().unwrap();
-            assert!(can_take_model_slot(), "returning from push releases CPU");
+            assert_eq!(budget.usage.lock().unwrap().threads, budget.limit);
         }
+        drop(file);
+        assert_eq!(budget.usage.lock().unwrap().threads, 0);
+    }
+
+    #[test]
+    fn an_operation_overage_blocks_later_files_until_cpu_returns() {
+        let budget = ProcessCpuThreadBudget::new(8);
+        let file = budget.acquire("model", 1, 8, || false).unwrap();
+        let push = budget.acquire_operation(2, 8);
+        assert_eq!(push.threads.get(), 4);
+        push.expand(8);
+        assert_eq!(budget.usage.lock().unwrap().threads, 12);
+        let (polling, queued) = mpsc::channel();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        std::thread::scope(|scope| {
+            let waiter = scope.spawn(|| {
+                budget.acquire("other", 1, 8, || {
+                    let _ = polling.send(());
+                    std::time::Instant::now() >= deadline
+                })
+            });
+            for _ in 0..2 {
+                queued.recv_timeout(Duration::from_secs(2)).unwrap();
+            }
+            drop((push, file));
+            assert_eq!(waiter.join().unwrap().unwrap().threads.get(), 8);
+        });
+        assert_eq!(budget.usage.lock().unwrap().threads, 0);
     }
 
     #[test]
@@ -1480,6 +1551,7 @@ mod pool {
         generation: u64,
         building: bool,
         instances: usize,
+        live_cpu: usize,
         offline_claims: Vec<ExecutionCacheAttemptId>,
     }
 
@@ -1522,7 +1594,13 @@ mod pool {
                 && bytes <= self.limits.max_idle_committed_requested_bytes
         }
 
-        fn release(&self, key: &K, claim: Option<ExecutionCacheAttemptId>, building: bool) {
+        fn release(
+            &self,
+            key: &K,
+            claim: Option<ExecutionCacheAttemptId>,
+            building: bool,
+            live_cpu: bool,
+        ) {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let entry = state
                 .entries
@@ -1535,6 +1613,7 @@ mod pool {
                 entry.offline_claims.retain(|other| *other != id);
             }
             entry.instances -= 1;
+            entry.live_cpu -= usize::from(live_cpu);
             if entry.instances == 0 {
                 state.entries.remove(key);
             }
@@ -1545,7 +1624,7 @@ mod pool {
             for (key, worker) in victims {
                 // GPU teardown must finish without the lock, but inside the cap.
                 drop(worker);
-                self.release(&key, None, false);
+                self.release(&key, None, false, false);
             }
         }
     }
@@ -1557,6 +1636,7 @@ mod pool {
         pool: Arc<Pool<K, R>>,
         key: K,
         claim: Option<ExecutionCacheAttemptId>,
+        live_cpu: bool,
         generation: u64,
         retain: bool,
         worker: Option<SessionWorker<R>>,
@@ -1566,7 +1646,8 @@ mod pool {
         fn drop(&mut self) {
             if let Some(worker) = self.worker.take() {
                 drop(worker);
-                self.pool.release(&self.key, self.claim, false);
+                self.pool
+                    .release(&self.key, self.claim, false, self.live_cpu);
             }
         }
     }
@@ -1588,6 +1669,7 @@ mod pool {
             if let Some(id) = self.claim {
                 entry.offline_claims.retain(|other| *other != id);
             }
+            entry.live_cpu -= usize::from(self.live_cpu);
             let victims = state.make_room(self.pool.limits, bytes);
             state.bytes += bytes;
             state
@@ -1699,7 +1781,7 @@ mod pool {
             build: impl FnOnce(A) -> Result<SystemMemoryOwner<R>, E> + Send + 'static,
             map: impl Fn(Error) -> E,
         ) -> Result<SessionCheckout<K, R>, E> {
-            self.checkout_bounded(key, None, usize::MAX, || Ok(()), quote, build, map)
+            self.checkout_bounded(key, None, usize::MAX, false, || Ok(()), quote, build, map)
         }
 
         pub(crate) fn checkout_or_try_build_with_owner_receipt<
@@ -1713,7 +1795,7 @@ mod pool {
             build: impl FnOnce(A) -> Result<SystemMemoryOwner<R>, E> + Send + 'static,
             map: impl Fn(Error) -> E,
         ) -> Result<SessionCheckout<K, R>, E> {
-            self.checkout_bounded(key, owner, usize::MAX, || Ok(()), quote, build, map)
+            self.checkout_bounded(key, owner, usize::MAX, false, || Ok(()), quote, build, map)
         }
 
         /// `max_instances` can narrow the pool limit for one placement, never widen it.
@@ -1722,6 +1804,7 @@ mod pool {
             key: K,
             owner: Option<RuntimeOwnerDescriptor>,
             max_instances: usize,
+            live_cpu: bool,
             check: impl Fn() -> Result<(), E>,
             quote: impl FnOnce() -> Result<(u64, A), E>,
             build: impl FnOnce(A) -> Result<SystemMemoryOwner<R>, E> + Send + 'static,
@@ -1731,11 +1814,7 @@ mod pool {
             let cancel = thread_job_cancel_flag();
             let offline = in_offline_batch();
             let claim = offline.then(current_execution_cache_attempt_id).flatten();
-            let limit = if offline {
-                1
-            } else {
-                pool.limits.max_instances_per_key.min(max_instances)
-            };
+            let limit = pool.limits.max_instances_per_key.min(max_instances);
             let poisoned = |_| map(Error::CachePoisoned);
             let (generation, idle) = loop {
                 check()?;
@@ -1765,18 +1844,21 @@ mod pool {
                         pool.retire(vec![item]);
                         continue;
                     }
-                    state
-                        .entries
-                        .get_mut(&key)
-                        .unwrap()
-                        .offline_claims
-                        .extend(claim);
+                    let entry = state.entries.get_mut(&key).unwrap();
+                    entry.offline_claims.extend(claim);
+                    entry.live_cpu += usize::from(live_cpu);
                     break (generation, Some(item.1));
                 }
                 let entry = state.entries.get_mut(&key).unwrap();
-                if !entry.building && entry.instances < limit {
+                // CPU live checkouts count against the hard cap, not the
+                // offline duplicate-weight cap. Device lanes keep that cap.
+                if !entry.building
+                    && entry.instances < limit
+                    && (!offline || entry.instances == entry.live_cpu)
+                {
                     entry.offline_claims.extend(claim);
                     entry.instances += 1;
+                    entry.live_cpu += usize::from(live_cpu);
                     entry.building = true;
                     break (generation, None);
                 }
@@ -1823,11 +1905,11 @@ mod pool {
                         result
                     }
                     Ok(Err(error)) => {
-                        pool.release(&key, claim, true);
+                        pool.release(&key, claim, true, live_cpu);
                         return Err(error);
                     }
                     Err(payload) => {
-                        pool.release(&key, claim, true);
+                        pool.release(&key, claim, true, live_cpu);
                         return Err(map(Error::PoolFailure {
                             reason: format!(
                                 "exclusive owner build panicked: {}",
@@ -1851,6 +1933,7 @@ mod pool {
                     generation,
                     retain,
                     claim,
+                    live_cpu,
                     worker: Some(worker),
                 }),
             })
@@ -2137,6 +2220,7 @@ mod pool {
                     "k",
                     None,
                     max,
+                    false,
                     || Ok(()),
                     || Ok((8, ())),
                     |()| {
@@ -2262,6 +2346,56 @@ mod pool {
             assert_eq!(session.call_mut_then_terminate(|value| **value).unwrap(), 1);
             drop(session);
             assert_eq!(pool.usage_for_test(), (0, 0));
+        }
+
+        #[test]
+        fn offline_build_ignores_only_long_lived_cpu_owners() {
+            for live_cpu in [true, false] {
+                let pool = TestPool::new("offline-with-stream", Limits::new(3, 128, 3));
+                let borrow = |live_cpu| {
+                    pool.checkout_bounded(
+                        "key",
+                        None,
+                        3,
+                        live_cpu,
+                        || Ok(()),
+                        || Ok((32, ())),
+                        |()| {
+                            Ok(SystemMemoryOwner::with_committed_requested_bytes_for_test(
+                                Rc::new(1),
+                                32,
+                            ))
+                        },
+                        |error| error,
+                    )
+                };
+                let stream = borrow(live_cpu).unwrap();
+                let _batch = install_activation_reservation_context(Some(
+                    ActivationReservationContext::mint(),
+                ));
+                let file = live_cpu.then(|| borrow(false).unwrap());
+                if let Some(file) = &file {
+                    assert_eq!(file.call_mut(|value| **value).unwrap(), 1);
+                }
+                let (wait, waiting) = mpsc::channel();
+                let flag = Arc::new(AtomicBool::new(false));
+                let flag_for_job = Arc::clone(&flag);
+                thread::scope(|scope| {
+                    let second = scope.spawn(move || {
+                        let _batch = install_activation_reservation_context(Some(
+                            ActivationReservationContext::mint(),
+                        ));
+                        let _cancel = InheritedJobCancelGuard::arm(&flag_for_job);
+                        NEXT_CHECKOUT_WAIT.set(Some(wait));
+                        borrow(false)
+                    });
+                    let queued = waiting.recv_timeout(Duration::from_secs(5));
+                    flag.store(true, Ordering::Release);
+                    assert!(second.join().unwrap().is_err());
+                    queued.unwrap();
+                });
+                drop((file, stream));
+            }
         }
 
         #[test]

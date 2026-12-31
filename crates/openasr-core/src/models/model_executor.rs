@@ -241,9 +241,31 @@ where
             resolved,
             stages,
             cpu,
-            CpuPermitScope::Operation,
+            CpuPermitScope::Operation {
+                cpu_lane: resolved.backend() == crate::ggml_runtime::GgmlCpuGraphBackend::Cpu,
+            },
             false,
             control,
+        )
+    }
+
+    /// A file using one combined runtime keeps its batch CPU permit for the job.
+    pub(crate) fn checkout_file(
+        &self,
+        request: &GgmlAsrExecutionViewRequest<'_>,
+        stages: S,
+        cpu: Option<[GgmlCpuGraphConfig; 2]>,
+    ) -> Result<ModelSession<S>, S::Error> {
+        let control = &request.execution_context.control;
+        check_cancel::<S::Error>(control)?;
+        self.checkout_with_scope(
+            &request.verified_pack,
+            request.resolved_runtime,
+            stages,
+            cpu,
+            CpuPermitScope::Session,
+            false,
+            Arc::clone(control),
         )
     }
 
@@ -336,7 +358,7 @@ where
         };
         let stages = Arc::new(stages);
         let (build_stages, build_model) = (Arc::clone(&stages), Arc::clone(&model));
-        let long_lived = matches!(scope, CpuPermitScope::Operation);
+        let long_lived = matches!(scope, CpuPermitScope::Operation { .. });
         let session = pool.checkout_session_scoped(
             key,
             SessionRequest {
@@ -356,7 +378,7 @@ where
                     let proof = &model.preflight;
                     let encoder = stages.encoder_quote(proof)?;
                     let decoder = stages.decoder_quote(proof)?;
-                    if long_lived && decoder.peak_bytes == 0 {
+                    if decoder.peak_bytes == 0 {
                         // A unit decoder has no allocation to add or name.
                         return Ok(encoder);
                     }

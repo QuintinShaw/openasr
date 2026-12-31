@@ -153,18 +153,13 @@ impl NemotronStreamingGgmlExecutor {
     pub(crate) fn evict_prepared_runtime_content_id(&self, pack_content_id: &str) {
         self.executor.evict(pack_content_id);
     }
+}
 
-    fn checkout(
-        &self,
-        pack: &crate::models::pack_verifier::VerifiedPack,
-        resolved: ResolvedFamilyRuntimeInput,
-        control: Arc<TranscriptionControl>,
-    ) -> Result<RuntimeSession, NemotronError> {
+impl NemotronStages {
+    fn cpu(resolved: ResolvedFamilyRuntimeInput) -> Option<[GgmlCpuGraphConfig; 2]> {
         let backend = resolved.backend();
         let config = GgmlCpuGraphConfig::runtime_default_for_resolved_backend(backend);
-        let cpu = SessionRequest::cpu_stages(backend, config, config, resolved.reuse_mode());
-        self.executor
-            .checkout(pack, resolved, NemotronStages(backend), cpu, control)
+        SessionRequest::cpu_stages(backend, config, config, resolved.reuse_mode())
     }
 }
 
@@ -249,11 +244,13 @@ impl GgmlAsrViewExecutor for NemotronStreamingGgmlExecutor {
         let samples = request.prepared_audio.samples_f32.to_vec();
         let timestamps = request.request_options.word_timestamps;
         let control = Arc::clone(&request.execution_context.control);
+        let resolved = request.resolved_runtime;
         let session = self
-            .checkout(
-                &request.verified_pack,
-                request.resolved_runtime,
-                Arc::clone(&control),
+            .executor
+            .checkout_file(
+                request,
+                NemotronStages(resolved.backend()),
+                NemotronStages::cpu(resolved),
             )
             .map_err(|error| fail(error.to_string()))?;
         let progress = request
@@ -317,10 +314,14 @@ impl GgmlAsrStreamingExecutor for NemotronStreamingGgmlExecutor {
         let fail =
             |reason: String| GgmlAsrExecutionError::executor_failed(SESSION, ADAPTER, reason);
         let stream = Stream::new(request.request_options.language.as_deref()).map_err(fail)?;
+        let resolved = request.resolved_runtime;
         let session = self
+            .executor
             .checkout(
                 &request.verified_pack,
-                request.resolved_runtime,
+                resolved,
+                NemotronStages(resolved.backend()),
+                NemotronStages::cpu(resolved),
                 Arc::new(TranscriptionControl::detached()),
             )
             .map_err(|error| fail(error.to_string()))?;
