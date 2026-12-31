@@ -1,7 +1,7 @@
 use super::*;
 
 pub(super) fn run_native_transcription_impl(
-    mut request: TranscriptionRequest,
+    request: TranscriptionRequest,
     execution_services: &Arc<NativeExecutionServices>,
     execution_intent: Option<ExecutionIntent>,
     runtime_pack_input: NativeRuntimePackInput,
@@ -11,10 +11,6 @@ pub(super) fn run_native_transcription_impl(
     // below (never a thread-local): every cooperative cancel checkpoint in
     // this function and the shared decode driver reads this same `Arc`.
     let execution_context = Arc::clone(&request.execution_context);
-    // Taken up front before `requested_model_id` borrows `request`. The value
-    // is already an immutable shared owner; moving it here preserves the
-    // exact backing while later ASR/Voice-ID/aligner stages clone only views.
-    let prepared_samples = request.prepared_samples.take();
     progress.enter_stage_indeterminate(TranscriptionStage::LoadModel);
     let model_resolve_started = Instant::now();
     let requested_model_id = normalize_and_validate_model_id(&request)?;
@@ -161,10 +157,11 @@ pub(super) fn run_native_transcription_impl(
     progress.complete_stage();
     progress.enter_stage_indeterminate(TranscriptionStage::Prepare);
     let prepared_sample_attach_started = Instant::now();
-    let prepared_audio = resolve_prepared_audio_samples(&request.input_path, prepared_samples)
-        .map_err(|error| BackendError::NativeUnsupportedInputFormat {
+    let prepared_audio = resolve_audio_samples(&request.input).map_err(|error| {
+        BackendError::NativeUnsupportedInputFormat {
             reason: error.to_string(),
-        })?;
+        }
+    })?;
     let prepared_sample_attach_duration = prepared_sample_attach_started.elapsed();
     crate::stage_timing::log_stage(
         "native_transcribe",
@@ -542,7 +539,7 @@ pub(super) fn run_native_transcription_impl(
     // Per-request diagnostics line (source/model/quant/backend/audio shape) --
     // logged once here, after model resolution and audio prep have both
     // succeeded and the backend label is resolvable, and before decode
-    // dispatch. Deliberately excludes `request.input_path`/
+    // dispatch. Deliberately excludes the request's input path/
     // `request.display_file_name` and any decoded/transcribed text: see
     // `request_context`'s module doc for the privacy contract.
     log_request_context(

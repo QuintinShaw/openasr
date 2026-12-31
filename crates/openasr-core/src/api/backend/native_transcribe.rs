@@ -45,7 +45,8 @@ use crate::{
     GgmlAsrBackendPreference, GgmlAsrExecutionDispatch, GgmlAsrExecutionError,
     GgmlAsrExecutionOptions, GgmlAsrExecutionResult, GgmlAsrExecutionViewRequest,
     GgmlAsrPreparedAudioView, GgmlFamilyAdapterDescriptor, GgufRuntimeSourcePreflight,
-    NativeExecutionServices, OasrV1MetadataError, PcmBuffer, PcmSlice, parse_model_ref,
+    NativeExecutionServices, OasrV1MetadataError, PcmBuffer, PcmSlice, TranscriptionInput,
+    parse_model_ref,
 };
 
 use crate::api::backend::{
@@ -173,31 +174,33 @@ pub(super) enum NativeRuntimePackInput {
     BatchFile(Arc<VerifiedPack>),
 }
 
-/// Returns the audio at `input_path` as 16 kHz mono f32 samples, preferring
-/// `prepared_samples` -- already resident in memory when
-/// `prepare_audio_input`'s in-process symphonia decode path produced them
-/// (see `crate::audio::PreparedAudioInput::samples`) -- over re-reading
-/// `input_path` from disk. The WAV-passthrough and external ffmpeg/afconvert
-/// conversion paths leave `prepared_samples` unset, so this falls back to the
-/// WAV load exactly as before for those.
-///
-/// The result is an immutable shared PCM owner. Both an already-prepared input
-/// and a WAV loaded here enter the same representation; every later consumer
-/// receives a cheap range view, so a second reference can never trigger a
-/// whole-recording clone.
-pub(super) fn resolve_prepared_audio_samples(
+/// Loads a real WAV file as 16 kHz mono f32 samples.
+pub(super) fn load_file_audio_samples(
     input_path: &Path,
-    prepared_samples: Option<Arc<Vec<f32>>>,
 ) -> Result<PcmBuffer, crate::NativeAsrError> {
-    if let Some(samples) = prepared_samples {
-        return Ok(PcmBuffer::from_shared(samples));
-    }
     load_wav_16khz_mono_f32_v0(
         input_path,
         "Native ASR Core backend",
         "Native ASR Core backend",
     )
     .map(PcmBuffer::from_vec)
+}
+
+/// Resolves an offline request's [`TranscriptionInput`] into the immutable
+/// shared PCM owner every later consumer borrows a range view of.
+///
+/// In-memory samples always win over a file path. A `Samples` input has no
+/// path at all, so it can never read a file the caller did not supply.
+pub(super) fn resolve_audio_samples(
+    input: &TranscriptionInput,
+) -> Result<PcmBuffer, crate::NativeAsrError> {
+    match input {
+        TranscriptionInput::File(input_path) => load_file_audio_samples(input_path),
+        TranscriptionInput::Samples(samples)
+        | TranscriptionInput::FileWithSamples { samples, .. } => {
+            Ok(PcmBuffer::from_shared(Arc::clone(samples)))
+        }
+    }
 }
 
 fn validate_recording_embedder(

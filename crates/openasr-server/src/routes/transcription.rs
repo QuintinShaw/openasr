@@ -20,8 +20,8 @@ use openasr_core::{
     LongFormOptions, ModelResolutionError, NativeAsrError, NativeAsrExecutor,
     NativeAsrHardwareTarget, NativeAsrOfflineRequest, NativeBackendExecutor,
     NativeRuntimeModelIdSource, PhraseBiasConfig, ResponseFormat, RuntimeModelResolutionError,
-    Transcription, TranscriptionRequest, TranscriptionTask, add_segment_word_timestamps,
-    align_plain_transcript_to_audio, config::MAX_INFERENCE_THREADS,
+    Transcription, TranscriptionInput, TranscriptionRequest, TranscriptionTask,
+    add_segment_word_timestamps, align_plain_transcript_to_audio, config::MAX_INFERENCE_THREADS,
     load_native_wav_16khz_mono_f32_v0, native_runtime_model_adapter_for_path, parse_model_ref,
     prepare_audio_input, refine_existing_transcription_timeline, render_transcription,
     resolve_runtime_model_ref, runtime_registry,
@@ -1691,7 +1691,8 @@ pub(crate) fn record_file_transcription_history(
             model: request.model_id.clone(),
             source_name: request.display_file_name.clone().or_else(|| {
                 request
-                    .input_path
+                    .input
+                    .file_path()?
                     .file_name()?
                     .to_str()
                     .map(ToOwned::to_owned)
@@ -3114,13 +3115,14 @@ async fn transcribe_with_runtime_and_catalog(
                     openasr_core::BackendError::TranscriptionCanceled,
                 ));
             }
-            let prepared = prepare_audio_input(
-                &request.input_path,
-                &AudioPreparationOptions::new(runtime.backend),
-            )
-            .map_err(ApiError::AudioPreparation)?;
+            let input_path = request.input.file_path().ok_or_else(|| {
+                ApiError::BadRequest("transcription request has no audio file path".to_string())
+            })?;
+            let prepared =
+                prepare_audio_input(input_path, &AudioPreparationOptions::new(runtime.backend))
+                    .map_err(ApiError::AudioPreparation)?;
             let mut request = request;
-            request.input_path = prepared.path().to_path_buf();
+            request.input = TranscriptionInput::file(prepared.path());
             let word_timestamps = request.word_timestamps;
             let mut transcription =
                 openasr_core::api::backend::transcribe_with_mock_backend(request)
@@ -3167,8 +3169,17 @@ async fn transcribe_with_runtime_and_catalog(
                 // upload preparation cannot serialize an unrelated native session
                 // for the same model.
                 let decode_normalize_started = Instant::now();
+                let input_path = request
+                    .input
+                    .file_path()
+                    .ok_or_else(|| {
+                        ApiError::BadRequest(
+                            "transcription request has no audio file path".to_string(),
+                        )
+                    })?
+                    .to_path_buf();
                 let prepared = prepare_audio_input(
-                    &request.input_path,
+                    &input_path,
                     &AudioPreparationOptions::new(runtime.backend)
                         .with_ffmpeg_bin(runtime.ffmpeg_bin.clone())
                         .with_ffmpeg_bin_explicit(runtime.ffmpeg_bin_explicit)
@@ -3223,7 +3234,7 @@ async fn transcribe_with_runtime_and_catalog(
                     // either during setup or under this compute.
                     let _activity_guard = activity_guard;
                     let mut request = request;
-                    request.input_path = prepared.path().to_path_buf();
+                    request.input = TranscriptionInput::file(prepared.path());
                     let word_timestamps = request.word_timestamps;
                     let model_pack = adapter
                         .model_pack_ref(request.model_id.clone())
@@ -3250,7 +3261,7 @@ async fn transcribe_with_runtime_and_catalog(
                         // Lets the native backend decode straight from the in-process
                         // symphonia decode's in-memory samples (uploads are almost
                         // always a non-WAV/non-conformant container) instead of
-                        // re-reading `input_path` from disk -- see
+                        // re-reading the prepared file from disk -- see
                         // `PreparedAudioInput::shared_samples`.
                         .with_prepared_samples(prepared.shared_samples())
                         // Explicit cancel/pause/resume context for the whole
@@ -3519,7 +3530,7 @@ mod native_runtime_tests {
     /// fields and runs it through the actual `axum::extract::Multipart`
     /// extractor (not a hand-rolled stand-in), then through
     /// `parse_transcription_multipart` -- the same two steps a real upload
-    /// goes through -- so the resulting `ParsedTranscriptionRequest.request.input_path`
+    /// goes through -- so the resulting `ParsedTranscriptionRequest.request.input`
     /// reflects exactly what the server would hand to `prepare_audio_input`.
     async fn parse_uploaded_file(file_name: &str, bytes: &[u8]) -> ParsedTranscriptionRequest {
         parse_uploaded_file_with_fields(file_name, bytes, &[])
@@ -3692,22 +3703,19 @@ mod native_runtime_tests {
     async fn uploaded_file_with_an_unrecognized_extension_still_reaches_the_probe_stage() {
         let parsed = parse_uploaded_file("voice.xyzaudio", b"not real audio bytes").await;
 
+        let input_path = parsed.request.input.file_path().unwrap();
         assert_eq!(
-            parsed
-                .request
-                .input_path
-                .extension()
-                .and_then(|ext| ext.to_str()),
+            input_path.extension().and_then(|ext| ext.to_str()),
             Some("xyzaudio"),
             "the temp file must keep the client's real extension"
         );
 
-        let info = openasr_core::probe_audio_input(&parsed.request.input_path).unwrap();
+        let info = openasr_core::probe_audio_input(input_path).unwrap();
         assert_eq!(info.extension.as_deref(), Some("xyzaudio"));
         assert!(!info.recognized_extension);
 
         let error = openasr_core::prepare_audio_input(
-            &parsed.request.input_path,
+            input_path,
             &openasr_core::AudioPreparationOptions::new(openasr_core::BackendKind::Native)
                 .with_native_non_wav_conversion(true),
         )
@@ -3734,17 +3742,14 @@ mod native_runtime_tests {
         .unwrap();
 
         let parsed = parse_uploaded_file("voice-message.aac", &fixture).await;
+        let input_path = parsed.request.input.file_path().unwrap();
         assert_eq!(
-            parsed
-                .request
-                .input_path
-                .extension()
-                .and_then(|ext| ext.to_str()),
+            input_path.extension().and_then(|ext| ext.to_str()),
             Some("aac")
         );
 
         let prepared = openasr_core::prepare_audio_input(
-            &parsed.request.input_path,
+            input_path,
             &openasr_core::AudioPreparationOptions::new(openasr_core::BackendKind::Native)
                 .with_native_non_wav_conversion(true),
         )

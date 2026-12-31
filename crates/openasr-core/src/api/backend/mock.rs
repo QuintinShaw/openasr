@@ -21,7 +21,8 @@ impl TranscriptionBackend for MockBackend {
             .as_deref()
             .or_else(|| {
                 request
-                    .input_path
+                    .input
+                    .file_path()?
                     .file_name()
                     .and_then(|name| name.to_str())
             })

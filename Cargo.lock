@@ -1807,7 +1807,6 @@ dependencies = [
 name = "openasr-ffi"
 version = "0.3.0"
 dependencies = [
- "hound",
  "openasr-client",
  "openasr-core",
  "openasr-server",

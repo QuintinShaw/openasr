@@ -142,7 +142,7 @@ pub use api::backend::{
     NativeRuntimeModelIdentityError, RecordingRequirements, RequestAttemptId,
     RequestAttemptIdError, RequestExecutionContext, RequestSource, RumbleOptions, Segment,
     SliceBoundaryControl, Transcription, TranscriptionBackend, TranscriptionControl,
-    TranscriptionRequest, TranscriptionTask, TruncatedDecode, WordTimestamp,
+    TranscriptionInput, TranscriptionRequest, TranscriptionTask, TruncatedDecode, WordTimestamp,
     add_segment_word_timestamps, align_plain_transcript_to_audio,
     describe_native_runtime_model_mismatch, format_failure_context_line,
     format_request_context_line, native_adapter_supports_source_language_hint,

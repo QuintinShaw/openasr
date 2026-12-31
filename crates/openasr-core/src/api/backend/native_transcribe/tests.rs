@@ -2143,9 +2143,11 @@ fn resolving_an_already_shared_pcm_buffer_never_copies_the_recording() {
     let identity = Arc::as_ptr(&prepared) as usize;
     let samples_ptr = prepared.as_ptr();
 
-    let resolved =
-        resolve_prepared_audio_samples(Path::new("must-not-be-read.wav"), Some(prepared))
-            .expect("in-memory PCM bypasses the path");
+    let resolved = resolve_audio_samples(&TranscriptionInput::FileWithSamples {
+        path: std::path::PathBuf::from("must-not-be-read.wav"),
+        samples: prepared,
+    })
+    .expect("in-memory PCM bypasses the path");
 
     assert_eq!(resolved.backing_identity(), identity);
     assert_eq!(

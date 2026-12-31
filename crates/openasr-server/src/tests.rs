@@ -6310,7 +6310,9 @@ async fn native_transcribe_accepts_a_real_uploaded_aac_file_past_audio_preparati
     assert_eq!(
         parsed
             .request
-            .input_path
+            .input
+            .file_path()
+            .unwrap()
             .extension()
             .and_then(|extension| extension.to_str()),
         Some("aac"),

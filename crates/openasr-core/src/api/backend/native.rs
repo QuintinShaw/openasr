@@ -7,7 +7,7 @@ use std::{
 
 use super::{
     BackendError, BackendFeatureCapability, BackendKind, Transcription, TranscriptionBackend,
-    TranscriptionBackendCapabilities, TranscriptionRequest,
+    TranscriptionBackendCapabilities, TranscriptionInput, TranscriptionRequest,
 };
 use crate::api::native::{
     NativeAsrCapabilities, NativeAsrError, NativeAsrExecutor, NativeAsrHardwareTarget,
@@ -162,25 +162,30 @@ impl NativeBackendBatch {
     // decoder, pin the exact PCM the worker will use. A missing duration or
     // a long file stays on its own request path. Never re-open a checked WAV.
     fn pin_short_clip(request: &mut TranscriptionRequest) -> Result<(), BackendError> {
-        if request.prepared_samples.is_none()
-            && crate::audio::probe_wav_duration(&request.input_path)
-                .is_some_and(|s| s > 0.0 && s <= Self::MAX_CLIP_SECONDS)
+        let TranscriptionInput::File(path) = &request.input else {
+            return Ok(());
+        };
+        if crate::audio::probe_wav_duration(path)
+            .is_some_and(|s| s > 0.0 && s <= Self::MAX_CLIP_SECONDS)
         {
-            request.prepared_samples = Some(
-                native_transcribe::resolve_prepared_audio_samples(&request.input_path, None)
-                    .map_err(|error| BackendError::NativeUnsupportedInputFormat {
-                        reason: error.to_string(),
-                    })?
-                    .shared_backing(),
-            );
+            let pinned_path = path.clone();
+            let samples = native_transcribe::load_file_audio_samples(path)
+                .map_err(|error| BackendError::NativeUnsupportedInputFormat {
+                    reason: error.to_string(),
+                })?
+                .shared_backing();
+            request.input = TranscriptionInput::FileWithSamples {
+                path: pinned_path,
+                samples,
+            };
         }
         Ok(())
     }
 
     fn is_short_clip(request: &TranscriptionRequest) -> bool {
         request
-            .prepared_samples
-            .as_ref()
+            .input
+            .prepared_samples()
             .is_some_and(|samples| Self::short_sample_count(samples.len()))
     }
 
@@ -1874,7 +1879,7 @@ fn native_offline_request_to_transcription_request(
     // behind TranscriptionRequest::new's defaults. The admitted pack and the
     // resolved execution target remain authoritative at this boundary.
     let NativeAsrOfflineRequest {
-        input_path,
+        input,
         options:
             NativeAsrRequestOptions {
                 language,
@@ -1902,7 +1907,6 @@ fn native_offline_request_to_transcription_request(
         source_sample_rate_hz,
         source_channels,
         source_container,
-        prepared_samples,
         voice_id_segmenter,
         voice_id_embedder,
         execution_context,
@@ -1910,7 +1914,7 @@ fn native_offline_request_to_transcription_request(
         execution_target: _,
     } = request;
     TranscriptionRequest {
-        input_path,
+        input,
         model_id: model_pack.id.clone(),
         model_pack_path: Some(model_pack.root.clone()),
         language,
@@ -1939,7 +1943,6 @@ fn native_offline_request_to_transcription_request(
         source_sample_rate_hz,
         source_channels,
         source_container,
-        prepared_samples,
         execution_context,
     }
 }
@@ -4087,24 +4090,24 @@ mod tests {
         assert!(!NativeBackendBatch::is_short_clip(&clip));
         let limit = (NativeBackendBatch::MAX_CLIP_SECONDS * 16_000.0) as usize;
         for (samples, eligible) in [(0, false), (1, true), (limit, true), (limit + 1, false)] {
-            clip.prepared_samples = Some(Arc::new(vec![0.0; samples]));
+            clip.input = TranscriptionInput::FileWithSamples {
+                path: path.clone(),
+                samples: Arc::new(vec![0.0; samples]),
+            };
             assert_eq!(NativeBackendBatch::is_short_clip(&clip), eligible);
         }
         write_mono_pcm16_wav(&path, 16_000, limit as u32 + 1);
-        clip.prepared_samples = None;
+        clip.input = TranscriptionInput::file(&path);
         NativeBackendBatch::pin_short_clip(&mut clip).unwrap();
         assert!(!NativeBackendBatch::is_short_clip(&clip));
         write_mono_pcm16_wav(&path, 16_000, 3_200);
-        clip.prepared_samples = None;
+        clip.input = TranscriptionInput::file(&path);
         NativeBackendBatch::pin_short_clip(&mut clip).unwrap();
-        let pinned = clip.prepared_samples.clone().unwrap();
+        let pinned = clip.input.prepared_samples().unwrap().clone();
         assert!(NativeBackendBatch::is_short_clip(&clip));
         std::fs::write(&path, b"replaced after validation").unwrap();
         NativeBackendBatch::pin_short_clip(&mut clip).unwrap();
-        assert!(Arc::ptr_eq(
-            &pinned,
-            clip.prepared_samples.as_ref().unwrap()
-        ));
+        assert!(Arc::ptr_eq(&pinned, clip.input.prepared_samples().unwrap()));
     }
 
     #[test]
@@ -4933,7 +4936,12 @@ mod tests {
             request,
         );
 
-        assert!(converted.input_path.ends_with("input.wav"));
+        assert!(
+            converted
+                .input
+                .file_path()
+                .is_some_and(|path| path.ends_with("input.wav"))
+        );
         assert_eq!(
             converted.voice_id_segmenter,
             crate::config::VoiceIdSegmenterPreference::Segmentation3_0

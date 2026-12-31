@@ -37,8 +37,9 @@ typedef enum OpenAsrStatus {
    */
   OPEN_ASR_STATUS_TRANSCRIBE_FAILED = 3,
   /**
-   * Writing the temporary PCM staging file failed (disk full, sandbox
-   * path unwritable, ...).
+   * A local filesystem operation failed while installing, removing, or
+   * reading a model pack (disk full, unwritable path, permission denied,
+   * ...).
    */
   OPEN_ASR_STATUS_IO_ERROR = 4,
   /**

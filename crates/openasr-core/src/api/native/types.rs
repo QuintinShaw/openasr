@@ -424,7 +424,9 @@ impl NativeAsrRequestOptions {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct NativeAsrOfflineRequest {
-    pub input_path: PathBuf,
+    /// Audio input: a real file, in-memory samples with no file, or a file
+    /// whose decode source is already-prepared in-memory samples.
+    pub input: crate::TranscriptionInput,
     pub options: NativeAsrRequestOptions,
     pub rumble: crate::RumbleOptions,
     /// Request-specific optional postprocessing, preserved across adapter dispatch.
@@ -451,11 +453,6 @@ pub struct NativeAsrOfflineRequest {
     /// [`crate::TranscriptionRequest::source_container`], which this carries
     /// through to.
     pub source_container: Option<String>,
-    /// Ready-to-decode 16 kHz mono f32 samples already resident in memory --
-    /// same "prefer this over re-reading `input_path`" contract as
-    /// [`crate::TranscriptionRequest::prepared_samples`], which this carries
-    /// through to via `native_offline_request_to_transcription_request`.
-    pub prepared_samples: Option<Arc<Vec<f32>>>,
     /// Persisted host preference for the recording-level activity model. This
     /// is carried across the server's native offline adapter round-trip; it is
     /// not exposed as a multipart/per-job option.
@@ -487,8 +484,18 @@ pub struct NativeAsrOfflineRequest {
 
 impl NativeAsrOfflineRequest {
     pub fn new(input_path: impl Into<PathBuf>) -> Self {
+        Self::from_input(crate::TranscriptionInput::file(input_path))
+    }
+
+    /// Creates a request whose audio is only the supplied in-memory 16 kHz
+    /// mono f32 samples; no file path is carried or ever opened.
+    pub fn from_samples(samples: impl Into<Arc<Vec<f32>>>) -> Self {
+        Self::from_input(crate::TranscriptionInput::Samples(samples.into()))
+    }
+
+    fn from_input(input: crate::TranscriptionInput) -> Self {
         Self {
-            input_path: input_path.into(),
+            input,
             options: NativeAsrRequestOptions::default(),
             punctuate: true,
             rumble: Default::default(),
@@ -500,7 +507,6 @@ impl NativeAsrOfflineRequest {
             source_sample_rate_hz: None,
             source_channels: None,
             source_container: None,
-            prepared_samples: None,
             voice_id_segmenter: crate::config::VoiceIdSegmenterPreference::Auto,
             voice_id_embedder: crate::config::VoiceIdEmbedderPreference::ReDimNet2,
             execution_context: Arc::new(crate::RequestExecutionContext::uncancellable(
@@ -513,9 +519,9 @@ impl NativeAsrOfflineRequest {
     }
 
     /// Attaches in-memory samples so the native backend can skip re-reading
-    /// `input_path` from disk -- see the field's doc comment.
+    /// a file from disk -- see [`crate::TranscriptionInput`].
     pub fn with_prepared_samples(mut self, prepared_samples: Option<Arc<Vec<f32>>>) -> Self {
-        self.prepared_samples = prepared_samples;
+        self.input = self.input.with_prepared_samples(prepared_samples);
         self
     }
 
@@ -612,7 +618,7 @@ impl From<crate::TranscriptionRequest> for NativeAsrOfflineRequest {
         // Exhaustive transfer: adding a request field must force a decision at
         // this boundary instead of silently restoring a constructor default.
         let crate::TranscriptionRequest {
-            input_path,
+            input,
             model_id: _,
             model_pack_path: _,
             language,
@@ -641,13 +647,12 @@ impl From<crate::TranscriptionRequest> for NativeAsrOfflineRequest {
             source_sample_rate_hz,
             source_channels,
             source_container,
-            prepared_samples,
             execution_context,
         } = request;
         // Pack identity is deliberately supplied by the admitted model adapter,
         // not copied from a caller-provided id or path.
         Self {
-            input_path,
+            input,
             options: NativeAsrRequestOptions {
                 language,
                 task,
@@ -674,7 +679,6 @@ impl From<crate::TranscriptionRequest> for NativeAsrOfflineRequest {
             source_sample_rate_hz,
             source_channels,
             source_container,
-            prepared_samples,
             voice_id_segmenter,
             voice_id_embedder,
             execution_context,
