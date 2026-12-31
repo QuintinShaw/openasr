@@ -36,8 +36,6 @@
 //! the depthwise/subsampling conv kernels, position tables, and the token
 //! embedding (get_rows source) stay f16.
 
-#![allow(dead_code)]
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 

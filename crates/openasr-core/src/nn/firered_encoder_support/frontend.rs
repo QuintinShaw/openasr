@@ -13,8 +13,6 @@
 //! use with the same 80/25ms/10ms/16kHz/dither-0 config -- see that module's
 //! doc for why the engine is shared but the CMVN/error types stay family-local.
 
-#![allow(dead_code)]
-
 use crate::models::kaldi_fbank::{
     KaldiFbankConfig, KaldiFbankError, KaldiFbankFrontend, KaldiWindowKind,
 };

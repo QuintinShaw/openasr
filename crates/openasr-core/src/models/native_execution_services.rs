@@ -211,7 +211,6 @@ pub(crate) struct ExecutionObservationSink {
     observations: Arc<Mutex<Vec<ExecutionBackendObservation>>>,
 }
 
-#[allow(dead_code)] // Constructed by ignored host-local true-pack tests only.
 impl ExecutionObservationSink {
     pub(crate) fn new() -> Self {
         Self::default()
@@ -289,7 +288,6 @@ impl ExecutionObservationSink {
 /// Installs an observation sink around one native request. Callers must retain
 /// the returned guard for the complete request so candidate attempts and any
 /// worker contexts inherit the same sink.
-#[allow(dead_code)] // Installed by ignored host-local true-pack tests only.
 pub(crate) fn install_execution_observation_sink(
     sink: ExecutionObservationSink,
 ) -> ExecutionObservationSinkGuard {
@@ -297,7 +295,6 @@ pub(crate) fn install_execution_observation_sink(
     ExecutionObservationSinkGuard { previous }
 }
 
-#[allow(dead_code)] // Returned by the ignored host-local true-pack test seam.
 pub(crate) struct ExecutionObservationSinkGuard {
     previous: Option<ExecutionObservationSink>,
 }
@@ -487,7 +484,6 @@ pub(crate) struct ExecutionLaneMemorySample {
 }
 
 impl ExecutionLaneKey {
-    #[allow(dead_code)]
     pub(crate) fn receipt_projection(
         &self,
         collector: &RuntimeReceiptCollector,

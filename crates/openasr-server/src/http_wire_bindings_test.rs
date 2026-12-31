@@ -118,6 +118,15 @@ use crate::{
 const COMMITTED_RELATIVE_DIR: &str = "generated";
 const REGENERATE_ENV_VAR: &str = "REGENERATE_HTTP_WIRE_BINDINGS";
 
+#[test]
+fn activation_transaction_outcomes_keep_their_wire_names() {
+    use DefaultModelActivationState::{Fallback, RolledBack};
+
+    for (state, name) in [(RolledBack, "rolled-back"), (Fallback, "fallback")] {
+        assert_eq!(serde_json::to_value(state).unwrap(), name);
+    }
+}
+
 macro_rules! export_all_or_panic {
     ($cfg:expr, $($ty:ty),+ $(,)?) => {
         $(

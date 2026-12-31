@@ -8,8 +8,6 @@
 //! keep-quantized: whatever `mul_mat`-compatible type the pack stores a
 //! projection in is used as-is, unchanged by this loader).
 
-#![allow(dead_code)]
-
 use crate::ggml_runtime::{GgmlLoadedTensor, GgmlLoadedWeightContext};
 
 #[derive(Debug, thiserror::Error)]

@@ -11,7 +11,6 @@ use super::weights::{
     load_vector_weight, load_vector_weight_for_runtime,
 };
 
-#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub(crate) struct CohereDecoderLayerWeights {
     pub attn_ln_weight: CohereVectorWeight,
@@ -42,7 +41,6 @@ pub(crate) struct CohereDecoderLayerWeights {
     pub ffn_down_bias: CohereVectorWeight,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub(crate) struct CohereTranscribeDecoderWeights {
     pub token_embedding: CohereMatrixWeight,

@@ -5,7 +5,6 @@ use crate::ggml_runtime::{
     GgufOwnedWeightTensorPayload, GgufTensorDataReadError, GgufTensorDataReader,
 };
 
-#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub(crate) struct CohereOwnedGgmlWeightPayload {
     pub ggml_type: i32,
@@ -25,7 +24,6 @@ pub(crate) enum CohereMatrixLayout {
     ColumnsByRows,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub(crate) struct CohereVectorWeight {
     pub name: String,
@@ -34,7 +32,6 @@ pub(crate) struct CohereVectorWeight {
     pub raw_ggml: Option<CohereOwnedGgmlWeightPayload>,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub(crate) struct CohereMatrixWeight {
     pub name: String,
@@ -45,7 +42,6 @@ pub(crate) struct CohereMatrixWeight {
     pub raw_ggml: Option<CohereOwnedGgmlWeightPayload>,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub(crate) struct CohereTensorWeight {
     pub name: String,

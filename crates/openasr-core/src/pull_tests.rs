@@ -14,9 +14,8 @@ use std::{
 
 use crate::{
     CATALOG_FEATURE_SPEAKER_DIARIZATION, CatalogBackendFile, CatalogBackendFileRole,
-    CatalogBackendVendor, CatalogCapability, CatalogCapabilityRole, CatalogMirror, CatalogModel,
-    CatalogModelKind, CatalogQuant, LicenseClass, ModelCatalog, ResolvedCatalogBackendPull,
-    ResolvedCatalogPull,
+    CatalogBackendVendor, CatalogCapability, CatalogCapabilityRole, CatalogModel, CatalogModelKind,
+    CatalogQuant, LicenseClass, ModelCatalog, ResolvedCatalogBackendPull, ResolvedCatalogPull,
     testing::{TinyGgufFixtureSpec, write_tiny_gguf_runtime_source},
 };
 
@@ -463,16 +462,6 @@ fn resolved_for(bytes: &[u8]) -> ResolvedCatalogPull {
         license_url: "https://example.invalid/license".to_string(),
         license_class: crate::LicenseClass::Permissive,
     }
-}
-
-#[allow(dead_code)]
-fn resolved_with_modelscope_mirror(bytes: &[u8]) -> ResolvedCatalogPull {
-    let mut resolved = resolved_for(bytes);
-    resolved.mirrors = vec![CatalogMirror {
-        source: "modelscope".to_string(),
-        url: "https://modelscope.cn/models/openasr/moonshine-tiny/resolve/0123456789abcdef0123456789abcdef01234567/moonshine-tiny-q8_0.oasr".to_string(),
-    }];
-    resolved
 }
 
 fn catalog_for_resolved(resolved: &ResolvedCatalogPull) -> ModelCatalog {

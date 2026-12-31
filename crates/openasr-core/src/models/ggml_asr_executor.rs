@@ -1146,7 +1146,6 @@ impl GgmlAsrExecutionError {
     /// Prefer this at family `GgmlCpuGraphError` boundaries so dispatch does not
     /// need Display recovery. Covered by unit tests; production call sites migrate
     /// family-by-family.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn from_ggml_cpu_graph_error(
         executor_id: &'static str,
         adapter_id: &'static str,
@@ -1260,6 +1259,8 @@ pub(crate) trait GgmlAsrViewExecutor: Send + Sync {
     ) -> OfflineBatching {
         OfflineBatching::Pooled
     }
+    // Inventory conformance exercises this method in tests. Keep it until the
+    // trait and all family implementations can be gated together.
     #[cfg_attr(not(test), allow(dead_code))]
     fn supports_phrase_bias(&self) -> bool;
     fn decoder_state_contract(
@@ -2137,25 +2138,6 @@ mod tests {
         assert!(carry.longform_mode_enabled());
         assert!(carry.longform_prompt_carry_enabled());
         assert_eq!(carry.max_longform_prompt_tokens(), 37);
-    }
-
-    /// Structural proof that `execution_context` is required, not optional:
-    /// this compiles only because the field's type is the concrete
-    /// `Arc<RequestExecutionContext>`, not `Option<Arc<RequestExecutionContext>>`
-    /// -- an `Option` field would fail to type-check against
-    /// `require_concrete_execution_context`'s parameter. Never called; exists
-    /// purely so `cargo check`/`clippy` re-verify the contract on every build.
-    #[allow(dead_code)]
-    fn require_concrete_execution_context(_: std::sync::Arc<crate::RequestExecutionContext>) {}
-
-    #[allow(dead_code)]
-    fn assert_ggml_asr_execution_request_requires_execution_context(
-        request: GgmlAsrExecutionRequest,
-    ) {
-        let GgmlAsrExecutionRequest {
-            execution_context, ..
-        } = request;
-        require_concrete_execution_context(execution_context);
     }
 
     fn request_for_architecture(

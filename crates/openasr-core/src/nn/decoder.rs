@@ -89,8 +89,8 @@ pub(crate) enum LlmKvCachePolicy {
 }
 
 impl LlmKvCachePolicy {
-    #[allow(dead_code)] // unit-test + diagnostics label; production uses to_spec()
-    pub(crate) const fn as_str(self) -> &'static str {
+    #[cfg(test)]
+    const fn as_str(self) -> &'static str {
         match self {
             Self::Default => "default",
             Self::Q8_0 => "q8_0",
@@ -1235,13 +1235,10 @@ impl LlmResidentKvArena {
 }
 
 /// Build-once/re-run seq2seq decode graph state for a single-token incremental
-/// decoder step. Field order is load-bearing: `session` must drop before
-/// `kv_arena`, because graph tensors can point into the resident KV arena's
-/// backend buffer.
+/// decoder step. The caller owns the resident KV arena and must keep it alive
+/// until the session is dropped, because graph tensors can point into it.
 pub(crate) struct Seq2SeqReusableDecodeGraph {
     session: GgmlPersistentGraphSession,
-    #[allow(dead_code)]
-    kv_arena: Option<GgmlStaticTensorArena>,
     pub max_positions: usize,
     pub n_seq: usize,
     pub token_id: GgmlCpuTensor<'static>,
@@ -1253,32 +1250,6 @@ pub(crate) struct Seq2SeqReusableDecodeGraph {
 }
 
 impl Seq2SeqReusableDecodeGraph {
-    #[allow(dead_code, clippy::too_many_arguments)]
-    pub(crate) fn new(
-        session: GgmlPersistentGraphSession,
-        kv_arena: GgmlStaticTensorArena,
-        max_positions: usize,
-        n_seq: usize,
-        token_id: GgmlCpuTensor<'static>,
-        row_index: GgmlCpuTensor<'static>,
-        position: GgmlCpuTensor<'static>,
-        attention_mask: GgmlCpuTensor<'static>,
-        logits: GgmlCpuTensor<'static>,
-    ) -> Self {
-        Self {
-            session,
-            kv_arena: Some(kv_arena),
-            max_positions,
-            n_seq,
-            token_id,
-            row_index,
-            position,
-            attention_mask,
-            logits,
-            top1: None,
-        }
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new_with_borrowed_kv_arena(
         session: GgmlPersistentGraphSession,
@@ -1292,7 +1263,6 @@ impl Seq2SeqReusableDecodeGraph {
     ) -> Self {
         Self {
             session,
-            kv_arena: None,
             max_positions,
             n_seq,
             token_id,
@@ -1318,7 +1288,6 @@ impl Seq2SeqReusableDecodeGraph {
     ) -> Self {
         Self {
             session,
-            kv_arena: None,
             max_positions,
             n_seq,
             token_id,
@@ -1345,7 +1314,6 @@ impl Seq2SeqReusableDecodeGraph {
 pub(crate) struct LlmReusableDecodeGraph {
     session: GgmlPersistentGraphSession,
     projections: Vec<(GgmlCpuTensor<'static>, GgmlCpuTensor<'static>)>,
-    #[allow(dead_code)]
     kv_arena: LlmResidentKvArena,
     pub max_positions: usize,
     pub hidden_tensor: Option<GgmlCpuTensor<'static>>,
