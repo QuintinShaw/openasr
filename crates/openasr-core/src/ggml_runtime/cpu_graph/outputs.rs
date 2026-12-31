@@ -1,33 +1,9 @@
 #[cfg(test)]
 use super::execute::{TEST_TENSOR_READBACK_COUNT, take_test_tensor_readback_status_override};
 use super::{
-    F32_WIDTH_BYTES, GgmlCpuGraphBuilder, GgmlCpuGraphError, GgmlCpuTensor, HashSet,
-    I32_WIDTH_BYTES, c_int, c_void, ffi,
+    F32_WIDTH_BYTES, GgmlCpuGraphBuilder, GgmlCpuGraphError, GgmlCpuTensor, I32_WIDTH_BYTES, c_int,
+    c_void, ffi,
 };
-
-/// Typed, lifecycle-bound declaration for one graph output. This is the only
-/// heterogeneous readback surface: callers declare each already-marked output
-/// before execution and receive values in the same order after one compute.
-#[derive(Clone, Copy, Debug)]
-#[allow(dead_code)]
-pub(crate) enum GgmlCpuGraphOutputSpec<'a> {
-    F32 {
-        tensor: GgmlCpuTensor<'a>,
-        expected_len: usize,
-    },
-    I32 {
-        tensor: GgmlCpuTensor<'a>,
-        expected_len: usize,
-    },
-}
-
-/// Value returned by [`GgmlCpuGraphBuilder::compute_declared_outputs`].
-#[derive(Debug, PartialEq)]
-#[allow(dead_code)]
-pub(crate) enum GgmlCpuGraphOutputValue {
-    F32(Vec<f32>),
-    I32(Vec<i32>),
-}
 
 type MixedOutputs = (Vec<Vec<f32>>, Vec<Vec<i32>>);
 
@@ -288,92 +264,6 @@ impl<'a> GgmlCpuGraphBuilder<'a> {
         Ok(evidence_rows)
     }
 
-    /// Executes the graph once and reads every declared output in declaration
-    /// order. The declaration is checked before allocation/compute, so a bad
-    /// type, shape, ownership, output flag, or duplicate cannot trigger a
-    /// partial execution or a second retry.
-    #[allow(dead_code)]
-    pub(crate) fn compute_declared_outputs(
-        &mut self,
-        outputs: &[GgmlCpuGraphOutputSpec<'a>],
-    ) -> Result<Vec<GgmlCpuGraphOutputValue>, GgmlCpuGraphError> {
-        self.ensure_not_poisoned()?;
-        if outputs.is_empty() {
-            return Err(GgmlCpuGraphError::UnsupportedInputs {
-                reason: "at least one output tensor is required",
-            });
-        }
-
-        let mut validated = Vec::with_capacity(outputs.len());
-        let mut seen = HashSet::with_capacity(outputs.len());
-        for output in outputs {
-            let (tensor, expected_type, expected_len) = match *output {
-                GgmlCpuGraphOutputSpec::F32 {
-                    tensor,
-                    expected_len,
-                } => (tensor, ffi::GGML_TYPE_F32, expected_len),
-                GgmlCpuGraphOutputSpec::I32 {
-                    tensor,
-                    expected_len,
-                } => (tensor, ffi::GGML_TYPE_I32, expected_len),
-            };
-            self.validate_declared_output(tensor, expected_type, expected_len, &mut seen)?;
-            let element_width = if expected_type == ffi::GGML_TYPE_F32 {
-                F32_WIDTH_BYTES
-            } else {
-                I32_WIDTH_BYTES
-            };
-            let expected_nbytes = expected_len.checked_mul(element_width).ok_or(
-                GgmlCpuGraphError::UnsupportedInputs {
-                    reason: "tensor byte width overflow",
-                },
-            )?;
-            validated.push((tensor, expected_type, expected_len, expected_nbytes));
-        }
-
-        let graph_prepared = self.prepared_graph.is_some();
-        let graph = if let Some(graph) = self.prepared_graph {
-            graph
-        } else {
-            self.ensure_backend_buffer()?;
-            self.build_forward_graph_iter(validated.iter().map(|(tensor, _, _, _)| *tensor))?
-        };
-        if self.scheduler.is_some() && !graph_prepared {
-            self.allocate_scheduler_graph_for_compute(graph)?;
-        }
-        self.compute_graph_with_memory_gate(graph)?;
-
-        let mut results = Vec::with_capacity(validated.len());
-        for (tensor, expected_type, expected_len, expected_nbytes) in validated {
-            if expected_type == ffi::GGML_TYPE_F32 {
-                let mut values = vec![0.0_f32; expected_len];
-                let status = unsafe {
-                    read_tensor_bytes(
-                        tensor.raw.as_ptr(),
-                        values.as_mut_ptr().cast::<c_void>(),
-                        0,
-                        expected_nbytes,
-                    )
-                };
-                self.finish_output_read(status, expected_nbytes)?;
-                results.push(GgmlCpuGraphOutputValue::F32(values));
-            } else {
-                let mut values = vec![0_i32; expected_len];
-                let status = unsafe {
-                    read_tensor_bytes(
-                        tensor.raw.as_ptr(),
-                        values.as_mut_ptr().cast::<c_void>(),
-                        0,
-                        expected_nbytes,
-                    )
-                };
-                self.finish_output_read(status, expected_nbytes)?;
-                results.push(GgmlCpuGraphOutputValue::I32(values));
-            }
-        }
-        Ok(results)
-    }
-
     pub(crate) fn compute_outputs_f32(
         &mut self,
         outputs: &[(GgmlCpuTensor<'a>, usize)],
@@ -597,9 +487,8 @@ impl<'a> GgmlCpuGraphBuilder<'a> {
         Ok(compute_evidence.and_then(|evidence| evidence.selection(0, 1)))
     }
 
-    /// Compatibility surface for existing family graphs. Unlike
-    /// `compute_declared_outputs`, these tensors may be persistent external
-    /// state taps that ggml intentionally does not mark as outputs. It still
+    /// Outputs may be persistent external state taps that ggml intentionally
+    /// does not mark as outputs. This method still
     /// validates every requested type/byte width before one graph compute and
     /// never exposes a raw readback operation.
     pub(crate) fn compute_outputs_f32_i32(

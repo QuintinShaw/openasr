@@ -286,10 +286,8 @@ pub(crate) fn language_display_label(code: &str) -> Option<LanguageDisplayLabel>
 /// `DOLPHIN_CN_DIALECT_CODES` in `models::dolphin::language` for exactly which
 /// of these its own vocab can select) or as benchmark-verified recognized
 /// coverage for a fixed/auto-detecting family (FireRedASR2, Qwen3-ASR). The
-/// languages validator accepts a `-region` code ONLY if it appears here, so a typo
-/// like `zh-sichaun` fails loudly instead of shipping in a signed catalog. Kept
-/// sorted + de-duplicated, and pinned to `language_display_label` by a test below.
-#[cfg_attr(not(test), allow(dead_code))] // Consumed by the catalog/executor phases.
+/// This union is referenced by the Dolphin vocabulary conformance test.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const REGISTERED_DIALECT_CODES: &[&str] = &[
     "zh-anhui",
     "zh-dongbei",
@@ -314,43 +312,6 @@ pub(crate) const REGISTERED_DIALECT_CODES: &[&str] = &[
     "zh-yunnan",
     "zh-zhejiang",
 ];
-
-/// Validate a single advertised recognition-language code. Deliberately distinct
-/// from the translation-only `[a-z]{2,3}` check: a recognition `languages` list may
-/// carry dialect codes (`zh-sichuan`), so this accepts a plain lowercase ISO base
-/// code OR a registered `-region` dialect code and rejects everything else -- a
-/// malformed shape or an unregistered `-region` subtag -- so typos ship loudly.
-/// Shape mirrors `^[a-z]{2,3}(-[a-z0-9]+)?$`. Expects an already-canonical
-/// (lowercase, trimmed) code, matching the stored catalog form.
-#[cfg_attr(not(test), allow(dead_code))] // Consumed by the catalog/executor phases.
-pub(crate) fn validate_language_code(code: &str) -> Result<(), String> {
-    let (base, region) = match code.split_once('-') {
-        Some((base, region)) => (base, Some(region)),
-        None => (code, None),
-    };
-    let base_ok =
-        (2..=3).contains(&base.len()) && base.bytes().all(|byte| byte.is_ascii_lowercase());
-    let region_ok = match region {
-        None => true,
-        Some(region) => {
-            !region.is_empty()
-                && region
-                    .bytes()
-                    .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
-        }
-    };
-    if !base_ok || !region_ok {
-        return Err(format!(
-            "language code {code:?} must be a lowercase ISO 639 base code with an optional -region subtag"
-        ));
-    }
-    if region.is_some() && !REGISTERED_DIALECT_CODES.contains(&code) {
-        return Err(format!(
-            "dialect language code {code:?} is not in the registered dialect-code set"
-        ));
-    }
-    Ok(())
-}
 
 /// The Whisper language-code set (the codes whose `<|code|>` token can appear at
 /// the SOT position). Used by whisper LID to build the id->code mask. Kept in sync
@@ -560,8 +521,9 @@ mod tests {
     }
 
     #[test]
-    fn registered_dialect_codes_are_sorted_labeled_and_valid() {
-        for &code in REGISTERED_DIALECT_CODES {
+    fn dolphin_dialect_codes_are_sorted_and_labeled() {
+        let codes = crate::models::dolphin::language::DOLPHIN_CN_DIALECT_CODES;
+        for &code in codes {
             assert!(
                 code.contains('-'),
                 "registered dialect code '{code}' has no -region subtag"
@@ -570,23 +532,20 @@ mod tests {
                 language_display_label(code).is_some(),
                 "registered dialect code '{code}' has no display label"
             );
-            assert!(
-                validate_language_code(code).is_ok(),
-                "registered dialect code '{code}' fails its own validator"
-            );
         }
         // Sorted + de-duplicated (matches the catalog language-list rules).
-        let mut sorted = REGISTERED_DIALECT_CODES.to_vec();
+        let mut sorted = codes.to_vec();
         sorted.sort_unstable();
         sorted.dedup();
-        assert_eq!(sorted.as_slice(), REGISTERED_DIALECT_CODES);
+        assert_eq!(sorted.as_slice(), codes);
     }
 
     #[test]
     fn display_label_english_does_not_drift_from_openai_names() {
         // Where a code appears in both naming tables, the English strings must
         // agree (case-insensitively), so the two sources cannot drift.
-        for &code in REGISTERED_DIALECT_CODES {
+        let codes = crate::models::dolphin::language::DOLPHIN_CN_DIALECT_CODES;
+        for &code in codes {
             if let Some(name) = english_name_for_code(code) {
                 let label = language_display_label(code).expect("registered");
                 assert_eq!(label.en.to_ascii_lowercase(), name);
@@ -597,30 +556,6 @@ mod tests {
             let label = language_display_label(code).expect("curated");
             assert_eq!(label.en.to_ascii_lowercase(), name);
         }
-    }
-
-    #[test]
-    fn validate_language_code_accepts_iso_and_registered_rejects_typos() {
-        // Plain ISO base codes pass.
-        assert!(validate_language_code("en").is_ok());
-        assert!(validate_language_code("zh").is_ok());
-        assert!(validate_language_code("yue").is_ok());
-        assert!(validate_language_code("fil").is_ok());
-        // Registered dialect codes pass.
-        assert!(validate_language_code("zh-sichuan").is_ok());
-        assert!(validate_language_code("zh-tw").is_ok());
-        // A typo'd region ships loudly rather than silently.
-        assert!(validate_language_code("zh-sichaun").is_err());
-        // Well-formed but unregistered region is rejected (must be registered).
-        assert!(validate_language_code("zh-cn").is_err());
-        // Shape failures.
-        assert!(validate_language_code("EN").is_err()); // uppercase
-        assert!(validate_language_code("e").is_err()); // base too short
-        assert!(validate_language_code("abcd").is_err()); // base too long
-        assert!(validate_language_code("zh-").is_err()); // empty region
-        assert!(validate_language_code("-zh").is_err()); // empty base
-        assert!(validate_language_code("zh-a-b").is_err()); // second subtag
-        assert!(validate_language_code("zh_sichuan").is_err()); // underscore
     }
 
     #[test]

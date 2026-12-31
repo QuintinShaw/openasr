@@ -59,7 +59,6 @@ pub(crate) mod prepared_runtime_cache;
 pub(crate) mod pyannote;
 pub mod qwen;
 pub mod request_execution_receipt;
-pub(crate) mod resident_owner;
 #[cfg(test)]
 mod resident_runtime_audit;
 pub(crate) mod runtime_cache_coordinator;

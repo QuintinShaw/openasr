@@ -67,33 +67,6 @@ pub(crate) struct NativeStreamingWorkerKey {
 }
 
 impl NativeStreamingWorkerKey {
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn new(
-        model_pack_path: impl Into<PathBuf>,
-        hardware_target: openasr_core::NativeAsrHardwareTarget,
-        inference_threads: Option<u16>,
-    ) -> Self {
-        Self::with_route(model_pack_path, hardware_target, None, inference_threads)
-    }
-
-    pub(crate) fn with_route(
-        model_pack_path: impl Into<PathBuf>,
-        hardware_target: openasr_core::NativeAsrHardwareTarget,
-        resolved_route: Option<&openasr_core::ResolvedExecutionRoute>,
-        inference_threads: Option<u16>,
-    ) -> Self {
-        let model_pack_path = model_pack_path.into();
-        let residency_key =
-            crate::idle_activity::NativeRuntimeResidencyKey::legacy_path(&model_pack_path);
-        Self::with_route_and_residency(
-            model_pack_path,
-            residency_key,
-            hardware_target,
-            resolved_route,
-            inference_threads,
-        )
-    }
-
     pub(crate) fn with_route_and_residency(
         model_pack_path: impl Into<PathBuf>,
         residency_key: crate::idle_activity::NativeRuntimeResidencyKey,

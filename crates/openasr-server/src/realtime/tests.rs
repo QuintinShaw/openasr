@@ -66,9 +66,15 @@ fn isolate_openasr_device() -> crate::OpenasrDeviceEnvGuard {
 }
 
 fn test_native_streaming_worker_key(name: &str) -> NativeStreamingWorkerKey {
-    NativeStreamingWorkerKey::new(
-        PathBuf::from(format!("/test/native-streaming/{name}")),
+    test_native_worker_at(PathBuf::from(format!("/test/native-streaming/{name}")))
+}
+
+fn test_native_worker_at(path: PathBuf) -> NativeStreamingWorkerKey {
+    NativeStreamingWorkerKey::with_route_and_residency(
+        &path,
+        crate::idle_activity::NativeRuntimeResidencyKey::legacy_path(&path),
         openasr_core::NativeAsrHardwareTarget::Cpu,
+        None,
         None,
     )
 }
@@ -80,14 +86,18 @@ fn native_streaming_worker_key_canonicalizes_existing_pack_paths() {
     fs::create_dir_all(&pack_dir).unwrap();
     let raw_pack_dir = pack_dir.join("..").join("pack");
 
-    let key_from_raw = NativeStreamingWorkerKey::new(
+    let key_from_raw = NativeStreamingWorkerKey::with_route_and_residency(
         raw_pack_dir,
+        crate::idle_activity::NativeRuntimeResidencyKey::legacy_path(&pack_dir),
         openasr_core::NativeAsrHardwareTarget::Accelerated,
+        None,
         Some(4),
     );
-    let key_from_canonical = NativeStreamingWorkerKey::new(
+    let key_from_canonical = NativeStreamingWorkerKey::with_route_and_residency(
         pack_dir.canonicalize().unwrap(),
+        crate::idle_activity::NativeRuntimeResidencyKey::legacy_path(&pack_dir),
         openasr_core::NativeAsrHardwareTarget::Accelerated,
+        None,
         Some(4),
     );
 
@@ -4775,11 +4785,7 @@ fn runtime_shutdown_drops_active_native_resources_before_returning() {
         session.controller = Some(started_controller("active-at-shutdown", "test-model"));
         session.native_streaming = Some(
             NativeStreamingDecodeWorker::attach(
-                NativeStreamingWorkerKey::new(
-                    temp.path().join("active-shutdown.oasr"),
-                    openasr_core::NativeAsrHardwareTarget::Cpu,
-                    None,
-                ),
+                test_native_worker_at(temp.path().join("active-shutdown.oasr")),
                 Box::new(ShutdownNativeSession {
                     inner: TestServerNativeSession::new(session.session_id.0.clone()),
                     _resource: resource,
@@ -4821,11 +4827,7 @@ fn runtime_shutdown_drops_parked_native_resources_before_grace_expires() {
         session.controller = Some(started_controller("parked-at-shutdown", "test-model"));
         session.native_streaming = Some(
             NativeStreamingDecodeWorker::attach(
-                NativeStreamingWorkerKey::new(
-                    temp.path().join("shutdown.oasr"),
-                    openasr_core::NativeAsrHardwareTarget::Cpu,
-                    None,
-                ),
+                test_native_worker_at(temp.path().join("shutdown.oasr")),
                 Box::new(ShutdownNativeSession {
                     inner: TestServerNativeSession::new(session.session_id.0.clone()),
                     _resource: resource,
@@ -4868,11 +4870,7 @@ fn expired_held_native_session_waits_for_resource_drop_before_policy_shutdown() 
         session.controller = Some(started_controller("expired-native", "test-model"));
         session.native_streaming = Some(
             NativeStreamingDecodeWorker::attach(
-                NativeStreamingWorkerKey::new(
-                    temp.path().join("expired.oasr"),
-                    openasr_core::NativeAsrHardwareTarget::Cpu,
-                    None,
-                ),
+                test_native_worker_at(temp.path().join("expired.oasr")),
                 Box::new(ShutdownNativeSession {
                     inner: TestServerNativeSession::new(session.session_id.0.clone()),
                     _resource: resource,
@@ -4926,11 +4924,7 @@ async fn held_realtime_resume_restores_all_native_session_resources() {
     );
     parked.native_streaming = Some(
         NativeStreamingDecodeWorker::attach(
-            NativeStreamingWorkerKey::new(
-                temp.path().join("resume.oasr"),
-                openasr_core::NativeAsrHardwareTarget::Cpu,
-                None,
-            ),
+            test_native_worker_at(temp.path().join("resume.oasr")),
             Box::new(TestServerNativeSession::new(parked.session_id.0.clone())),
         )
         .await

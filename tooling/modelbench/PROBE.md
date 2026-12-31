@@ -35,7 +35,6 @@ for qualification. The probe clears inherited timing flags before enabling
   `openasr_cohere_prepared_runtime.*` steps (`elapsed_ms`).
 - `OPENASR_FIRERED_LLM_PROFILE`: `openasr_firered_llm_profile.adapter` (`ms`),
   not the backend announcement.
-- `OPENASR_XASR_PROFILE`: `openasr_xasr_profile.*` (`elapsed_ms`).
 - `OPENASR_QWEN_ENCODER_PROFILE` and `OPENASR_QWEN_DECODE_PROFILE`: encoder
   setup and compute, decode stages and token counters (microseconds converted to ms).
 

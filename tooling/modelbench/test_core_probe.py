@@ -68,7 +68,7 @@ sys.stdout.buffer.write(("__OASR_BENCH_ENTRY__ " + json.dumps({"schema_version":
 
     def test_profile_is_opt_in_even_with_inherited_diagnostics(self):
         timers = ('OPENASR_TIMING', 'OPENASR_QWEN_ENCODER_PROFILE', 'OPENASR_QWEN_DECODE_PROFILE',
-                  'OPENASR_COHERE_DEBUG_TIMINGS', 'OPENASR_FIRERED_LLM_PROFILE', 'OPENASR_XASR_PROFILE')
+                  'OPENASR_COHERE_DEBUG_TIMINGS', 'OPENASR_FIRERED_LLM_PROFILE')
         other = ('OPENASR_COHERE_DEBUG_TOKENS', 'OPENASR_COHERE_DEBUG_ENCODER',
                  'OPENASR_COHERE_DEBUG_ENCODER_BUILD', 'OPENASR_COHERE_DEBUG_CONV_DIMS',
                  'OPENASR_COHERE_DEBUG_BN_FOLD', 'OPENASR_QWEN_PREFILL_ALLOCATION_PROFILE',

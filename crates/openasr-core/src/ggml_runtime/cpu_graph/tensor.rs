@@ -477,7 +477,6 @@ impl<'a> GgmlCpuGraphBuilder<'a> {
                     "ggml_mean input" => "ggml_mean input must be f32",
                     "ggml_norm input" => "ggml_norm input must be f32",
                     "ggml_rms_norm input" => "ggml_rms_norm input must be f32",
-                    "ggml_softplus input" => "ggml_softplus input must be f32",
                     "ggml_exp input" => "ggml_exp input must be f32",
                     "ggml_silu input" => "ggml_silu input must be f32",
                     "ggml_repeat input" => "ggml_repeat input must be f32",

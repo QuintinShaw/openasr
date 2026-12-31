@@ -29,11 +29,6 @@ pub struct FileTaskFifo {
 }
 
 impl FileTaskFifo {
-    #[allow(dead_code)]
-    pub fn submit(&mut self, id: impl Into<String>) -> FileAdmit {
-        self.submit_occupied(id, false)
-    }
-
     pub fn submit_occupied(&mut self, id: impl Into<String>, occupied: bool) -> FileAdmit {
         let id = id.into();
         if !occupied && self.running.is_none() {
@@ -69,22 +64,12 @@ impl FileTaskFifo {
         self.running.as_deref()
     }
 
-    #[allow(dead_code)]
-    pub fn queued(&self) -> impl Iterator<Item = &str> {
-        self.queued.iter().map(String::as_str)
-    }
-
     pub fn is_queued(&self, id: &str) -> bool {
         self.queued.iter().any(|queued| queued == id)
     }
 
     pub fn is_idle(&self) -> bool {
         self.running.is_none() && self.queued.is_empty()
-    }
-
-    #[allow(dead_code)]
-    pub fn contains(&self, id: &str) -> bool {
-        self.running.as_deref() == Some(id) || self.is_queued(id)
     }
 
     pub fn promote_head_if_idle(&mut self) {
@@ -114,14 +99,6 @@ impl PendingIdleSwitch {
 
     pub fn admits_new_tasks(&self) -> bool {
         self.pending.is_none()
-    }
-
-    #[allow(dead_code)]
-    pub fn apply_if_idle(&mut self, busy: bool) -> Option<String> {
-        if busy {
-            return None;
-        }
-        self.pending.take()
     }
 }
 
@@ -163,11 +140,6 @@ impl OperatorRunLog {
         self.records.clear();
     }
 
-    #[allow(dead_code)]
-    pub fn len(&self) -> usize {
-        self.records.len()
-    }
-
     pub fn records(&self) -> &[OperatorRunRecord] {
         &self.records
     }
@@ -194,11 +166,6 @@ impl CapabilityRequestQueue {
             return None;
         }
         Some(self.pending.remove(0))
-    }
-
-    #[allow(dead_code)]
-    pub fn len(&self) -> usize {
-        self.pending.len()
     }
 
     pub fn pending(&self) -> &[CapabilityIntent] {
@@ -635,29 +602,22 @@ mod tests {
     #[test]
     fn file_fifo_runs_first_and_queues_the_rest() {
         let mut fifo = FileTaskFifo::default();
-        assert_eq!(fifo.submit("a"), FileAdmit::Running);
-        assert_eq!(fifo.submit("b"), FileAdmit::Queued);
-        assert_eq!(fifo.submit("c"), FileAdmit::Queued);
-        assert!(fifo.contains("c"));
-        assert_eq!(fifo.queued().collect::<Vec<_>>(), vec!["b", "c"]);
+        assert_eq!(fifo.submit_occupied("a", false), FileAdmit::Running);
+        assert_eq!(fifo.submit_occupied("b", false), FileAdmit::Queued);
+        assert_eq!(fifo.submit_occupied("c", false), FileAdmit::Queued);
+        assert!(fifo.is_queued("c"));
         assert!(fifo.cancel("b"));
         assert_eq!(fifo.finish("a").as_deref(), Some("c"));
         assert_eq!(fifo.running(), Some("c"));
     }
 
     #[test]
-    fn idle_switch_blocks_new_tasks_until_canceled_or_applied() {
+    fn idle_switch_blocks_new_tasks_until_canceled() {
         let mut idle = PendingIdleSwitch::default();
         idle.request("xasr-zh-en:fp16");
         assert!(!idle.admits_new_tasks());
-        assert!(idle.apply_if_idle(true).is_none());
+        assert_eq!(idle.pending(), Some("xasr-zh-en:fp16"));
         idle.cancel();
-        assert!(idle.admits_new_tasks());
-        idle.request("moss-transcribe-diarize:q8");
-        assert_eq!(
-            idle.apply_if_idle(false).as_deref(),
-            Some("moss-transcribe-diarize:q8")
-        );
         assert!(idle.admits_new_tasks());
     }
 
@@ -695,7 +655,7 @@ mod tests {
         log.record(record);
         assert_eq!(log.records().len(), 1);
         log.prune(started + OPERATOR_RUN_LOG_TTL);
-        assert_eq!(log.len(), 0);
+        assert!(log.records().is_empty());
         log.clear();
     }
 
@@ -713,7 +673,8 @@ mod tests {
         let first = queue.approve_next().unwrap();
         assert_eq!(first.device_id, "phone");
         assert_eq!(first.features, ["speakers"]);
-        assert_eq!(queue.len(), 1);
+        assert_eq!(queue.pending().len(), 1);
+        assert_eq!(queue.pending()[0].device_id, "laptop");
     }
 
     #[test]

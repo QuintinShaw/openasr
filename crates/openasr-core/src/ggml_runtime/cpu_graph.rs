@@ -169,11 +169,6 @@ pub(crate) use ops::{
     GgmlFlashAttentionPrecision, GgmlLstmGateOrder, GgmlMatmulPrecision, GgmlRopeExtParams,
 };
 pub(crate) use outputs::GgmlComputeOutput;
-#[expect(
-    unused_imports,
-    reason = "Preserve the crate-visible output types at the graph boundary"
-)]
-pub(crate) use outputs::{GgmlComputeRowsOutput, GgmlCpuGraphOutputSpec, GgmlCpuGraphOutputValue};
 use runner::{GgmlCpuStepBufferPool, GgmlSchedulerGraphLifetime};
 pub(crate) use runner::{
     GgmlGraphShapeKey, GgmlSameShapePersistentGraph, encoder_same_shape_reuse_is_enabled,
@@ -184,7 +179,6 @@ use scheduler::{
 pub(crate) use weights::{
     GgmlLoadedTensor, GgmlLoadedWeightBindingIdentity, GgmlLoadedWeightContext, GgmlStaticTensor,
     GgmlStaticTensorArena, GgmlStaticTensorArenaUsage, LoadedWeightOwnerCache,
-    ResidentDeviceCopyCapability, ResidentHostImportCapability,
 };
 #[cfg(test)]
 use weights::{
@@ -469,10 +463,6 @@ pub(crate) struct GgmlCpuGraphBuilder<'a> {
     frozen: bool,
     prepared_graph: Option<NonNull<c_void>>,
     side_effect_roots: Vec<NonNull<c_void>>,
-    /// Tensor identities explicitly marked with `set_output`. Readback only
-    /// accepts declarations from this set; ggml's raw tensor flag alone is not
-    /// enough because it cannot prove this builder owns the tensor.
-    declared_output_tensors: HashSet<usize>,
     /// A failed graph may already have committed `cpy`/`set_rows` nodes into
     /// resident model state. Never execute or upload through that graph again:
     /// its owner must drop it and rebuild a fresh session. Backend handles are

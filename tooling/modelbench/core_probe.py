@@ -16,7 +16,7 @@ FIELDS = ("elapsed_ms", "audio_seconds", "rtf", "peak_rss_bytes", "wer",
           "wer_errors", "wer_ref_words", "text_chars", "segment_count",
           "load_ms", "compute_ms")
 PROFILE_FLAGS = ('OPENASR_TIMING', 'OPENASR_QWEN_ENCODER_PROFILE', 'OPENASR_QWEN_DECODE_PROFILE',
-                 'OPENASR_COHERE_DEBUG_TIMINGS', 'OPENASR_FIRERED_LLM_PROFILE', 'OPENASR_XASR_PROFILE')
+                 'OPENASR_COHERE_DEBUG_TIMINGS', 'OPENASR_FIRERED_LLM_PROFILE')
 # Whisper's graph timer also logs token IDs. Seq2seq can write tokens to a separate file.
 BLOCKED_DIAGNOSTICS = (
     'OPENASR_COHERE_DEBUG_TOKENS', 'OPENASR_COHERE_DEBUG_ENCODER',

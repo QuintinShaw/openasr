@@ -19,12 +19,11 @@ use super::scheduler::{
 use super::{
     AllocationLifetime, Arc, BTreeMap, BackendFailureDisposition, BackendMemoryAbi,
     BackendMemoryAbiError, BackendReleaseProof, BackendTerminalIdentity, BackendTerminalOutcome,
-    BackendTerminalStatusClass, F32_WIDTH_BYTES, GgmlCpuGraphBuilder, GgmlCpuGraphError,
-    GgmlCpuTensor, HashSet, I32_WIDTH_BYTES, MemoryDomainKey, NativeBackendPrivateMemoryError,
-    NativeMemoryAdmissionError, NativeMemoryAdmissionPlan, NativeMemoryClaimSemantics,
-    NativeOwnerAttachedMemoryError, NativeQuotedBackendGroup, NativeRequestClass, NonNull,
-    Ordering, PhaseSet, Rc, SchedulerMemoryPlan, c_int, c_void, ffi,
-    ggml_graph_set_capture_allowed,
+    BackendTerminalStatusClass, GgmlCpuGraphBuilder, GgmlCpuGraphError, GgmlCpuTensor,
+    MemoryDomainKey, NativeBackendPrivateMemoryError, NativeMemoryAdmissionError,
+    NativeMemoryAdmissionPlan, NativeMemoryClaimSemantics, NativeOwnerAttachedMemoryError,
+    NativeQuotedBackendGroup, NativeRequestClass, NonNull, Ordering, PhaseSet, Rc,
+    SchedulerMemoryPlan, c_int, c_void, ffi, ggml_graph_set_capture_allowed,
 };
 
 impl<'a> GgmlCpuGraphBuilder<'a> {
@@ -917,58 +916,6 @@ impl<'a> GgmlCpuGraphBuilder<'a> {
         let allocator = allocate(graph, self.backend)?;
         self.graph_allocator = Some(allocator);
         self.frozen = true;
-        Ok(())
-    }
-
-    #[allow(dead_code)]
-    pub(super) fn validate_declared_output(
-        &self,
-        tensor: GgmlCpuTensor<'a>,
-        expected_type: i32,
-        expected_len: usize,
-        seen: &mut HashSet<usize>,
-    ) -> Result<(), GgmlCpuGraphError> {
-        if tensor.owner_context != Some(self.context) {
-            return Err(GgmlCpuGraphError::UnsupportedInputs {
-                reason: "output tensor does not belong to this graph builder context",
-            });
-        }
-        let address = tensor.raw.as_ptr() as usize;
-        if !self.declared_output_tensors.contains(&address) {
-            return Err(GgmlCpuGraphError::UnsupportedInputs {
-                reason: "output tensor was not marked with set_output",
-            });
-        }
-        if !seen.insert(address) {
-            return Err(GgmlCpuGraphError::UnsupportedInputs {
-                reason: "duplicate output tensor declaration",
-            });
-        }
-        self.ensure_tensor_type(tensor, expected_type, "declared graph output")?;
-        self.ensure_tensor_contiguous(tensor, "declared graph output")?;
-        let actual_len = self.tensor_nelements(tensor)?;
-        if actual_len != expected_len {
-            return Err(GgmlCpuGraphError::UnsupportedInputs {
-                reason: "declared graph output element count mismatch",
-            });
-        }
-        let element_width = if expected_type == ffi::GGML_TYPE_F32 {
-            F32_WIDTH_BYTES
-        } else {
-            I32_WIDTH_BYTES
-        };
-        let expected_nbytes = expected_len.checked_mul(element_width).ok_or(
-            GgmlCpuGraphError::UnsupportedInputs {
-                reason: "tensor byte width overflow",
-            },
-        )?;
-        let actual_nbytes = self.tensor_nbytes(tensor);
-        if actual_nbytes != expected_nbytes {
-            return Err(GgmlCpuGraphError::OutputByteSizeMismatch {
-                expected: expected_nbytes,
-                actual: actual_nbytes,
-            });
-        }
         Ok(())
     }
 

@@ -954,18 +954,11 @@ mod tests {
     }
 
     #[test]
-    fn materialized_outcomes_distinguish_metal_host_import_and_cpu_copy_lane() {
+    fn topology_selects_split_or_unified_components_for_placement() {
         use crate::device::execution_policy::{
             ExecutionCandidate, ExecutionDeviceSnapshot, ExecutionIntent, ExecutionPlacement,
         };
-        use crate::ggml_runtime::GgmlCpuGraphBackend;
-        use crate::ggml_runtime::{
-            GgmlBackendKind, ResidentDeviceCopyCapability, ResidentHostImportCapability,
-        };
-        use crate::models::native_execution_services::{
-            NativeExecutionServices, current_execution_lane_key,
-        };
-        use crate::models::resident_owner::{MaterializedResidentComponent, ResidentBinding};
+        use crate::ggml_runtime::GgmlBackendKind;
         use crate::{DeviceAddressability, ExecutionProvider, ResolvedExecutionRoute};
         use std::collections::BTreeMap;
 
@@ -1131,54 +1124,6 @@ mod tests {
                 ("unified-pool", ResidentLifetime::ExecutionScope, 1),
             ]
         );
-        let component = &topology.components()[0];
-        let identity = component
-            .preflight()
-            .runtime_source()
-            .strong_file_identity();
-        assert!(matches!(
-            MaterializedResidentComponent::from_host_import(
-                component,
-                ResidentHostImportCapability::for_test(
-                    crate::ggml_runtime::StrongFileIdentity::test_fixture(99),
-                ),
-            ),
-            Err(crate::models::resident_owner::ResidentKeyError::GenerationMismatch)
-        ));
-        let host = MaterializedResidentComponent::from_host_import(
-            component,
-            ResidentHostImportCapability::for_test(identity),
-        )
-        .expect("host import outcome");
-        let host_binding = ResidentBinding::from_materialized(
-            host,
-            NativeExecutionServices::for_local_process()
-                .expect("execution services")
-                .scope_id(),
-        )
-        .expect("host binding");
-        assert!(matches!(
-            host_binding,
-            ResidentBinding::HostImportedBinding { .. }
-        ));
-
-        let lane = current_execution_lane_key(GgmlCpuGraphBackend::Cpu);
-        let copied = MaterializedResidentComponent::from_device_copy(
-            component,
-            ResidentDeviceCopyCapability::for_test(lane.clone()),
-        )
-        .expect("device-copy outcome");
-        let copied_binding = ResidentBinding::from_materialized(
-            copied,
-            NativeExecutionServices::for_local_process()
-                .expect("execution services")
-                .scope_id(),
-        )
-        .expect("copied binding");
-        match copied_binding {
-            ResidentBinding::DeviceCopiedBinding { key } => assert_eq!(key.lane(), Some(&lane)),
-            ResidentBinding::HostImportedBinding { .. } => panic!("copy became host import"),
-        }
     }
 
     #[test]

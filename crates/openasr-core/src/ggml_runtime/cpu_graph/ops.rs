@@ -402,8 +402,6 @@ impl<'a> GgmlCpuGraphBuilder<'a> {
     ) -> Result<(), GgmlCpuGraphError> {
         self.ensure_can_extend_graph("ggml_set_output")?;
         self.preserve_output_storage(tensor);
-        self.declared_output_tensors
-            .insert(tensor.raw.as_ptr() as usize);
         Ok(())
     }
 
@@ -1365,17 +1363,6 @@ impl<'a> GgmlCpuGraphBuilder<'a> {
         self.ensure_tensor_type(input, ffi::GGML_TYPE_F32, "ggml_sigmoid input")?;
         let raw = unsafe { ffi::ggml_sigmoid(self.context.as_ptr(), input.raw.as_ptr()) };
         self.new_tensor_checked(raw, "ggml_sigmoid")
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn softplus(
-        &self,
-        input: GgmlCpuTensor<'a>,
-    ) -> Result<GgmlCpuTensor<'a>, GgmlCpuGraphError> {
-        self.ensure_can_extend_graph("ggml_softplus")?;
-        self.ensure_tensor_type(input, ffi::GGML_TYPE_F32, "ggml_softplus input")?;
-        let raw = unsafe { ffi::ggml_softplus(self.context.as_ptr(), input.raw.as_ptr()) };
-        self.new_tensor_checked(raw, "ggml_softplus")
     }
 
     pub(crate) fn swoosh(
