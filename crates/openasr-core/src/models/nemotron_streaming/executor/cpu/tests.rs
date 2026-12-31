@@ -218,7 +218,10 @@ fn sealed_sessions_reject_loose_and_replaced_files_and_isolate_cancellation() {
                 .unwrap()
                 .success()
         );
-        assert!(prepare_model(&current).unwrap().is_none());
+        assert_eq!(
+            prepare_model(&current).err().as_deref(),
+            Some("installed pack no longer matches its sealed generation")
+        );
     }
 }
 
