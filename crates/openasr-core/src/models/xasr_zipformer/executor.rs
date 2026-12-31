@@ -4,11 +4,15 @@
 #[cfg(test)]
 use std::path::Path;
 
-use crate::NativeAsrSession;
+use std::sync::Arc;
+
+#[cfg(test)]
 use crate::PhraseBiasConfig;
 use crate::api::backend::{Transcription, WordTimestamp};
-use crate::ggml_runtime::GgmlCpuGraphBackend;
-use crate::ggml_runtime::GgufRuntimeSourcePreflight;
+use crate::ggml_runtime::{
+    GgmlCpuGraphBackend, GgmlCpuGraphConfig, GgufRuntimeSourcePreflight,
+    ResolvedFamilyRuntimeInput, build_runtime_tensor_reader_from_preflight,
+};
 #[cfg(test)]
 use crate::ggml_runtime::{GgufMetadata, GgufTensorDataReader};
 use crate::models::frame_sync_streaming_driver::FrameSyncStreamingTranscriptDriver;
@@ -17,13 +21,19 @@ use crate::models::ggml_asr_executor::{
     GgmlAsrStreamingExecutor, GgmlAsrStreamingSessionRequest, GgmlAsrViewExecutor,
 };
 use crate::models::ggml_streaming_session::GgmlAsrStreamingTranscriptSession;
-use crate::models::native_execution_services::session::is_sealed_store_source;
+use crate::models::model_executor::{ModelExecutor, ModelSession, ModelStages, SourceBinding};
+use crate::models::native_execution_services::session::{
+    CpuSessionDemand, SessionError, SessionPoolLimits, SessionRequest,
+};
+use crate::models::system_memory_owner::SystemMemoryAllocationQuote;
+use crate::{NativeAsrSession, TranscriptionControl};
 
-use super::cpu_session::CpuSessions;
 use super::frontend::{XASR_FINAL_FLUSH_TAIL_PAD_SAMPLES, XASR_SAMPLE_RATE_HZ};
+use super::graph_config::{
+    xasr_zipformer_encoder_graph_config, xasr_zipformer_speculative_blank_batch,
+};
 use super::runtime::{
-    XasrRuntimeActorPool, XasrZipformerPreparedRuntime, checkout_prepared_runtime,
-    runtime_actor_pool,
+    XasrHeadPlan, XasrZipformerPreparedRuntime, xasr_runtime_system_memory_quote,
 };
 use super::streaming_decoder::XasrIncrementalDecoder;
 
@@ -93,39 +103,6 @@ pub(crate) fn transcribe_xasr_zipformer_pcm(
     )
 }
 
-fn transcribe_xasr_zipformer_pcm_cached(
-    runtime_pool: &XasrRuntimeActorPool,
-    samples: &[f32],
-    preflight: &GgufRuntimeSourcePreflight,
-    phrase_bias: Option<&PhraseBiasConfig>,
-    word_timestamps: bool,
-    backend: GgmlCpuGraphBackend,
-    execution_lane: &crate::models::native_execution_services::ExecutionLaneKey,
-    control: std::sync::Arc<crate::api::backend::TranscriptionControl>,
-    decode_work_progress: Option<crate::api::backend::WorkProgressObserver>,
-) -> Result<XasrZipformerTranscription, String> {
-    if phrase_bias.is_some() {
-        return Err("xasr-zipformer phrase bias is not supported".to_string());
-    }
-    let actor = checkout_prepared_runtime(runtime_pool, preflight, backend, execution_lane)?;
-    let samples = samples.to_vec();
-    actor
-        .call_mut(move |runtime| {
-            let result = runtime.transcribe(
-                &samples,
-                &|| control.is_canceled(),
-                decode_work_progress.as_ref(),
-            )?;
-            transcription_from_decode(
-                runtime,
-                result,
-                word_timestamps,
-                pcm_duration_seconds(&samples),
-            )
-        })
-        .map_err(|error| error.to_string())?
-}
-
 pub(super) fn pcm_duration_seconds(samples: &[f32]) -> f32 {
     samples.len() as f32 / 16_000.0_f32
 }
@@ -139,50 +116,161 @@ fn reject_xasr_phrase_bias(
     })
 }
 
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
+pub(super) enum XasrError {
+    #[error("{0}")]
+    Runtime(String),
+    #[error(transparent)]
+    Session(#[from] SessionError),
+}
+
+impl From<String> for XasrError {
+    fn from(reason: String) -> Self {
+        Self::Runtime(reason)
+    }
+}
+
+pub(super) struct XasrStages {
+    config: GgmlCpuGraphConfig,
+    head: XasrHeadPlan,
+}
+
+pub(super) type XasrRuntimeSession = ModelSession<XasrStages>;
+
+impl XasrStages {
+    fn new(resolved: ResolvedFamilyRuntimeInput) -> Self {
+        let backend = resolved.backend();
+        Self {
+            config: xasr_zipformer_encoder_graph_config(backend),
+            head: XasrHeadPlan::for_request(
+                backend,
+                xasr_zipformer_speculative_blank_batch(backend),
+            ),
+        }
+    }
+
+    fn cpu(&self, resolved: ResolvedFamilyRuntimeInput) -> Option<[GgmlCpuGraphConfig; 2]> {
+        SessionRequest::cpu_stages(
+            resolved.backend(),
+            self.config,
+            self.config,
+            resolved.reuse_mode(),
+        )
+    }
+}
+
+impl ModelStages for XasrStages {
+    type ModelData = SourceBinding;
+    type Encoder = XasrZipformerPreparedRuntime;
+    type Decoder = ();
+    type Error = XasrError;
+
+    fn max_sessions(&self) -> usize {
+        if self.config.backend == GgmlCpuGraphBackend::Cpu {
+            2
+        } else {
+            4
+        }
+    }
+
+    fn graph_variant(&self) -> u8 {
+        match self.head {
+            XasrHeadPlan::Host => 0,
+            XasrHeadPlan::Graph {
+                speculative_blank_batch,
+            } => 1 + u8::from(speculative_blank_batch),
+        }
+    }
+
+    fn load_model(proof: &GgufRuntimeSourcePreflight) -> Result<SourceBinding, XasrError> {
+        Ok(SourceBinding::load(proof, "xasr-model")?)
+    }
+
+    fn build_encoder(
+        &self,
+        proof: &GgufRuntimeSourcePreflight,
+    ) -> Result<Self::Encoder, XasrError> {
+        let reader = build_runtime_tensor_reader_from_preflight(proof)
+            .map_err(|e| XasrError::Runtime(e.to_string()))?;
+        Ok(
+            XasrZipformerPreparedRuntime::from_reader_metadata_with_graph_config(
+                &reader,
+                proof.metadata(),
+                self.config,
+                self.head,
+            )?,
+        )
+    }
+
+    fn encoder_quote(
+        &self,
+        proof: &GgufRuntimeSourcePreflight,
+    ) -> Result<SystemMemoryAllocationQuote, XasrError> {
+        xasr_runtime_system_memory_quote(
+            proof.metadata(),
+            proof.tensor_index(),
+            proof.runtime_source().content_id(),
+            self.head,
+        )
+        .map_err(|e| XasrError::Runtime(e.to_string()))
+    }
+
+    fn encoder_bytes(runtime: &Self::Encoder) -> Result<u64, String> {
+        Ok(runtime.retained_system_memory_bytes)
+    }
+
+    fn build_decoder(&self, _: &GgufRuntimeSourcePreflight) -> Result<(), XasrError> {
+        Ok(())
+    }
+
+    fn decoder_quote(
+        &self,
+        _: &GgufRuntimeSourcePreflight,
+    ) -> Result<SystemMemoryAllocationQuote, XasrError> {
+        SystemMemoryAllocationQuote::new("unit decoder", 0, 0)
+            .map_err(|e| XasrError::Runtime(e.to_string()))
+    }
+
+    fn decoder_bytes(_: &()) -> Result<u64, String> {
+        Ok(0)
+    }
+}
+
 pub(crate) struct XasrZipformerGgmlExecutor {
-    cpu_sessions: CpuSessions,
-    runtime_pool: XasrRuntimeActorPool,
-    // Legacy graph owners retain native file-backed tensor views even on GPU.
-    // A loose file may live for one request/stream, but never return idle.
-    transient_pool: XasrRuntimeActorPool,
+    executor: ModelExecutor<XasrStages>,
 }
 
 impl Default for XasrZipformerGgmlExecutor {
     fn default() -> Self {
+        let budget = crate::host::host_available_memory_bytes().unwrap_or(u64::MAX);
         Self {
-            cpu_sessions: CpuSessions::default(),
-            runtime_pool: runtime_actor_pool(true),
-            transient_pool: runtime_actor_pool(false),
+            executor: ModelExecutor::new(
+                "openasr-xasr-runtime-owner",
+                SessionPoolLimits::new(4, budget, 4),
+            ),
         }
     }
 }
 
 impl XasrZipformerGgmlExecutor {
     pub(crate) fn evict_prepared_runtime_content_id(&self, pack_content_id: &str) {
-        self.cpu_sessions.invalidate(Some(pack_content_id));
-        for pool in [&self.runtime_pool, &self.transient_pool] {
-            pool.evict_where(|(key, ..)| key.pack_content_id == pack_content_id);
-        }
+        self.executor.evict(pack_content_id);
     }
 
-    #[cfg(test)]
-    pub(super) fn cpu_sessions(&self) -> &CpuSessions {
-        &self.cpu_sessions
-    }
-
-    fn legacy_pool(&self, sealed: bool) -> &XasrRuntimeActorPool {
-        if sealed {
-            &self.runtime_pool
-        } else {
-            &self.transient_pool
-        }
-    }
-
-    fn clear_idle_state(&self) {
-        self.cpu_sessions.invalidate(None);
-        self.runtime_pool.clear();
-        self.transient_pool.clear();
+    pub(super) fn checkout_stream(
+        &self,
+        request: &GgmlAsrStreamingSessionRequest,
+    ) -> Result<XasrRuntimeSession, XasrError> {
+        let resolved = request.resolved_runtime;
+        let stages = XasrStages::new(resolved);
+        let cpu = stages.cpu(resolved);
+        self.executor.checkout(
+            &request.verified_pack,
+            resolved,
+            stages,
+            cpu,
+            Arc::new(TranscriptionControl::detached()),
+        )
     }
 }
 
@@ -226,41 +314,35 @@ impl GgmlAsrViewExecutor for XasrZipformerGgmlExecutor {
                 reason,
             )
         };
-        let preflight = request.runtime_source_preflight();
-        let execution_lane = request
-            .execution_context
-            .native_execution_lane()
-            .ok_or_else(|| {
-                fail("xasr request is missing its candidate-resolved execution lane".to_string())
-            })?;
-        let (sealed, ticket) = self
-            .cpu_sessions
-            .qualify(preflight.runtime_source())
-            .map_err(fail)?;
-        let output = if let Some(output) = self
-            .cpu_sessions
-            .transcribe(request, execution_lane, sealed, &ticket)
-            .map_err(fail)?
-        {
-            output
-        } else {
-            transcribe_xasr_zipformer_pcm_cached(
-                self.legacy_pool(sealed),
-                &request.prepared_audio.samples_f32,
-                preflight,
-                request.request_options.phrase_bias.as_ref(),
-                request.request_options.word_timestamps,
-                request.resolved_runtime.backend(),
-                execution_lane,
-                std::sync::Arc::clone(&request.execution_context.control),
-                request
-                    .execution_context
-                    .decode_work_progress_observer()
-                    .cloned(),
-            )
-            .map_err(fail)?
-        };
+        let resolved = request.resolved_runtime;
+        let stages = XasrStages::new(resolved);
+        let cpu = stages.cpu(resolved);
+        let demand = cpu.is_some().then(CpuSessionDemand::preparing);
+        let features =
+            XasrZipformerPreparedRuntime::prepare_features(&request.prepared_audio.samples_f32)
+                .map_err(fail)?;
         let duration = pcm_duration_seconds(&request.prepared_audio.samples_f32);
+        let control = Arc::clone(&request.execution_context.control);
+        let progress = request
+            .execution_context
+            .decode_work_progress_observer()
+            .cloned();
+        let timestamps = request.request_options.word_timestamps;
+        let session = self
+            .executor
+            .checkout_file(request, stages, cpu)
+            .map_err(|e| fail(e.to_string()))?;
+        drop(demand);
+        let output = session
+            .run_encoder(move |runtime, _| {
+                let result = runtime
+                    .transcribe_features(&features, &|| control.is_canceled(), progress.as_ref())
+                    .map_err(|e| XasrError::Runtime(e.to_string()))?;
+                Ok(transcription_from_decode(
+                    runtime, result, timestamps, duration,
+                )?)
+            })
+            .map_err(|e| fail(e.to_string()))?;
         Ok(GgmlAsrExecutionResult {
             transcription: Transcription::segment_if_nonempty(
                 output.text,
@@ -274,7 +356,7 @@ impl GgmlAsrViewExecutor for XasrZipformerGgmlExecutor {
     }
 
     fn unload_idle_state(&self) {
-        self.clear_idle_state();
+        self.executor.clear();
     }
 }
 
@@ -310,14 +392,9 @@ impl GgmlAsrStreamingExecutor for XasrZipformerGgmlExecutor {
             reject_xasr_phrase_bias(&request.selected_family)?;
         }
 
-        let preflight = request.runtime_source_preflight();
-        let runtime = checkout_prepared_runtime(
-            self.legacy_pool(is_sealed_store_source(preflight.runtime_source())),
-            preflight,
-            request.resolved_runtime.backend(),
-            &request.execution_lane,
-        )
-        .map_err(fail)?;
+        let runtime = self
+            .checkout_stream(request)
+            .map_err(|e| fail(e.to_string()))?;
         let session_suffix = &request.session_context.session_id.0;
         let decoder = XasrIncrementalDecoder::new(
             request,
@@ -342,7 +419,7 @@ impl GgmlAsrStreamingExecutor for XasrZipformerGgmlExecutor {
     }
 
     fn unload_idle_state(&self) {
-        self.clear_idle_state();
+        self.executor.clear();
     }
 }
 

@@ -292,10 +292,6 @@ const LEASE_CONSTRUCTION_INVENTORY: &[(&str, &str)] = &[
     ),
     ("models/system_memory_owner.rs", "try_allocate"),
     ("models/system_memory_owner.rs", "try_allocate_transaction"),
-    (
-        "models/xasr_zipformer/runtime.rs",
-        "try_allocate_transaction",
-    ),
 ];
 
 /// The dedicated-executor file names that mark a `models/<family>/` directory
@@ -465,7 +461,6 @@ fn resident_inventory_set() -> BTreeSet<(String, String, String)> {
             "models/whisper/ggml_executor.rs",
             "WhisperUnifiedRuntimePool",
         ),
-        ("models/xasr_zipformer/runtime.rs", "XasrRuntimeActorPool"),
     ] {
         inventory.insert((
             path.to_string(),

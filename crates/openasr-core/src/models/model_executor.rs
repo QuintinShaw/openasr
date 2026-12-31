@@ -9,8 +9,9 @@ use crate::ggml_runtime::{
 use crate::models::ggml_asr_executor::GgmlAsrExecutionViewRequest;
 use crate::models::native_execution_services::session::{
     CpuPermitScope, CpuSessionDemand, LoadedModel, SealedModelCache, SealedModelTicket, Session,
-    SessionError, SessionPool, SessionPoolLimits, SessionRequest, Stage, allocate_session,
-    installed_source_generation_matches, is_sealed_store_source,
+    SessionError, SessionPool, SessionPoolLimits, SessionRequest, Stage,
+    acquire_sealed_pack_weight_residency, allocate_session, installed_source_generation_matches,
+    is_sealed_store_source,
 };
 use crate::models::native_execution_services::{
     ExecutionLaneKey, current_execution_lane, current_execution_lane_key,
@@ -18,10 +19,12 @@ use crate::models::native_execution_services::{
 use crate::models::pack_verifier::VerifiedPack;
 use crate::models::prepared_runtime_cache::{
     HostNeutralPreparedRuntime, PreparedRuntimeCache, PreparedRuntimeHandle,
-    PreparedRuntimeQuoteContext,
+    PreparedRuntimeQuoteContext, SystemMemoryMaterialization,
 };
 use crate::models::runtime_cache_coordinator::PackContentKey;
-use crate::models::system_memory_owner::{SystemMemoryAllocationQuote, SystemMemoryOwner};
+use crate::models::system_memory_owner::{
+    SystemMemoryAllocationQuote, SystemMemoryOwner, SystemMemoryOwnerError,
+};
 use crate::{GgmlPackageFormat, StrongFileIdentity, TranscriptionControl};
 
 /// Family-specific graph construction. Native buffers are admitted by ggml;
@@ -42,6 +45,11 @@ pub(crate) trait ModelStages: Send + Sync + 'static {
     /// and such requests share a session instead of loading the weights twice.
     fn output_selector() -> Option<fn(&mut Self::Decoder, ResolvedFamilyRuntimeInput)> {
         None
+    }
+    /// Family-local graph layout not represented by the generic decode plan
+    /// (for example a trace-capable transducer joiner versus a host head).
+    fn graph_variant(&self) -> u8 {
+        0
     }
     fn load_model(proof: &GgufRuntimeSourcePreflight) -> Result<Self::ModelData, Self::Error>;
     fn build_encoder(
@@ -73,6 +81,7 @@ type StagesKey = (
     ExecutionLaneKey,
     StrongFileIdentity,
     GraphIdentity,
+    u8,
     bool,
 );
 
@@ -90,6 +99,49 @@ fn graph_identity(resolved: ResolvedFamilyRuntimeInput, selects_output: bool) ->
         resolved.reuse_mode(),
         (!selects_output).then_some(resolved),
     )
+}
+
+/// Immutable binding for a runtime whose parsed tensors live on its owner.
+/// Sealed pack residency remains charged even if its last graph is evicted.
+pub(crate) struct SourceBinding {
+    _residency: Option<crate::device::pack_weight_residency::PackWeightResidencyHandle>,
+}
+
+impl SourceBinding {
+    pub(crate) fn load(
+        proof: &GgufRuntimeSourcePreflight,
+        stage: &'static str,
+    ) -> Result<Self, String> {
+        let source = proof.runtime_source();
+        is_sealed_store_source(source)
+            .then(|| acquire_sealed_pack_weight_residency(source, stage))
+            .transpose()
+            .map(|_residency| Self { _residency })
+    }
+}
+
+impl HostNeutralPreparedRuntime for LoadedModel<SourceBinding> {
+    const RETAINS_SOURCE_MAPPING: bool = true;
+
+    fn system_memory_quote(
+        context: PreparedRuntimeQuoteContext<'_>,
+        id: &str,
+    ) -> Result<SystemMemoryAllocationQuote, SystemMemoryOwnerError> {
+        let bytes = Self::binding_bytes(context.metadata, context.tensor_index, id)
+            .map_err(|reason| SystemMemoryOwnerError::capacity_failure("model binding", reason))?;
+        SystemMemoryAllocationQuote::new(format!("model-binding:{id}"), bytes, bytes)
+    }
+}
+
+impl SystemMemoryMaterialization for LoadedModel<SourceBinding> {
+    fn retained_system_memory_bytes(&self) -> Result<u64, String> {
+        let p = &self.preflight;
+        Self::binding_bytes(
+            p.metadata(),
+            p.tensor_index(),
+            p.runtime_source().content_id(),
+        )
+    }
 }
 
 struct StageOwner<S: ModelStages> {
@@ -347,6 +399,7 @@ where
             current_execution_lane_key(resolved.backend()),
             source.strong_file_identity(),
             graph_identity(resolved, S::output_selector().is_some()),
+            stages.graph_variant(),
             release_before_decode,
         );
         // The split policy keeps neither graph beyond the view. It can load a

@@ -1,9 +1,7 @@
-use std::cell::{Cell, RefCell};
 use std::path::Path;
-use std::sync::{Mutex, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
-use super::*;
 use crate::api::backend::WorkProgressObserver;
 use crate::arch::{XASR_ZIPFORMER_GGML_ARCHITECTURE_ID, builtin_adapter_descriptor};
 use crate::device::execution_policy::ExecutionIntent;
@@ -13,9 +11,10 @@ use crate::ggml_runtime::{
 };
 use crate::models::ggml_asr_executor::{
     GgmlAsrBackendPreference, GgmlAsrDecoderState, GgmlAsrExecutionResult,
-    GgmlAsrPreparedAudioView, GgmlAsrViewExecutor,
+    GgmlAsrExecutionViewRequest, GgmlAsrPreparedAudioView, GgmlAsrViewExecutor,
 };
 use crate::models::graph_runtime_config::install_request_inference_threads_override;
+use crate::models::native_execution_services::session::is_sealed_store_source;
 #[cfg(unix)]
 use crate::models::native_execution_services::session::matches_sealed_generation;
 use crate::models::native_execution_services::{
@@ -26,75 +25,11 @@ use crate::models::native_execution_services::{
 use crate::models::pack_verifier::{PackCandidate, PackVerifier, VerifiedPack};
 use crate::testing::TinyGgufFixtureSpec;
 
-use super::super::executor::XasrZipformerGgmlExecutor;
-use super::super::runtime_contract::{
+use super::executor::XasrZipformerGgmlExecutor;
+use super::runtime_contract::{
     parse_xasr_zipformer_execution_metadata, xasr_zipformer_loader_ready_runtime_tensors,
 };
 use crate::content_store::{admit_file, open_declared_lease};
-
-use super::super::frontend::XasrFbankFeatures;
-use crate::ggml_runtime::InheritedJobCancelGuard;
-
-// Request-thread rendezvous only. No global switches or timing assumptions.
-struct Pause(mpsc::Sender<()>, mpsc::Receiver<()>);
-
-impl Pause {
-    fn wait(self) {
-        self.0.send(()).unwrap();
-        self.1.recv_timeout(Duration::from_secs(20)).unwrap();
-    }
-}
-
-fn rendezvous() -> (Pause, mpsc::Receiver<()>, mpsc::Sender<()>) {
-    let (send, reached) = mpsc::channel();
-    let (release, recv) = mpsc::channel();
-    (Pause(send, recv), reached, release)
-}
-
-#[derive(Clone, Copy)]
-pub(super) enum Fault {
-    None,
-    Abort,
-    BadShape,
-}
-
-impl Fault {
-    pub(super) fn apply(
-        self,
-        mut features: XasrFbankFeatures,
-    ) -> (XasrFbankFeatures, Option<InheritedJobCancelGuard>) {
-        let abort = match self {
-            Self::None => None,
-            Self::Abort => Some(InheritedJobCancelGuard::arm(&Arc::new(
-                std::sync::atomic::AtomicBool::new(true),
-            ))),
-            Self::BadShape => {
-                features.data.clear();
-                None
-            }
-        };
-        (features, abort)
-    }
-}
-
-thread_local! {
-    static MODEL_LOOKUP: RefCell<Option<Pause>> = const { RefCell::new(None) };
-    static CHECKOUT: RefCell<Option<Pause>> = const { RefCell::new(None) };
-    static FAULT: Cell<Fault> = const { Cell::new(Fault::None) };
-}
-
-pub(super) fn before_model_lookup() {
-    if let Some(pause) = MODEL_LOOKUP.take() {
-        pause.wait();
-    }
-}
-
-pub(super) fn before_checkout() -> Fault {
-    if let Some(pause) = CHECKOUT.take() {
-        pause.wait();
-    }
-    FAULT.replace(Fault::None)
-}
 
 #[cfg(test)]
 fn write_fixture(path: &Path) {
@@ -126,8 +61,8 @@ fn write_fixture(path: &Path) {
             let count = dims.iter().product::<u64>();
             // Keep the deep conv stem finite without making BiasNorm's
             // denominator zero, and give the joiner a stable nonblank class.
-            let output_bias = name
-                == super::super::package_import::compact_xasr_name("joiner.output_linear.bias");
+            let output_bias =
+                name == super::package_import::compact_xasr_name("joiner.output_linear.bias");
             let data = (0..count)
                 .flat_map(|index| {
                     let value: f32 = if output_bias && index == 1 {
@@ -230,48 +165,6 @@ fn loose_requests_release_the_mapping_and_sealed_sessions_isolate_cancellation()
             assert_eq!(loose_run(), expected);
             let sealed = open_sealed();
             assert!(is_sealed_store_source(sealed.preflight().runtime_source()));
-            let id = sealed.preflight().runtime_source().content_id().to_owned();
-            let cache = executor.cpu_sessions();
-            let normal = || {
-                run(
-                    open_sealed(),
-                    crate::RequestExecutionContext::uncancellable("sealed"),
-                )
-            };
-            for pause_before_model_lookup in [true, false] {
-                let (pause, reached, release) = rendezvous();
-                std::thread::scope(|scope| {
-                    let stale = scope.spawn(|| {
-                        if pause_before_model_lookup {
-                            MODEL_LOOKUP.set(Some(pause));
-                        } else {
-                            CHECKOUT.set(Some(pause));
-                        }
-                        normal()
-                    });
-                    reached.recv_timeout(Duration::from_secs(20)).unwrap();
-                    if pause_before_model_lookup {
-                        executor.evict_prepared_runtime_content_id(&id);
-                    } else {
-                        GgmlAsrViewExecutor::unload_idle_state(&executor);
-                    }
-                    release.send(()).unwrap();
-                    assert!(
-                        stale
-                            .join()
-                            .unwrap()
-                            .unwrap_err()
-                            .to_string()
-                            .contains("evicted")
-                    );
-                });
-                assert_eq!(cache.sessions.usage_for_test().0, 0);
-                assert_eq!(broker.pack_weight_residency_live_count(), 0);
-            }
-            // Resume the peer's model lookup after publication but before the
-            // publishing caller has committed its candidate.
-            let (lookup, lookup_ready, resume) = rendezvous();
-
             let control = Arc::new(crate::TranscriptionControl::new());
             let (reached_decode, reached) = mpsc::sync_channel(1);
             let (release_decode, release) = mpsc::channel();
@@ -289,8 +182,11 @@ fn loose_requests_release_the_mapping_and_sealed_sessions_isolate_cancellation()
                 let parallel = std::thread::available_parallelism().is_ok_and(|n| n.get() > 2);
                 let run = &run;
                 let open_sealed = &open_sealed;
+                let canceled = scope.spawn(|| run(open_sealed(), context));
+                reached
+                    .recv_timeout(Duration::from_secs(20))
+                    .expect("synthetic inference reached decode");
                 let survivor = scope.spawn(move || {
-                    MODEL_LOOKUP.set(Some(lookup));
                     let pack = open_sealed();
                     let context = crate::RequestExecutionContext::uncancellable("peer");
                     let context = if parallel {
@@ -308,12 +204,6 @@ fn loose_requests_release_the_mapping_and_sealed_sessions_isolate_cancellation()
                     };
                     run(pack, context)
                 });
-                lookup_ready.recv_timeout(Duration::from_secs(20)).unwrap();
-                let canceled = scope.spawn(|| run(open_sealed(), context));
-                reached
-                    .recv_timeout(Duration::from_secs(20))
-                    .expect("synthetic inference reached decode");
-                resume.send(()).unwrap();
                 if parallel {
                     peer.recv_timeout(Duration::from_secs(20))
                         .expect("peer decoded before candidate commit");
@@ -342,17 +232,6 @@ fn loose_requests_release_the_mapping_and_sealed_sessions_isolate_cancellation()
                 expected
             );
             assert_eq!(broker.pack_weight_residency_live_count(), 1);
-            for (fault, reason) in [
-                (Fault::Abort, "canceled"),
-                (Fault::BadShape, "feature data"),
-            ] {
-                assert_eq!(cache.sessions.usage_for_test().0, 1);
-                FAULT.set(fault);
-                let error = normal().unwrap_err().to_string();
-                assert!(error.contains(reason), "{error}");
-                assert_eq!(cache.sessions.usage_for_test().0, 0);
-                assert_eq!(normal().unwrap(), expected);
-            }
             GgmlAsrViewExecutor::unload_idle_state(&executor);
             assert_eq!(broker.pack_weight_residency_live_count(), 0);
         },

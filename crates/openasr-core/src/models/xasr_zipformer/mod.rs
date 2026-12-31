@@ -1,7 +1,8 @@
 //! X-ASR Zipformer encoder and RNN-T decoder.
 #![allow(dead_code)]
 
-pub(crate) mod cpu_session;
+#[cfg(test)]
+mod cpu_session_tests;
 mod decoder;
 pub(crate) mod device_head_graph;
 pub(crate) mod encoder_graph;
