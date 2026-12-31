@@ -986,6 +986,16 @@ impl GgmlAsrExecutionViewRequest<'_> {
         self.verified_pack.preflight()
     }
 
+    /// Expose the graph capability without handing the cache's lane key to a family.
+    pub(crate) fn has_proven_discrete_gpu_owner(&self) -> bool {
+        crate::ggml_runtime::exact_discrete_gpu_unified_owner_is_proven(
+            self.execution_context
+                .native_execution_lane()
+                .map(|lane| lane.request_backend_preference())
+                .as_ref(),
+        )
+    }
+
     pub(crate) fn executor_error<E: ToString>(
         &self,
         executor_id: &'static str,

@@ -365,13 +365,7 @@ impl CohereTranscribeGgmlExecutor {
         let resolved = request.resolved_runtime;
         let backend = resolved.backend();
         let direct_pack = resolved.reuse_mode() == GgmlDecodeReuseMode::ReusableGraph
-            && crate::ggml_runtime::exact_discrete_gpu_unified_owner_is_proven(
-                request
-                    .execution_context
-                    .native_execution_lane()
-                    .map(|lane| lane.request_backend_preference())
-                    .as_ref(),
-            );
+            && request.has_proven_discrete_gpu_owner();
         let output = if direct_pack && !streaming {
             device_greedy_step_output_mode_for_resolved_runtime(resolved)
         } else {

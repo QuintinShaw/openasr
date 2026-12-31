@@ -270,13 +270,7 @@ impl FireRedAedGgmlExecutor {
             decoder_config,
             resolved.reuse_mode(),
         );
-        let discrete_device = crate::ggml_runtime::exact_discrete_gpu_unified_owner_is_proven(
-            request
-                .execution_context
-                .native_execution_lane()
-                .map(|lane| lane.request_backend_preference())
-                .as_ref(),
-        );
+        let discrete_device = request.has_proven_discrete_gpu_owner();
         let stages = FireRedStages {
             metadata,
             decoder_state,
