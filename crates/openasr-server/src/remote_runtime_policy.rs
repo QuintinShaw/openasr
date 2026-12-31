@@ -605,10 +605,12 @@ mod tests {
         assert_eq!(fifo.submit_occupied("a", false), FileAdmit::Running);
         assert_eq!(fifo.submit_occupied("b", false), FileAdmit::Queued);
         assert_eq!(fifo.submit_occupied("c", false), FileAdmit::Queued);
-        assert!(fifo.is_queued("c"));
+        assert_eq!(fifo.submit_occupied("d", false), FileAdmit::Queued);
         assert!(fifo.cancel("b"));
+        assert!(!fifo.is_queued("b"));
         assert_eq!(fifo.finish("a").as_deref(), Some("c"));
-        assert_eq!(fifo.running(), Some("c"));
+        assert_eq!(fifo.finish("c").as_deref(), Some("d"));
+        assert_eq!(fifo.running(), Some("d"));
     }
 
     #[test]

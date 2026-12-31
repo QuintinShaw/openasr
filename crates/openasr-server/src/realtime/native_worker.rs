@@ -1197,6 +1197,10 @@ pub(crate) async fn wait_while_native_warmup_in_flight(runtime: &ServerRuntime) 
     while (runtime.model_pack_path.boot_attestation_pending() || native_warmup_in_flight())
         && started.elapsed() < Duration::from_secs(60)
     {
+        #[cfg(test)]
+        if let Some(probe) = &runtime.model_pack_path.admission_probe {
+            probe.waiting.notify_one();
+        }
         let _ = tokio::time::timeout(Duration::from_millis(50), notify.notified()).await;
     }
 }
@@ -1209,6 +1213,10 @@ pub(crate) fn wait_while_native_warmup_in_flight_blocking(runtime: &ServerRuntim
     while (runtime.model_pack_path.boot_attestation_pending() || native_warmup_in_flight())
         && started.elapsed() < Duration::from_secs(60)
     {
+        #[cfg(test)]
+        if let Some(probe) = &runtime.model_pack_path.admission_probe {
+            probe.waiting.notify_one();
+        }
         std::thread::sleep(Duration::from_millis(50));
     }
 }

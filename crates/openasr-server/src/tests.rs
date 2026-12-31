@@ -4534,64 +4534,155 @@ async fn issue_376_idle_unload_keeps_served_identity_on_models_default_and_realt
     issue_376_realtime_handshake_accepts(&runtime, "moonshine-tiny");
 }
 
-#[test]
-fn issue_376_session_start_and_transcription_admit_from_served_snapshot() {
-    let start = include_str!("realtime/ws_session.rs")
-        .split("pub(crate) async fn start_native_streaming_session")
-        .nth(1)
-        .expect("start_native_streaming_session")
-        .split("\n    pub(crate)")
-        .next()
-        .expect("start_native_streaming_session body");
-    assert!(
-        start.contains("resolve_served_native_pack()"),
-        "session.start must admit the currently resolvable served pack: {start}"
-    );
-    assert!(
-        !start.contains("current_snapshot()"),
-        "session.start must not fall back to current_snapshot: {start}"
-    );
+// Observe the real wait loop and successful permit acquisition, not the later
+// inference result: the tiny fixtures prove identity but do not ship weights.
+#[derive(Default)]
+pub(super) struct AdmissionProbe {
+    pub(super) waiting: tokio::sync::Notify,
+    admitted: Mutex<Vec<(NativeAdmissionKind, ActiveRuntimeSnapshot)>>,
+}
 
-    let native_arm = include_str!("routes/transcription.rs")
-        .split("pub(crate) async fn transcribe_with_runtime")
-        .nth(1)
-        .expect("transcribe_with_runtime")
-        .split("BackendKind::Native =>")
-        .nth(1)
-        .expect("native transcription arm");
-    assert!(
-        native_arm.contains("resolve_served_native_pack()"),
-        "native transcription must admit the currently resolvable served pack: {native_arm}"
-    );
-    assert!(
-        native_arm
-            .find("wait_while_native_warmup_in_flight_blocking")
-            .unwrap()
-            < native_arm.find("resolve_served_native_pack()").unwrap(),
-        "file requests must wait for boot publication before capturing a snapshot"
-    );
-    assert!(
-        start.find("wait_while_native_warmup_in_flight").unwrap()
-            < start.find("resolve_served_native_pack()").unwrap(),
-        "streaming requests must wait for boot publication before capturing a snapshot"
-    );
+impl AdmissionProbe {
+    pub(super) fn record(&self, kind: NativeAdmissionKind, snapshot: &ActiveRuntimeSnapshot) {
+        self.admitted.lock().unwrap().push((kind, snapshot.clone()));
+    }
+}
 
-    let served = include_str!("lib.rs")
-        .split("pub(crate) fn served_snapshot")
-        .nth(1)
-        .expect("served_snapshot")
-        .split("fn snapshot_is_current")
-        .next()
-        .expect("served_snapshot body");
-    assert_eq!(
-        served.matches("lock_read()").count(),
-        1,
-        "served_snapshot must observe active and requested under one lock: {served}"
-    );
-    assert!(
-        !served.contains("current_snapshot()"),
-        "served_snapshot must not re-enter current_snapshot across a second lock: {served}"
-    );
+#[derive(Debug, Clone, Copy)]
+enum BootChange {
+    Requested,
+    Switch,
+    Delete,
+}
+
+#[tokio::test]
+async fn issue_376_http_admission_after_boot() {
+    check_boot_admission(NativeAdmissionKind::File).await;
+}
+
+#[tokio::test]
+async fn issue_376_websocket_admission_after_boot() {
+    check_boot_admission(NativeAdmissionKind::Realtime).await;
+}
+
+async fn check_boot_admission(kind: NativeAdmissionKind) {
+    let _device = OpenasrDeviceEnvGuard::unset();
+    let _lock = idle_activity::native_unload_generation_test_lock().await;
+    for change in [
+        BootChange::Requested,
+        BootChange::Switch,
+        BootChange::Delete,
+    ] {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            check_boot_change(kind, change),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("{kind:?} {change:?} timed out"));
+    }
+}
+
+async fn check_boot_change(kind: NativeAdmissionKind, change: BootChange) {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let mut config = openasr_core::load_config_document(home).unwrap();
+    config.preferences.execution_target = ExecutionTarget::Cpu;
+    openasr_core::save_config_document(home, &config).unwrap();
+    let pack = write_valid_installed_pack_for_test(home, "whisper-tiny", "q8_0", "q8");
+    let initial = match change {
+        BootChange::Switch => {
+            write_valid_installed_pack_for_test(home, "whisper-base", "q8_0", "q8").path
+        }
+        _ => pack.path.clone(),
+    };
+    let mut runtime = rt377_native_runtime(initial);
+    let probe = Arc::new(AdmissionProbe::default());
+    runtime.model_pack_path.admission_probe = Some(probe.clone());
+    let boot = runtime.model_pack_path.begin_boot_attestation();
+    let app = rt377_app(runtime.clone(), home);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let request = async {
+        match kind {
+            NativeAdmissionKind::File => {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let mut socket = TcpStream::connect(addr).await.unwrap();
+                let (content_type, body) = native_multipart(
+                    "whisper-tiny",
+                    None,
+                    include_bytes!("../../../fixtures/jfk.wav"),
+                );
+                let headers = format!(
+                    "POST /v1/audio/transcriptions HTTP/1.1\r\nHost: {addr}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                socket.write_all(headers.as_bytes()).await.unwrap();
+                socket.write_all(&body).await.unwrap();
+                let mut response = String::new();
+                socket.read_to_string(&mut response).await.unwrap();
+                response
+            }
+            NativeAdmissionKind::Realtime => {
+                let (mut socket, _) =
+                    tokio_tungstenite::connect_async(format!("ws://{addr}/v1/audio/realtime"))
+                        .await
+                        .unwrap();
+                let capabilities = socket.next().await.unwrap().unwrap();
+                assert_eq!(
+                    serde_json::from_str::<serde_json::Value>(capabilities.to_text().unwrap())
+                        .unwrap()["type"],
+                    "session.capabilities"
+                );
+                socket
+                    .send(WsMessage::Text(
+                        r#"{"type":"session.start","session":{"model":"whisper-tiny"}}"#.into(),
+                    ))
+                    .await
+                    .unwrap();
+                socket
+                    .next()
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .into_text()
+                    .unwrap()
+                    .to_string()
+            }
+        }
+    };
+    tokio::pin!(request);
+    tokio::select! {
+        _ = probe.waiting.notified() => (),
+        response = &mut request => panic!("{kind:?} completed before boot publication: {response}"),
+    }
+    assert!(probe.admitted.lock().unwrap().is_empty());
+    match change {
+        BootChange::Requested => assert!(runtime.model_pack_path.current_snapshot().is_none()),
+        BootChange::Switch => runtime
+            .rebind_native_model_pack(Some(pack.path.clone()))
+            .unwrap(),
+        BootChange::Delete => fs::remove_file(&pack.path).unwrap(),
+    }
+    drop(boot);
+    let response = request.await;
+    server.abort();
+    let admitted = probe.admitted.lock().unwrap();
+    if matches!(change, BootChange::Delete) {
+        assert!(admitted.is_empty());
+        match kind {
+            NativeAdmissionKind::File => assert!(response.starts_with("HTTP/1.1 4"), "{response}"),
+            NativeAdmissionKind::Realtime => assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&response).unwrap()["code"],
+                "startup_config_error",
+                "{response}"
+            ),
+        }
+    } else {
+        let snapshot = runtime.model_pack_path.served_snapshot().unwrap();
+        assert_eq!(snapshot.path(), pack.path);
+        assert_eq!(&*admitted, &[(kind, snapshot)], "{change:?}: {response}");
+    }
 }
 
 fn rt377_native_runtime(pack_path: PathBuf) -> ServerRuntime {
@@ -4616,9 +4707,22 @@ fn rt377_app(runtime: ServerRuntime, home: &std::path::Path) -> axum::Router {
 }
 
 fn rt377_native_multipart(model: &str, transcription_id: Option<&str>) -> (String, Vec<u8>) {
+    native_multipart(model, transcription_id, b"not a real wav")
+}
+
+fn native_multipart(
+    model: &str,
+    transcription_id: Option<&str>,
+    audio: &[u8],
+) -> (String, Vec<u8>) {
     let boundary = "openasr-rt377-boundary";
+    let body = format!(
+        "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"sample.wav\"\r\nContent-Type: audio/wav\r\n\r\n"
+    );
+    let mut bytes = body.into_bytes();
+    bytes.extend_from_slice(audio);
     let mut body = format!(
-        "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"sample.wav\"\r\nContent-Type: audio/wav\r\n\r\nnot a real wav\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n{model}\r\n"
+        "\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n{model}\r\n"
     );
     if let Some(id) = transcription_id {
         body.push_str(&format!(
@@ -4626,10 +4730,8 @@ fn rt377_native_multipart(model: &str, transcription_id: Option<&str>) -> (Strin
         ));
     }
     body.push_str(&format!("--{boundary}--\r\n"));
-    (
-        format!("multipart/form-data; boundary={boundary}"),
-        body.into_bytes(),
-    )
+    bytes.extend_from_slice(body.as_bytes());
+    (format!("multipart/form-data; boundary={boundary}"), bytes)
 }
 
 async fn rt377_post(

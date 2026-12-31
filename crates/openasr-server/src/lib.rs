@@ -1426,6 +1426,8 @@ pub struct ActiveRuntimeSlot {
     activation_materialization_gate: Arc<std::sync::Mutex<Option<ActivationMaterializationGate>>>,
     #[cfg(test)]
     forbid_served_pack_resolution: Arc<AtomicBool>,
+    #[cfg(test)]
+    admission_probe: Option<Arc<tests::AdmissionProbe>>,
     /// Set when boot warmup could not attest the launch pack. `/health`
     /// surfaces this as `status != "ok"` so a swallowed log is not the only
     /// signal (`openasr serve --model` with no durable V2 used to do that).
@@ -1639,6 +1641,8 @@ impl ActiveRuntimeSlot {
             activation_materialization_gate: Arc::default(),
             #[cfg(test)]
             forbid_served_pack_resolution: Arc::default(),
+            #[cfg(test)]
+            admission_probe: None,
             launch_attestation_failed: Arc::new(AtomicBool::new(false)),
             pending_boot_attestations: Arc::new(AtomicU64::new(0)),
             health_recheck: Arc::default(),
@@ -1978,6 +1982,10 @@ impl ServerRuntime {
             kind,
             admitted_file_id,
         )?;
+        #[cfg(test)]
+        if let Some(probe) = &self.model_pack_path.admission_probe {
+            probe.record(kind, snapshot);
+        }
         Ok(AdmittedNativeExecution { permit, activity })
     }
 
