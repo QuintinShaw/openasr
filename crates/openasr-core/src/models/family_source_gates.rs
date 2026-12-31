@@ -1114,7 +1114,6 @@ fn resident_model_actor_keys_exclude_request_capacity() {
     let root = models_root();
     for (relative, alias) in [
         ("model_executor.rs", "StagesKey"),
-        ("mimo_asr/executor.rs", "MimoAsrPreparedRuntimeCacheKey"),
         (
             "moss_transcribe_diarize/executor.rs",
             "MossTdDecoderRuntimeCacheKey",

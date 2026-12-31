@@ -278,7 +278,6 @@ const LEASE_CONSTRUCTION_INVENTORY: &[(&str, &str)] = &[
         "models/granite_speech/executor.rs",
         "try_allocate_transaction",
     ),
-    ("models/mimo_asr/executor.rs", "try_allocate_transaction"),
     (
         "models/moss_transcribe_diarize/executor.rs",
         "try_allocate_transaction",
@@ -461,7 +460,6 @@ fn resident_inventory_set() -> BTreeSet<(String, String, String)> {
             "models/granite_speech/executor.rs",
             "GraniteSpeechPreparedRuntimePool",
         ),
-        ("models/mimo_asr/executor.rs", "MimoAsrPreparedRuntimePool"),
         (
             "models/moss_transcribe_diarize/executor.rs",
             "MossTdDecoderRuntimePool",
