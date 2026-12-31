@@ -279,10 +279,6 @@ const LEASE_CONSTRUCTION_INVENTORY: &[(&str, &str)] = &[
         "try_allocate_transaction",
     ),
     (
-        "models/moss_transcribe_diarize/executor.rs",
-        "try_allocate_transaction",
-    ),
-    (
         "models/nemotron_streaming/executor.rs",
         "try_allocate_transaction",
     ),
@@ -459,18 +455,6 @@ fn resident_inventory_set() -> BTreeSet<(String, String, String)> {
         (
             "models/granite_speech/executor.rs",
             "GraniteSpeechPreparedRuntimePool",
-        ),
-        (
-            "models/moss_transcribe_diarize/executor.rs",
-            "MossTdDecoderRuntimePool",
-        ),
-        (
-            "models/moss_transcribe_diarize/executor.rs",
-            "MossTdEncoderRuntimePool",
-        ),
-        (
-            "models/moss_transcribe_diarize/executor.rs",
-            "MossTdUnifiedRuntimePool",
         ),
         (
             "models/nemotron_streaming/executor.rs",

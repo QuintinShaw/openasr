@@ -66,7 +66,6 @@ pub(super) struct ProductionSyntax {
     descriptor_updates: BTreeSet<String>,
     block_stack_none: bool,
     creates_request_output_pack: bool,
-    borrowed_field_calls: BTreeSet<(String, String, String)>,
 }
 
 impl ProductionSyntax {
@@ -87,14 +86,6 @@ impl ProductionSyntax {
 
     pub(super) fn has_unsafe_impl_for(&self, trait_name: &str) -> bool {
         self.unsafe_impl_traits.contains(trait_name)
-    }
-
-    fn calls_with_borrowed_field(&self, function: &str, receiver: &str, field: &str) -> bool {
-        self.borrowed_field_calls.contains(&(
-            function.to_string(),
-            receiver.to_string(),
-            field.to_string(),
-        ))
     }
 
     fn file_architecture_overrides(&self) -> BTreeSet<&str> {
@@ -188,28 +179,6 @@ impl<'ast> Visit<'ast> for ProductionSyntax {
             && let Some(last) = function.path.segments.last()
         {
             self.calls.insert(last.ident.to_string());
-            for argument in &node.args {
-                let Expr::Reference(reference) = argument else {
-                    continue;
-                };
-                let Expr::Field(field) = reference.expr.as_ref() else {
-                    continue;
-                };
-                let Expr::Path(receiver) = field.base.as_ref() else {
-                    continue;
-                };
-                let Some(receiver) = receiver.path.get_ident() else {
-                    continue;
-                };
-                let Member::Named(field) = &field.member else {
-                    continue;
-                };
-                self.borrowed_field_calls.insert((
-                    last.ident.to_string(),
-                    receiver.to_string(),
-                    field.to_string(),
-                ));
-            }
             if last.ident == "create"
                 && function
                     .path
@@ -950,8 +919,8 @@ fn qwen_shaped_families_quote_only_through_the_bound_decoder_contract() {
             "quoted_qwen_decoder_system_memory_bytes",
         ),
         (
-            "moss_transcribe_diarize/prepared_runtime.rs",
-            "add_qwen_decoder_prepared_runtime_quote",
+            "moss_transcribe_diarize/executor.rs",
+            "quoted_qwen_decoder_system_memory_bytes",
         ),
     ] {
         let path = root.join(relative);
@@ -1016,7 +985,7 @@ fn qwen_shaped_family_constructors_keep_the_bound_plan_tail_compile_chain() {
         );
     }
 
-    let moss_prepare = "moss_transcribe_diarize/prepared_runtime.rs";
+    let moss_prepare = "moss_transcribe_diarize/executor.rs";
     let syntax = ProductionSyntax::collect(&root.join(moss_prepare));
     for required in [
         "moss_td_qwen_decoder_contract",
@@ -1039,19 +1008,9 @@ fn qwen_shaped_family_constructors_keep_the_bound_plan_tail_compile_chain() {
         "{moss_compile} must materialize the prepared decoder through the shared compile seam"
     );
     assert!(
-        moss_compile_syntax.references_identifier("QwenWholeDecoderPlan")
-            && moss_compile_syntax.calls_or_invokes_method("layer_count"),
-        "{moss_compile} must derive actor graph-handle quotes from the prepared decoder plan"
-    );
-
-    let moss_actor = "moss_transcribe_diarize/executor.rs";
-    assert!(
-        ProductionSyntax::collect(&root.join(moss_actor)).calls_with_borrowed_field(
-            "quoted_resident_system_memory_bytes",
-            "prepared",
-            "decoder_plan",
-        ),
-        "{moss_actor} must pass the prepared decoder plan into the actor memory quote"
+        syntax.calls_or_invokes_method("quoted_qwen_decoder_system_memory_bytes")
+            && moss_compile_syntax.references_identifier("QwenWholeDecoderPlan"),
+        "MOSS must admit the decoder through the shared Qwen contract and compile its prepared plan"
     );
 }
 
@@ -1114,10 +1073,6 @@ fn resident_model_actor_keys_exclude_request_capacity() {
     let root = models_root();
     for (relative, alias) in [
         ("model_executor.rs", "StagesKey"),
-        (
-            "moss_transcribe_diarize/executor.rs",
-            "MossTdDecoderRuntimeCacheKey",
-        ),
         (
             "granite_speech/executor.rs",
             "GraniteSpeechPreparedRuntimeCacheKey",

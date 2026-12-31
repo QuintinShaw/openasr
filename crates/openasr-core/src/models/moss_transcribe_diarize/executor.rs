@@ -1,34 +1,27 @@
-//! moss-transcribe-diarize dedicated executor: chunked Whisper-Medium encoder
-//! (30s windows) -> valid-prefix trim + [`adaptor_graph`] per chunk ->
-//! concatenate final adaptor rows. Accelerated lanes fuse trim, 4x merge, and
-//! VQAdaptor into the encoder ggml graph; CPU keeps the original scalar adaptor
-//! as its exact numerical oracle. Per-chunk adaptor execution is equivalent to
-//! adapting the concatenated sequence because every kept chunk length is a
-//! multiple of the merge size. The result feeds the ChatML+audio-span
-//! prompt ([`decode_prompt`] + [`prompt_embedding`]'s sparse splice, since
-//! digit time-anchor tokens interrupt the `<|audio_pad|>` run) -> Qwen3-0.6B
-//! [`llm_decoder`] prefill/decode, driven through the ONE shared greedy
-//! decode loop (`models::decode_policy_component_registry::
-//! run_builtin_seq2seq_decode_policy`) via a [`Seq2SeqGreedyDecodeStepExecutor`]
-//! impl below -- never a hand-rolled argmax loop (this repo's
-//! `model-integration-shared-driver` invariant, see `AGENTS.md`).
-//!
-//! File-transcribe only: no streaming/realtime session (this family's
-//! architecture always needs the full audio to compute time-anchor markers
-//! ahead of the prompt, so there is no meaningful "partial" mode yet).
+//! MOSS acoustic stages, marker-aware prompt and speaker segment normalization.
 
-#![allow(dead_code)]
-
-use std::sync::Arc;
-
-use thiserror::Error;
-
+use super::adaptor_graph::MossAdaptorWeights;
+use super::decode_budget::moss_td_generated_token_budget as moss_td_budget_for_shape;
+#[cfg(test)]
+use super::decode_budget::{MOSS_TD_MAX_GENERATED_TOKENS, MOSS_TD_MIN_GENERATED_TOKENS};
+use super::decode_prompt::build_moss_td_decode_prompt;
+use super::encoder_graph::{
+    MossEncoderConfig, MossEncoderRuntime, MossEncoderWeights,
+    load_moss_encoder_weights_from_reader,
+};
+use super::graph_config::{moss_td_encoder_graph_config, moss_td_runtime_graph_config};
+use super::llm_decoder::MossTdDecoderRuntime;
+use super::runtime_contract::{
+    MOSS_TD_ADAPTOR_NORM_EPSILON, MOSS_TD_RMS_NORM_EPSILON, MossTdAdaptorMetadata,
+    MossTdDecoderMetadata, moss_td_kv_cache_positions, moss_td_qwen_decoder_contract,
+    moss_td_request_kv_cache_positions, parse_adaptor_metadata, parse_decoder_metadata,
+    parse_encoder_metadata,
+};
+use super::speaker_segments::MossTdDecodeExtent;
+use super::tokenizer::MossTdTokenizer;
 use crate::api::backend::Transcription;
-use crate::device::execution_policy::ExecutionPlacement;
-use crate::device::execution_route::ExecutionProvider;
 use crate::ggml_runtime::{
-    GgmlCpuGraphBackend, GgmlCpuGraphConfig, GgmlDecodeOutputPlan, GgmlNativeGqaCapability,
-    RequestBackendPreference, ResolvedFamilyRuntimeInput, request_backend_override,
+    GgmlCpuGraphBackend, GgmlCpuGraphConfig, GgufRuntimeSourcePreflight, ResolvedFamilyRuntimeInput,
 };
 use crate::models::audio_frontend::whisper_log_mel::whisper_log_mel_spectrogram_16khz_mono_v0;
 use crate::models::decode_policy_component_registry::{
@@ -41,44 +34,29 @@ use crate::models::ggml_asr_executor::{
 use crate::models::incremental_streaming_driver::{
     STREAMING_PARTIAL_TUNING_HEAVY_SNAPSHOT, build_seq2seq_streaming_session,
 };
-use crate::models::native_execution_services::current_execution_placement;
+use crate::models::model_executor::{ModelExecutor, ModelStages};
 use crate::models::native_execution_services::session::{
-    SessionCheckout, SessionError, SessionPool, SessionPoolLimits,
+    LoadedModel, SessionError, SessionPoolLimits, SessionRequest,
 };
-use crate::models::native_execution_services::{ExecutionLaneKey, current_execution_lane_key};
 use crate::models::prepared_runtime_cache::{
-    PreparedRuntimeCache, PreparedRuntimeHandle, PreparedRuntimeQuoteContext,
+    HostNeutralPreparedRuntime, PreparedRuntimeQuoteBuilder, PreparedRuntimeQuoteContext,
+    SystemMemoryMaterialization,
 };
-use crate::models::runtime_cache_coordinator::PackContentKey;
+use crate::models::runtime_preflight::build_runtime_tensor_reader_from_preflight;
 use crate::models::seq2seq_greedy_decode::{
     Seq2SeqGreedyDecodeError, Seq2SeqGreedyDecodeStopReason,
 };
-use crate::models::system_memory_owner::{
-    SystemMemoryAllocationOutcome, SystemMemoryAllocationQuote,
-    SystemMemoryAllocationTransactionError, SystemMemoryCapacity, SystemMemoryOwner,
+use crate::models::system_memory_owner::{SystemMemoryAllocationQuote, SystemMemoryOwnerError};
+use crate::nn::causal_lm::{
+    LlmKvCacheCapacity, LlmKvCacheCapacityError, LlmPromptTokenInput, QwenWholeDecoderPlan,
+    load_qwen_decoder_tail_from_contract, quoted_qwen_decoder_system_memory_bytes,
 };
-use crate::nn::causal_lm::{LlmKvCacheCapacity, LlmKvCacheCapacityError, LlmPromptTokenInput};
+use std::sync::Arc;
+use thiserror::Error;
 
-pub(super) mod cpu;
-use super::adaptor_graph::MossAdaptorWeights;
-use super::decode_budget::moss_td_generated_token_budget as moss_td_budget_for_shape;
-#[cfg(test)]
-use super::decode_budget::{MOSS_TD_MAX_GENERATED_TOKENS, MOSS_TD_MIN_GENERATED_TOKENS};
-use super::decode_prompt::build_moss_td_decode_prompt;
-use super::encoder_graph::{MossEncoderConfig, MossEncoderRuntime};
-use super::graph_config::{moss_td_encoder_graph_config, moss_td_runtime_graph_config};
-use super::llm_decoder::MossTdDecoderRuntime;
-use super::prepared_runtime::{
-    MossTdPreparedRuntime, MossTdPreparedRuntimeError, build_moss_td_prepared_runtime,
-};
-use super::runtime_contract::{
-    MOSS_TD_ADAPTOR_NORM_EPSILON, MossTdDecoderMetadata, moss_td_kv_cache_positions,
-    moss_td_request_kv_cache_positions,
-};
-use super::speaker_segments::MossTdDecodeExtent;
-use super::tokenizer::MossTdTokenizer;
-use crate::models::native_execution_services::session::Stage;
-
+const MOSS_TD_EXECUTOR_ID: &str = crate::arch::MOSS_TD_EXECUTOR_COMPONENT_ID;
+const MOSS_TD_STREAMING_EXECUTOR_ID: &str =
+    "moss-transcribe-diarize-ggml-snapshot-streaming-executor-v1";
 /// `WhisperFeatureExtractor`'s `chunk_length=30` @ 16kHz (`preprocessor_config.json`,
 /// verified against the real checkpoint). `pub(crate)` because the capacity
 /// derivation shares the chunk quantum (see `super::capacity`).
@@ -143,10 +121,6 @@ enum MossTdExecutorError {
     DecoderFailed { reason: String },
     #[error("moss-transcribe-diarize {stage} runtime ownership failed: {reason}")]
     RuntimeOwnershipFailed { stage: &'static str, reason: String },
-    #[error("moss-transcribe-diarize prepared runtime failed: {reason}")]
-    PreparedRuntimeFailed { reason: String },
-    #[error("moss-transcribe-diarize prompt embedding splice failed: {reason}")]
-    PromptEmbeddingFailed { reason: String },
     #[error("moss-transcribe-diarize decoder-state capacity contract failed: {source}")]
     DecoderStateCapacity {
         #[source]
@@ -156,233 +130,220 @@ enum MossTdExecutorError {
     GreedyDecodeFailed { reason: String },
 }
 
-const MOSS_TD_RUNTIME_ACTOR_MAX_IDLE_ENTRIES: usize = 4;
-const MOSS_TD_RUNTIME_ACTOR_MAX_INSTANCES_PER_KEY: usize = 2;
+const MOSS_TD_MAX_IDLE_SESSIONS: usize = 4;
+const MOSS_TD_MAX_SESSIONS_PER_KEY: usize = 2;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-struct MossTdGraphRuntimeCacheProfile {
-    context_bytes: usize,
-    graph_size: usize,
-    n_threads: Option<usize>,
-    backend: crate::ggml_runtime::GgmlCpuGraphBackend,
-    use_scheduler: bool,
+impl From<SessionError> for MossTdExecutorError {
+    fn from(e: SessionError) -> Self {
+        ownership(e)
+    }
 }
-
-impl From<crate::ggml_runtime::GgmlCpuGraphConfig> for MossTdGraphRuntimeCacheProfile {
-    fn from(config: crate::ggml_runtime::GgmlCpuGraphConfig) -> Self {
-        Self {
-            context_bytes: config.context_bytes,
-            graph_size: config.graph_size,
-            n_threads: config.n_threads,
-            backend: config.backend,
-            use_scheduler: config.use_scheduler,
-        }
+fn ownership(e: impl ToString) -> MossTdExecutorError {
+    MossTdExecutorError::RuntimeOwnershipFailed {
+        stage: "owner",
+        reason: e.to_string(),
+    }
+}
+fn contract(e: impl ToString) -> MossTdExecutorError {
+    MossTdExecutorError::RuntimeContractViolation {
+        reason: e.to_string(),
+    }
+}
+fn encoder_error(e: impl ToString) -> MossTdExecutorError {
+    MossTdExecutorError::EncoderFailed {
+        reason: e.to_string(),
+    }
+}
+fn decoder_error(e: impl ToString) -> MossTdExecutorError {
+    MossTdExecutorError::DecoderFailed {
+        reason: e.to_string(),
     }
 }
 
-type MossTdEncoderRuntimeCacheKey = (
-    PackContentKey,
-    ExecutionLaneKey,
-    MossTdGraphRuntimeCacheProfile,
-);
-type MossTdDecoderRuntimeCacheKey = (
-    PackContentKey,
-    ExecutionLaneKey,
-    MossTdGraphRuntimeCacheProfile,
-    GgmlNativeGqaCapability,
-    GgmlDecodeOutputPlan,
-);
+impl HostNeutralPreparedRuntime for LoadedModel<MossTdTokenizer> {
+    const RETAINS_SOURCE_MAPPING: bool = true;
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-struct MossTdUnifiedRuntimeCacheKey {
-    content: PackContentKey,
-    lane: ExecutionLaneKey,
-    encoder_profile: MossTdGraphRuntimeCacheProfile,
-    decoder_profile: MossTdGraphRuntimeCacheProfile,
-    native_gqa: GgmlNativeGqaCapability,
-    output_plan: GgmlDecodeOutputPlan,
-}
-
-struct MossTdEncoderActorState {
-    runtime: MossEncoderRuntime,
-    _prepared_owner: PreparedRuntimeHandle<MossTdPreparedRuntime>,
-}
-
-struct MossTdDecoderActorState {
-    runtime: MossTdDecoderRuntime,
-    _prepared_owner: PreparedRuntimeHandle<MossTdPreparedRuntime>,
-}
-
-struct MossTdUnifiedActorState {
-    encoder: MossEncoderRuntime,
-    decoder: MossTdDecoderRuntime,
-    _prepared_owner: PreparedRuntimeHandle<MossTdPreparedRuntime>,
-}
-
-type MossTdEncoderRuntimePool = SessionPool<MossTdEncoderRuntimeCacheKey, MossTdEncoderActorState>;
-type MossTdDecoderRuntimePool = SessionPool<MossTdDecoderRuntimeCacheKey, MossTdDecoderActorState>;
-type MossTdUnifiedRuntimePool = SessionPool<MossTdUnifiedRuntimeCacheKey, MossTdUnifiedActorState>;
-type MossTdEncoderRuntimeActor =
-    SessionCheckout<MossTdEncoderRuntimeCacheKey, MossTdEncoderActorState>;
-type MossTdDecoderRuntimeActor =
-    SessionCheckout<MossTdDecoderRuntimeCacheKey, MossTdDecoderActorState>;
-type MossTdUnifiedRuntimeActor =
-    SessionCheckout<MossTdUnifiedRuntimeCacheKey, MossTdUnifiedActorState>;
-
-enum Unified {
-    Cpu(cpu::Lease),
-    Gpu(MossTdUnifiedRuntimeActor),
-}
-
-impl Unified {
-    fn run<T: Send + 'static>(
-        &self,
-        stage: Stage,
-        op: impl FnOnce(&mut MossTdUnifiedActorState) -> Result<T, MossTdExecutorError> + Send + 'static,
-    ) -> Result<Result<T, MossTdExecutorError>, SessionError> {
-        match self {
-            Self::Cpu(session) => session.run(stage, move |state| op(&mut state.graphs)),
-            Self::Gpu(actor) => actor.call_mut_fallible(op),
-        }
-    }
-}
-
-fn load_adaptor(
-    reader: &crate::ggml_runtime::GgufTensorDataReader,
-    prepared: &MossTdPreparedRuntime,
-) -> Result<Arc<MossAdaptorWeights>, MossTdExecutorError> {
-    super::adaptor_graph::load_moss_adaptor_weights_from_reader(
-        reader,
-        prepared.encoder_metadata.d_model,
-        prepared.adaptor_metadata.merge_size,
-        prepared.decoder_metadata.d_model,
-        MOSS_TD_ADAPTOR_NORM_EPSILON,
-    )
-    .map(Arc::new)
-    .map_err(|error| MossTdExecutorError::EncoderFailed {
-        reason: error.to_string(),
-    })
-}
-
-fn moss_td_unified_system_memory_shape(
-    encoder_retained: u64,
-    decoder_retained: u64,
-) -> Result<(u64, u64), String> {
-    let retained = encoder_retained
-        .checked_add(decoder_retained)
-        .ok_or_else(|| "MOSS unified runtime retained bytes overflowed".to_string())?;
-    Ok((retained, retained))
-}
-
-impl MossTdUnifiedActorState {
     fn system_memory_quote(
-        prepared: &MossTdPreparedRuntime,
-        content_id: &str,
-        encoder_config: GgmlCpuGraphConfig,
-        decoder_config: GgmlCpuGraphConfig,
-    ) -> Result<SystemMemoryAllocationQuote, String> {
-        if encoder_config.backend != GgmlCpuGraphBackend::Gpu
-            || encoder_config.use_scheduler
-            || decoder_config.backend != GgmlCpuGraphBackend::Gpu
-            || decoder_config.use_scheduler
-        {
-            return Err("MOSS unified runtime quote requires direct GPU stages".to_string());
-        }
-        // The accelerated encoder owns only typed handles into the prepared
-        // runtime and the shared loaded context. Its CPU adaptor Vecs do not
-        // exist on this lane, so its actor-local SystemMemory retention is 0.
-        let encoder_retained = 0;
-        let decoder_retained =
-            MossTdDecoderRuntime::quoted_resident_system_memory_bytes(&prepared.decoder_plan)?;
-        let (peak, retained) =
-            moss_td_unified_system_memory_shape(encoder_retained, decoder_retained)?;
-        SystemMemoryAllocationQuote::new(
-            format!("moss-td-unified-runtime:{content_id}"),
-            peak,
-            retained,
-        )
-        .map_err(|error| error.to_string())
+        context: PreparedRuntimeQuoteContext<'_>,
+        id: &str,
+    ) -> Result<SystemMemoryAllocationQuote, SystemMemoryOwnerError> {
+        let mut quote = PreparedRuntimeQuoteBuilder::new::<Self>(id);
+        quote.add_owned_bytes(
+            Self::binding_bytes(context.metadata, context.tensor_index, id)
+                .map_err(|e| SystemMemoryOwnerError::capacity_failure("moss model binding", e))?,
+            "model binding",
+        )?;
+        quote.add_structural_bytes(
+            MossTdTokenizer::quoted_retained_system_memory_bytes(context.metadata)?,
+            "moss tokenizer",
+        )?;
+        quote.finish()
     }
+}
 
+impl SystemMemoryMaterialization for LoadedModel<MossTdTokenizer> {
     fn retained_system_memory_bytes(&self) -> Result<u64, String> {
-        let mut bytes = SystemMemoryCapacity::default();
-        bytes.add(
-            self.encoder.retained_host_system_memory_bytes()?,
-            "MOSS unified encoder runtime",
-        )?;
-        bytes.add(
-            self.decoder.resident_system_memory_bytes()?,
-            "MOSS unified decoder runtime",
-        )?;
-        Ok(bytes.finish())
+        Self::binding_bytes(
+            self.preflight.metadata(),
+            self.preflight.tensor_index(),
+            self.preflight.runtime_source().content_id(),
+        )?
+        .checked_add(self.weights.retained_system_memory_bytes()?)
+        .ok_or_else(|| "MOSS model bytes overflow".into())
     }
 }
 
-fn moss_td_unified_runtime_configs(
-    allow_unified_runtime: bool,
-    backend: GgmlCpuGraphBackend,
-    backend_preference: Option<&RequestBackendPreference>,
-    placement: Option<ExecutionPlacement>,
-) -> Option<(GgmlCpuGraphConfig, GgmlCpuGraphConfig)> {
-    let encoder = moss_td_encoder_graph_config(backend);
-    let decoder = moss_td_runtime_graph_config(backend);
-    moss_td_unified_runtime_enabled(
-        allow_unified_runtime,
-        backend,
-        backend_preference,
-        placement,
-        encoder,
-        decoder,
-    )
-    .then_some((encoder, decoder))
+struct MossEncoder {
+    runtime: MossEncoderRuntime,
+    weights: Arc<MossEncoderWeights>,
 }
 
-fn moss_td_unified_runtime_enabled(
-    allow_unified_runtime: bool,
-    backend: GgmlCpuGraphBackend,
-    backend_preference: Option<&RequestBackendPreference>,
-    placement: Option<ExecutionPlacement>,
-    encoder: GgmlCpuGraphConfig,
-    decoder: GgmlCpuGraphConfig,
-) -> bool {
-    allow_unified_runtime
-        && backend == GgmlCpuGraphBackend::Gpu
-        && placement == Some(ExecutionPlacement::FullDevice)
-        && crate::ggml_runtime::exact_discrete_gpu_unified_owner_is_proven(backend_preference)
-        && encoder.backend == GgmlCpuGraphBackend::Gpu
-        && !encoder.use_scheduler
-        && decoder.backend == GgmlCpuGraphBackend::Gpu
-        && !decoder.use_scheduler
+#[derive(Clone, Copy)]
+struct MossStages {
+    config: MossEncoderConfig,
+    adaptor: MossTdAdaptorMetadata,
+    decoder: MossTdDecoderMetadata,
+    runtime: ResolvedFamilyRuntimeInput,
+    encoder_graph: GgmlCpuGraphConfig,
+    decoder_graph: GgmlCpuGraphConfig,
+    #[cfg(test)]
+    test_kv_cache_policy: Option<crate::nn::decoder::LlmKvCachePolicy>,
 }
 
-fn moss_td_native_gqa_candidate(
-    backend: GgmlCpuGraphBackend,
-    preference: Option<&RequestBackendPreference>,
-    resolved: GgmlNativeGqaCapability,
-) -> GgmlNativeGqaCapability {
-    match backend {
-        GgmlCpuGraphBackend::Cpu | GgmlCpuGraphBackend::Metal => resolved,
-        GgmlCpuGraphBackend::Gpu => match preference {
-            Some(RequestBackendPreference::Exact(route))
-                if route.provider == ExecutionProvider::Vulkan =>
-            {
-                resolved
+impl ModelStages for MossStages {
+    type ModelData = MossTdTokenizer;
+    type Encoder = MossEncoder;
+    type Decoder = MossTdDecoderRuntime;
+    type Error = MossTdExecutorError;
+
+    fn load_model(proof: &GgufRuntimeSourcePreflight) -> Result<MossTdTokenizer, Self::Error> {
+        MossTdTokenizer::from_gguf_metadata(proof.metadata()).map_err(|e| {
+            MossTdExecutorError::TokenizerBuildFailed {
+                reason: e.to_string(),
             }
-            Some(RequestBackendPreference::CpuOnly)
-            | Some(RequestBackendPreference::Accelerated)
-            | Some(RequestBackendPreference::Exact(_))
-            | None => GgmlNativeGqaCapability::Unsupported,
-        },
+        })
+    }
+
+    fn build_encoder(
+        &self,
+        proof: &GgufRuntimeSourcePreflight,
+    ) -> Result<MossEncoder, Self::Error> {
+        let reader = build_runtime_tensor_reader_from_preflight(proof).map_err(encoder_error)?;
+        let weights = Arc::new(
+            load_moss_encoder_weights_from_reader(&reader, self.config).map_err(encoder_error)?,
+        );
+        let adaptor = if self.encoder_graph.backend == GgmlCpuGraphBackend::Cpu {
+            Some(Arc::new(
+                super::adaptor_graph::load_moss_adaptor_weights_from_reader(
+                    &reader,
+                    self.config.d_model,
+                    self.adaptor.merge_size,
+                    self.decoder.d_model,
+                    MOSS_TD_ADAPTOR_NORM_EPSILON,
+                )
+                .map_err(encoder_error)?,
+            ))
+        } else {
+            None
+        };
+        let runtime = MossEncoderRuntime::new_with_prepared_weights_from_preflight(
+            proof,
+            Arc::clone(&weights),
+            adaptor,
+            self.encoder_graph,
+        )
+        .map_err(encoder_error)?;
+        Ok(MossEncoder { runtime, weights })
+    }
+
+    fn encoder_quote(
+        &self,
+        proof: &GgufRuntimeSourcePreflight,
+    ) -> Result<SystemMemoryAllocationQuote, Self::Error> {
+        let id = proof.runtime_source().content_id();
+        let mut prepared = PreparedRuntimeQuoteBuilder::new::<MossEncoder>(id);
+        MossEncoderWeights::add_system_memory_quote(
+            &mut prepared,
+            proof.tensor_index(),
+            self.config,
+        )
+        .map_err(ownership)?;
+        let quote = prepared.finish().map_err(ownership)?;
+        if self.encoder_graph.backend != GgmlCpuGraphBackend::Cpu {
+            return Ok(quote);
+        }
+        let adaptor =
+            MossAdaptorWeights::system_memory_quote(proof.tensor_index(), id).map_err(ownership)?;
+        let checked = |a: u64, b| {
+            a.checked_add(b)
+                .ok_or_else(|| ownership("encoder quote overflow"))
+        };
+        SystemMemoryAllocationQuote::new(
+            quote.resource_id,
+            quote
+                .peak_bytes
+                .max(checked(quote.retained_bytes, adaptor.peak_bytes)?),
+            checked(quote.retained_bytes, adaptor.retained_bytes)?,
+        )
+        .map_err(ownership)
+    }
+
+    fn encoder_bytes(encoder: &MossEncoder) -> Result<u64, String> {
+        encoder
+            .weights
+            .retained_system_memory_bytes()?
+            .checked_add(encoder.runtime.retained_host_system_memory_bytes()?)
+            .ok_or_else(|| "MOSS encoder owner bytes overflow".into())
+    }
+
+    fn build_decoder(
+        &self,
+        proof: &GgufRuntimeSourcePreflight,
+    ) -> Result<MossTdDecoderRuntime, Self::Error> {
+        let reader = build_runtime_tensor_reader_from_preflight(proof).map_err(decoder_error)?;
+        let contract = moss_td_qwen_decoder_contract(&self.decoder).map_err(contract)?;
+        let plan =
+            QwenWholeDecoderPlan::for_qwen_family(&reader, &contract).map_err(decoder_error)?;
+        let tail = load_qwen_decoder_tail_from_contract(
+            &reader,
+            &contract,
+            MOSS_TD_RMS_NORM_EPSILON,
+            self.runtime.backend(),
+        )
+        .map_err(decoder_error)?;
+        let decoder = MossTdDecoderRuntime::new_with_prepared_state_from_preflight(
+            proof,
+            Arc::new(plan),
+            Arc::new(tail.logits_head),
+            Arc::new(tail.token_embedding),
+            self.decoder_graph,
+            self.runtime,
+        );
+        #[cfg(test)]
+        let decoder = decoder.and_then(|d| d.with_test_kv_cache_policy(self.test_kv_cache_policy));
+        decoder.map_err(decoder_error)
+    }
+
+    fn decoder_quote(
+        &self,
+        proof: &GgufRuntimeSourcePreflight,
+    ) -> Result<SystemMemoryAllocationQuote, Self::Error> {
+        let reader = build_runtime_tensor_reader_from_preflight(proof).map_err(ownership)?;
+        let contract = moss_td_qwen_decoder_contract(&self.decoder).map_err(contract)?;
+        let (peak, bytes) =
+            quoted_qwen_decoder_system_memory_bytes(&reader, &contract, self.runtime.backend())
+                .map_err(ownership)?;
+        SystemMemoryAllocationQuote::new("moss-td decoder", peak, bytes).map_err(ownership)
+    }
+
+    fn decoder_bytes(state: &MossTdDecoderRuntime) -> Result<u64, String> {
+        state.resident_system_memory_bytes()
     }
 }
 
 #[derive(Clone)]
 pub(crate) struct MossTdGgmlExecutor {
-    prepared_runtimes: Arc<PreparedRuntimeCache<MossTdPreparedRuntime>>,
-    encoder_runtimes: Arc<MossTdEncoderRuntimePool>,
-    decoder_runtimes: Arc<MossTdDecoderRuntimePool>,
-    unified_runtimes: Arc<MossTdUnifiedRuntimePool>,
-    cpu: Arc<cpu::Cache>,
+    model_executor: Arc<ModelExecutor<MossStages>>,
     #[cfg(test)]
     test_kv_cache_policy: Option<crate::nn::decoder::LlmKvCachePolicy>,
 }
@@ -395,41 +356,22 @@ impl std::fmt::Debug for MossTdGgmlExecutor {
 
 impl Default for MossTdGgmlExecutor {
     fn default() -> Self {
-        let max_committed_requested_bytes =
-            crate::host::host_available_memory_bytes().unwrap_or(u64::MAX);
-        let limits = SessionPoolLimits::new(
-            MOSS_TD_RUNTIME_ACTOR_MAX_IDLE_ENTRIES,
-            max_committed_requested_bytes,
-            MOSS_TD_RUNTIME_ACTOR_MAX_INSTANCES_PER_KEY,
-        );
+        let bytes = crate::host::host_available_memory_bytes().unwrap_or(u64::MAX);
         Self {
+            model_executor: Arc::new(ModelExecutor::new(
+                "openasr-moss-td-owner",
+                SessionPoolLimits::new(
+                    MOSS_TD_MAX_IDLE_SESSIONS,
+                    bytes,
+                    MOSS_TD_MAX_SESSIONS_PER_KEY,
+                ),
+            )),
             #[cfg(test)]
             test_kv_cache_policy: None,
-            cpu: Arc::new(cpu::Cache::new(limits)),
-            prepared_runtimes: Arc::new(PreparedRuntimeCache::default()),
-            encoder_runtimes: Arc::new(SessionPool::new("openasr-moss-td-encoder-owner", limits)),
-            decoder_runtimes: Arc::new(SessionPool::new("openasr-moss-td-decoder-owner", limits)),
-            unified_runtimes: Arc::new(SessionPool::new("openasr-moss-td-unified-owner", limits)),
         }
     }
 }
 
-const MOSS_TD_EXECUTOR_ID: &str = crate::arch::MOSS_TD_EXECUTOR_COMPONENT_ID;
-const MOSS_TD_STREAMING_EXECUTOR_ID: &str =
-    "moss-transcribe-diarize-ggml-snapshot-streaming-executor-v1";
-
-/// Upstream `_compute_audio_token_length`'s per-chunk audio-token count: how
-/// many post-merge adaptor tokens one Whisper-encoder chunk of `chunk_samples`
-/// raw 16kHz samples produces, given `token_stride` (`hop_length` * the
-/// Whisper conv stem's 2x stride * the adaptor's merge size). Pure integer
-/// arithmetic with no model-pack dependency -- factored out of the encode
-/// loop below so the slice-planning math can be pinned by a weight-free unit
-/// test (`moss_td_chunk_frame_math_tests`) that runs in every default
-/// `cargo nextest run`, unlike the family's real end-to-end `golden_diff_*`
-/// tests, which need a local real fp16 pack and stay `#[ignore]`d because
-/// weight-bearing fixtures are not part of weight-free CI (the same artifact
-/// policy every other builtin family's CI golden coverage works around -- see
-/// e.g. firered-aed's weight-free frontend golden).
 pub(crate) fn moss_td_chunk_token_length(chunk_samples: usize, token_stride: usize) -> usize {
     (chunk_samples - 1) / token_stride.max(1) + 1
 }
@@ -727,44 +669,6 @@ fn encode_moss_td_chunks_with_runtime(
     Ok((concatenated_rows, total_tokens))
 }
 
-fn encode_moss_td_chunks_with_cached_runtime(
-    actor: &MossTdEncoderRuntimeActor,
-    encoder_config: MossEncoderConfig,
-    merge_size: usize,
-    adaptor_input_dim: usize,
-    llm_dim: usize,
-    samples: &[f32],
-) -> Result<(Vec<f32>, usize), MossTdExecutorError> {
-    let samples = samples.to_vec();
-    actor
-        .call_mut_fallible(move |state| {
-            let encode_result = encode_moss_td_chunks_with_runtime(
-                &mut state.runtime,
-                encoder_config,
-                merge_size,
-                adaptor_input_dim,
-                llm_dim,
-                &samples,
-            );
-            let release_result =
-                state
-                    .runtime
-                    .release_transient_compute_memory()
-                    .map_err(|error| MossTdExecutorError::EncoderFailed {
-                        reason: error.to_string(),
-                    });
-            match (encode_result, release_result) {
-                (Ok(output), Ok(())) => Ok(output),
-                (Err(error), _) => Err(error),
-                (Ok(_), Err(error)) => Err(error),
-            }
-        })
-        .map_err(|error| MossTdExecutorError::RuntimeOwnershipFailed {
-            stage: "encoder",
-            reason: error.to_string(),
-        })?
-}
-
 /// One decode's text plus how the shared driver ended it. The stop reason is
 /// what keeps `speaker_segments` from closing a cut-short decode's final
 /// segment at the end of the clip (see [`MossTdDecodeExtent`]) and what the
@@ -782,27 +686,24 @@ fn run_moss_td_decoder_with_runtime(
     decoder_metadata: MossTdDecoderMetadata,
     kv_capacity: LlmKvCacheCapacity,
     max_generated_tokens: usize,
-    decode_prompt_token_ids: &[u32],
-    audio_pad_positions: &[usize],
-    audio_rows: &[f32],
-    tokenizer: MossTdTokenizer,
+    decode_prompt_token_ids: Vec<u32>,
+    audio_pad_positions: Vec<usize>,
+    audio_rows: Vec<f32>,
+    tokenizer: &MossTdTokenizer,
     control: Arc<crate::api::backend::TranscriptionControl>,
     decode_work_progress: Option<crate::api::backend::WorkProgressObserver>,
     unstable_decode_text: Option<crate::api::backend::UnstableDecodeTextObserver>,
 ) -> Result<MossTdDecodeOutput, MossTdExecutorError> {
-    if std::env::var_os("OPENASR_MOSS_TD_PROFILE").is_some() {
-        eprintln!(
-            "OPENASR_MOSS_TD_PROFILE decoder_backend={} decoder_reuse_supported={} native_gqa={}",
-            decoder.backend_label(),
-            decoder.supports_graph_reuse(),
-            decoder.uses_native_gqa()
-        );
-    }
-
+    let config = BuiltinSeq2SeqDecodePolicyConfigInput {
+        initial_prompt_tokens: decode_prompt_token_ids.clone(),
+        eot_token_id: tokenizer.im_end_token_id,
+        vocab_size: decoder_metadata.vocab_size,
+        max_generated_tokens,
+    };
     let prompt_input = LlmPromptTokenInput {
-        token_ids: decode_prompt_token_ids.to_vec(),
-        audio_rows: audio_rows.to_vec(),
-        audio_positions: audio_pad_positions.to_vec(),
+        token_ids: decode_prompt_token_ids,
+        audio_rows,
+        audio_positions: audio_pad_positions,
     };
 
     let mut step_executor = decoder
@@ -810,16 +711,10 @@ fn run_moss_td_decoder_with_runtime(
         .map_err(|error| MossTdExecutorError::DecoderFailed {
             reason: error.to_string(),
         })?;
-    let config = BuiltinSeq2SeqDecodePolicyConfigInput {
-        initial_prompt_tokens: decode_prompt_token_ids.to_vec(),
-        eot_token_id: tokenizer.im_end_token_id,
-        vocab_size: decoder_metadata.vocab_size,
-        max_generated_tokens,
-    };
     let result = run_builtin_seq2seq_decode_policy(
         crate::arch::MOSS_TD_DECODE_POLICY_ID,
         &config,
-        &tokenizer,
+        tokenizer,
         None,
         &mut step_executor,
         &|token_ids: &[u32]| {
@@ -847,460 +742,56 @@ fn run_moss_td_decoder_with_runtime(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
-fn run_moss_td_decoder_with_cached_runtime(
-    actor: &MossTdDecoderRuntimeActor,
-    decoder_metadata: MossTdDecoderMetadata,
-    kv_capacity: LlmKvCacheCapacity,
-    max_generated_tokens: usize,
-    decode_prompt_token_ids: &[u32],
-    audio_pad_positions: &[usize],
-    audio_rows: &[f32],
-    tokenizer: MossTdTokenizer,
-    control: Arc<crate::api::backend::TranscriptionControl>,
-    decode_work_progress: Option<crate::api::backend::WorkProgressObserver>,
-    unstable_decode_text: Option<crate::api::backend::UnstableDecodeTextObserver>,
-) -> Result<MossTdDecodeOutput, MossTdExecutorError> {
-    let decode_prompt_token_ids = decode_prompt_token_ids.to_vec();
-    let audio_pad_positions = audio_pad_positions.to_vec();
-    let audio_rows = audio_rows.to_vec();
-    actor
-        .call_mut_fallible(move |state| {
-            run_moss_td_decoder_with_runtime(
-                &mut state.runtime,
-                decoder_metadata,
-                kv_capacity,
-                max_generated_tokens,
-                &decode_prompt_token_ids,
-                &audio_pad_positions,
-                &audio_rows,
-                tokenizer,
-                control,
-                decode_work_progress,
-                unstable_decode_text,
-            )
-        })
-        .map_err(|error| MossTdExecutorError::RuntimeOwnershipFailed {
-            stage: "decoder",
-            reason: error.to_string(),
-        })?
-}
-
 impl MossTdGgmlExecutor {
-    fn map_actor_error(stage: &'static str, error: SessionError) -> MossTdExecutorError {
-        MossTdExecutorError::RuntimeOwnershipFailed {
-            stage,
-            reason: error.to_string(),
-        }
-    }
-
-    fn prepared_runtime_for_preflight(
-        &self,
-        preflight: &crate::GgufRuntimeSourcePreflight,
-        backend: crate::ggml_runtime::GgmlCpuGraphBackend,
-    ) -> Result<PreparedRuntimeHandle<MossTdPreparedRuntime>, MossTdExecutorError> {
-        self.prepared_runtimes.get_or_try_insert_with(
-            &preflight.runtime_source,
-            PreparedRuntimeQuoteContext {
-                model_architecture: crate::arch::MOSS_TD_GGML_ARCHITECTURE_ID,
-                metadata: &preflight.metadata,
-                tensor_index: &preflight.tensor_index,
-                backend,
-            },
-            || {
-                build_moss_td_prepared_runtime(preflight, backend).map_err(
-                    |error: MossTdPreparedRuntimeError| {
-                        MossTdExecutorError::PreparedRuntimeFailed {
-                            reason: error.to_string(),
-                        }
-                    },
-                )
-            },
-            || MossTdExecutorError::PreparedRuntimeFailed {
-                reason: "prepared-runtime cache lock poisoned".to_string(),
-            },
-            |error| MossTdExecutorError::RuntimeOwnershipFailed {
-                stage: "prepared",
-                reason: error.to_string(),
-            },
-        )
-    }
-
-    fn checkout_encoder_runtime(
-        &self,
-        preflight: &crate::GgufRuntimeSourcePreflight,
-        prepared: PreparedRuntimeHandle<MossTdPreparedRuntime>,
-        backend: crate::ggml_runtime::GgmlCpuGraphBackend,
-    ) -> Result<MossTdEncoderRuntimeActor, MossTdExecutorError> {
-        let graph_config = moss_td_encoder_graph_config(backend);
-        let encoder_backend = graph_config.backend;
-        let key = (
-            PackContentKey::for_runtime_source(&preflight.runtime_source),
-            current_execution_lane_key(encoder_backend),
-            graph_config.into(),
-        );
-        let preflight = preflight.clone();
-        let content_id = preflight.runtime_source.content_id().to_string();
-        self.encoder_runtimes.checkout_or_try_build_with(
-            key,
-            move || {
-                let host_adaptor = if encoder_backend
-                    == crate::ggml_runtime::GgmlCpuGraphBackend::Cpu
-                {
-                    let reader =
-                        crate::ggml_runtime::build_runtime_tensor_reader_from_preflight(&preflight)
-                            .map_err(|error| MossTdExecutorError::EncoderFailed {
-                                reason: format!(
-                                    "could not open CPU adaptor tensor reader: {error}"
-                                ),
-                            })?;
-                    let quote = MossAdaptorWeights::system_memory_quote(
-                        &preflight.tensor_index,
-                        &content_id,
-                    )
-                    .map_err(|error| {
-                        MossTdExecutorError::RuntimeOwnershipFailed {
-                            stage: "encoder",
-                            reason: error.to_string(),
-                        }
-                    })?;
-                    Some((reader, quote))
-                } else {
-                    None
-                };
-                let retained = host_adaptor
-                    .as_ref()
-                    .map_or(0, |(_, quote)| quote.retained_bytes);
-                Ok((retained, (preflight, prepared, host_adaptor)))
-            },
-            move |(preflight, prepared, host_adaptor)| {
-                let build_runtime = |host_adaptor_reader: Option<
-                    &crate::ggml_runtime::GgufTensorDataReader,
-                >| {
-                    let runtime = MossEncoderRuntime::new_with_prepared_weights_from_preflight(
-                        &preflight,
-                        Arc::clone(&prepared.encoder_weights),
-                        host_adaptor_reader
-                            .map(|reader| load_adaptor(reader, &prepared))
-                            .transpose()?,
-                        graph_config,
-                    )
-                    .map_err(|error| MossTdExecutorError::EncoderFailed {
-                        reason: format!("could not initialize encoder runtime: {error}"),
-                    })?;
-                    Ok(MossTdEncoderActorState {
-                        runtime,
-                        _prepared_owner: prepared,
-                    })
-                };
-
-                let Some((reader, quote)) = host_adaptor else {
-                    return build_runtime(None).map(SystemMemoryOwner::without_allocation);
-                };
-                match SystemMemoryOwner::try_allocate_transaction(quote, || {
-                    let state = build_runtime(Some(&reader))?;
-                    let retained =
-                        state
-                            .runtime
-                            .retained_host_system_memory_bytes()
-                            .map_err(|reason| MossTdExecutorError::RuntimeOwnershipFailed {
-                                stage: "encoder",
-                                reason,
-                            })?;
-                    Ok(SystemMemoryAllocationOutcome::new(
-                        state, retained, retained,
-                    ))
-                }) {
-                    Ok(owner) => Ok(owner),
-                    Err(SystemMemoryAllocationTransactionError::Allocation(error)) => Err(error),
-                    Err(SystemMemoryAllocationTransactionError::Capacity(error)) => {
-                        Err(MossTdExecutorError::RuntimeOwnershipFailed {
-                            stage: "encoder",
-                            reason: error.to_string(),
-                        })
-                    }
-                }
-            },
-            |error| Self::map_actor_error("encoder", error),
-        )
-    }
-
-    fn checkout_decoder_runtime(
-        &self,
-        preflight: &crate::GgufRuntimeSourcePreflight,
-        prepared: PreparedRuntimeHandle<MossTdPreparedRuntime>,
-        resolved_runtime: ResolvedFamilyRuntimeInput,
-    ) -> Result<MossTdDecoderRuntimeActor, MossTdExecutorError> {
-        #[cfg(test)]
-        let test_kv_cache_policy = self.test_kv_cache_policy;
-        let backend = resolved_runtime.backend();
-        let native_gqa = resolved_runtime.native_gqa_capability();
-        let graph_config = moss_td_runtime_graph_config(backend);
-        let effective_backend = graph_config.backend;
-        let key = (
-            PackContentKey::for_runtime_source(&preflight.runtime_source),
-            current_execution_lane_key(effective_backend),
-            graph_config.into(),
-            native_gqa,
-            resolved_runtime.output_plan(),
-        );
-        let preflight = preflight.clone();
-        let content_id = preflight.runtime_source.content_id().to_string();
-        self.decoder_runtimes.checkout_or_try_build_with(
-            key,
-            move || {
-                let retained = MossTdDecoderRuntime::quoted_resident_system_memory_bytes(
-                    &prepared.decoder_plan,
-                )
-                .map_err(|reason| MossTdExecutorError::RuntimeOwnershipFailed {
-                    stage: "decoder",
-                    reason,
-                })?;
-                let quote = SystemMemoryAllocationQuote::new(
-                    format!("moss-td-decoder-runtime:{content_id}"),
-                    retained,
-                    retained,
-                )
-                .map_err(|error| MossTdExecutorError::RuntimeOwnershipFailed {
-                    stage: "decoder",
-                    reason: error.to_string(),
-                })?;
-                Ok((retained, (preflight, prepared, quote)))
-            },
-            move |(preflight, prepared, quote)| match SystemMemoryOwner::try_allocate_transaction(
-                quote,
-                || {
-                    let runtime = MossTdDecoderRuntime::new_with_prepared_state_from_preflight(
-                        &preflight,
-                        Arc::clone(&prepared.decoder_plan),
-                        Arc::clone(&prepared.logits_head),
-                        Arc::clone(&prepared.token_embedding),
-                        graph_config,
-                        resolved_runtime,
-                    );
-                    #[cfg(test)]
-                    let runtime = runtime.and_then(|runtime| {
-                        runtime.with_test_kv_cache_policy(test_kv_cache_policy)
-                    });
-                    let runtime = runtime.map_err(|error| MossTdExecutorError::DecoderFailed {
-                        reason: error.to_string(),
-                    })?;
-                    let retained = runtime.resident_system_memory_bytes().map_err(|reason| {
-                        MossTdExecutorError::RuntimeOwnershipFailed {
-                            stage: "decoder",
-                            reason,
-                        }
-                    })?;
-                    Ok(SystemMemoryAllocationOutcome::new(
-                        MossTdDecoderActorState {
-                            runtime,
-                            _prepared_owner: prepared,
-                        },
-                        retained,
-                        retained,
-                    ))
-                },
-            ) {
-                Ok(owner) => Ok(owner),
-                Err(SystemMemoryAllocationTransactionError::Allocation(error)) => Err(error),
-                Err(SystemMemoryAllocationTransactionError::Capacity(error)) => {
-                    Err(MossTdExecutorError::RuntimeOwnershipFailed {
-                        stage: "decoder",
-                        reason: error.to_string(),
-                    })
-                }
-            },
-            |error| Self::map_actor_error("decoder", error),
-        )
-    }
-
-    fn checkout_unified_runtime(
-        &self,
-        preflight: &crate::GgufRuntimeSourcePreflight,
-        prepared: PreparedRuntimeHandle<MossTdPreparedRuntime>,
-        encoder_config: GgmlCpuGraphConfig,
-        decoder_config: GgmlCpuGraphConfig,
-        resolved_runtime: ResolvedFamilyRuntimeInput,
-    ) -> Result<MossTdUnifiedRuntimeActor, MossTdExecutorError> {
-        let backend = resolved_runtime.backend();
-        let native_gqa = resolved_runtime.native_gqa_capability();
-        let key = MossTdUnifiedRuntimeCacheKey {
-            content: PackContentKey::for_runtime_source(&preflight.runtime_source),
-            lane: current_execution_lane_key(backend),
-            encoder_profile: encoder_config.into(),
-            decoder_profile: decoder_config.into(),
-            native_gqa,
-            output_plan: resolved_runtime.output_plan(),
-        };
-        let preflight = preflight.clone();
-        let content_id = preflight.runtime_source.content_id().to_string();
-        self.unified_runtimes.checkout_or_try_build_with(
-            key,
-            move || {
-                let quote = MossTdUnifiedActorState::system_memory_quote(
-                    &prepared,
-                    &content_id,
-                    encoder_config,
-                    decoder_config,
-                )
-                .map_err(|reason| MossTdExecutorError::RuntimeOwnershipFailed {
-                    stage: "unified-runtime",
-                    reason,
-                })?;
-                Ok((quote.retained_bytes, (preflight, prepared, quote)))
-            },
-            move |(preflight, prepared, quote)| {
-                match SystemMemoryOwner::try_allocate_transaction(quote, || {
-                    // Build both graph stages on this owner thread while the
-                    // encoder's pack binding is live. The shared loaded-weight
-                    // cache can then upgrade the same Rc for the decoder rather
-                    // than upload the complete pack a second time.
-                    let encoder = MossEncoderRuntime::new_with_prepared_weights_from_preflight(
-                        &preflight,
-                        Arc::clone(&prepared.encoder_weights),
-                        None,
-                        encoder_config,
-                    )
-                    .map_err(|error| MossTdExecutorError::EncoderFailed {
-                        reason: format!("could not initialize unified encoder runtime: {error}"),
-                    })?;
-                    let decoder = MossTdDecoderRuntime::new_with_prepared_state_from_preflight(
-                        &preflight,
-                        Arc::clone(&prepared.decoder_plan),
-                        Arc::clone(&prepared.logits_head),
-                        Arc::clone(&prepared.token_embedding),
-                        decoder_config,
-                        resolved_runtime,
-                    )
-                    .map_err(|error| MossTdExecutorError::DecoderFailed {
-                        reason: error.to_string(),
-                    })?;
-                    let expected_lane = (GgmlCpuGraphBackend::Gpu, false);
-                    let decoder_lanes = decoder.graph_lanes();
-                    if encoder.graph_lane() != expected_lane
-                        || decoder_lanes.0 != expected_lane
-                        || decoder_lanes.1 != Some(expected_lane)
-                    {
-                        return Err(MossTdExecutorError::RuntimeContractViolation {
-                            reason: "unified MOSS runtime requires direct GPU encoder, decoder, and logits lanes"
-                                .to_string(),
-                        });
-                    }
-                    if decoder.loaded_weight_binding_identity()
-                        != Some(encoder.loaded_weight_binding_identity())
-                    {
-                        return Err(MossTdExecutorError::RuntimeContractViolation {
-                            reason: "unified MOSS runtime did not coalesce its pack-wide weight binding"
-                                .to_string(),
-                        });
-                    }
-                    let state = MossTdUnifiedActorState {
-                        encoder,
-                        decoder,
-                        _prepared_owner: prepared,
-                    };
-                    let retained = state.retained_system_memory_bytes().map_err(|reason| {
-                        MossTdExecutorError::RuntimeOwnershipFailed {
-                            stage: "unified-runtime",
-                            reason,
-                        }
-                    })?;
-                    Ok(SystemMemoryAllocationOutcome::new(
-                        state, retained, retained,
-                    ))
-                }) {
-                    Ok(owner) => Ok(owner),
-                    Err(SystemMemoryAllocationTransactionError::Allocation(error)) => Err(error),
-                    Err(SystemMemoryAllocationTransactionError::Capacity(error)) => {
-                        Err(MossTdExecutorError::RuntimeOwnershipFailed {
-                            stage: "unified-runtime",
-                            reason: error.to_string(),
-                        })
-                    }
-                }
-            },
-            |error| Self::map_actor_error("unified-runtime", error),
-        )
-    }
-
     fn clear_runtime_owners(&self) {
-        self.cpu.clear();
-        self.encoder_runtimes.clear();
-        self.decoder_runtimes.clear();
-        self.unified_runtimes.clear();
-        self.prepared_runtimes.clear();
+        self.model_executor.clear();
     }
-
-    pub(crate) fn evict_prepared_runtime_content_id(&self, pack_content_id: &str) {
-        self.cpu.evict(pack_content_id);
-        self.encoder_runtimes
-            .evict_where(|key| key.0.pack_content_id == pack_content_id);
-        self.decoder_runtimes
-            .evict_where(|key| key.0.pack_content_id == pack_content_id);
-        self.unified_runtimes
-            .evict_where(|key| key.content.pack_content_id == pack_content_id);
-        self.prepared_runtimes.evict_content_id(pack_content_id);
+    pub(crate) fn evict_prepared_runtime_content_id(&self, id: &str) {
+        self.model_executor.evict(id);
     }
 
     fn execute_inner(
         &self,
-        request: &GgmlAsrExecutionViewRequest,
+        request: &GgmlAsrExecutionViewRequest<'_>,
     ) -> Result<GgmlAsrExecutionResult, MossTdExecutorError> {
-        self.execute_inner_with_runtime_mode(request, true)
-    }
-
-    fn execute_inner_with_runtime_mode(
-        &self,
-        request: &GgmlAsrExecutionViewRequest,
-        allow_unified_runtime: bool,
-    ) -> Result<GgmlAsrExecutionResult, MossTdExecutorError> {
-        let expected_adapter = crate::arch::MOSS_TD_GGML_ADAPTER_ID;
-        if request.selected_family.adapter_id != expected_adapter {
+        let expected = crate::arch::MOSS_TD_GGML_ADAPTER_ID;
+        let found = request.selected_family.adapter_id;
+        if expected != found {
             return Err(MossTdExecutorError::AdapterMismatch {
-                expected: expected_adapter,
-                found: request.selected_family.adapter_id.to_string(),
+                expected,
+                found: found.into(),
             });
         }
-        let preflight = request.runtime_source_preflight();
-
-        let backend = request.resolved_runtime.backend();
-        let cpu = if allow_unified_runtime {
-            self.cpu.checkout(request)?
-        } else {
-            None
+        let meta = request.runtime_source_preflight().metadata();
+        let encoder = parse_encoder_metadata(meta).map_err(contract)?;
+        let adaptor = parse_adaptor_metadata(meta).map_err(contract)?;
+        let decoder_metadata = parse_decoder_metadata(meta).map_err(contract)?;
+        let runtime = request.resolved_runtime;
+        let backend = runtime.backend();
+        let config = MossEncoderConfig {
+            n_layers: encoder.n_layers,
+            d_model: encoder.d_model,
+            n_heads: encoder.n_heads,
+            n_mels: encoder.n_mels,
+            max_source_positions: encoder.max_source_positions,
         };
-        let prepared = match &cpu {
-            Some((prepared, _)) => Arc::clone(prepared),
-            None => self.prepared_runtime_for_preflight(preflight, backend)?,
+        let encoder_graph = moss_td_encoder_graph_config(backend);
+        let decoder_graph = moss_td_runtime_graph_config(backend);
+        let cpu =
+            SessionRequest::cpu_stages(backend, encoder_graph, decoder_graph, runtime.reuse_mode())
+                .filter(|_| {
+                    !crate::models::native_execution_services::selection_evidence_requested()
+                });
+        let stages = MossStages {
+            config,
+            adaptor,
+            decoder: decoder_metadata,
+            runtime,
+            encoder_graph,
+            decoder_graph,
+            #[cfg(test)]
+            test_kv_cache_policy: self.test_kv_cache_policy,
         };
-        let encoder_metadata = prepared.encoder_metadata;
-        let adaptor_metadata = prepared.adaptor_metadata;
-        let decoder_metadata = prepared.decoder_metadata;
-        let tokenizer = prepared.tokenizer.clone();
-        let backend_preference = request_backend_override();
-        let unified_configs = moss_td_unified_runtime_configs(
-            allow_unified_runtime,
-            backend,
-            backend_preference.as_ref(),
-            current_execution_placement(),
-        );
-        let unified_runtime = if let Some((_, session)) = cpu {
-            Some(Unified::Cpu(session))
-        } else {
-            unified_configs
-                .map(|(encoder_config, decoder_config)| {
-                    self.checkout_unified_runtime(
-                        preflight,
-                        Arc::clone(&prepared),
-                        encoder_config,
-                        decoder_config,
-                        request.resolved_runtime,
-                    )
-                })
-                .transpose()?
-                .map(Unified::Gpu)
-        };
-
         let samples = &request.prepared_audio.samples_f32;
         if samples.is_empty() {
             return Err(MossTdExecutorError::EmptyAudio);
@@ -1323,61 +814,25 @@ impl MossTdGgmlExecutor {
         // ever blanket the rest of its own slice, not the rest of the recording.
         let audio_duration_seconds = samples.len() as f32 / SAMPLE_RATE_HZ as f32;
 
-        let encoder_config = MossEncoderConfig {
-            n_layers: encoder_metadata.n_layers,
-            d_model: encoder_metadata.d_model,
-            n_heads: encoder_metadata.n_heads,
-            n_mels: encoder_metadata.n_mels,
-            max_source_positions: encoder_metadata.max_source_positions,
-        };
-        let (audio_rows, audio_token_count) = match unified_runtime.as_ref() {
-            Some(actor) => {
-                let samples = samples.to_vec();
-                actor
-                    .run(Stage::Encoder, move |state| {
-                        let encode_result = encode_moss_td_chunks_with_runtime(
-                            &mut state.encoder,
-                            encoder_config,
-                            adaptor_metadata.merge_size,
-                            adaptor_metadata.input_dim,
-                            decoder_metadata.d_model,
-                            &samples,
-                        );
-                        let release_result = state
-                            .encoder
-                            .release_transient_compute_memory()
-                            .map_err(|error| MossTdExecutorError::EncoderFailed {
-                                reason: error.to_string(),
-                            });
-                        match (encode_result, release_result) {
-                            (Ok(output), Ok(())) => Ok(output),
-                            (Err(error), _) => Err(error),
-                            (Ok(_), Err(error)) => Err(error),
-                        }
-                    })
-                    .map_err(|error| MossTdExecutorError::RuntimeOwnershipFailed {
-                        stage: "unified-encoder",
-                        reason: error.to_string(),
-                    })??
-            }
-            None => {
-                let encoder_actor =
-                    self.checkout_encoder_runtime(preflight, Arc::clone(&prepared), backend)?;
-                encode_moss_td_chunks_with_cached_runtime(
-                    &encoder_actor,
-                    encoder_config,
-                    adaptor_metadata.merge_size,
-                    adaptor_metadata.input_dim,
-                    decoder_metadata.d_model,
-                    samples,
-                )?
-            }
-        };
-
+        let sample_count = samples.len();
+        let phrase_bias = request.request_options.phrase_bias.clone();
+        let decoder_state = request.decoder_state.clone();
+        let context = Arc::clone(&request.execution_context);
+        let decoded = self.model_executor.execute(
+            request, stages, cpu, encoder_graph.backend != decoder_graph.backend,
+            || Ok(samples.to_owned_pcm_slice()),
+            move |encoder, _, samples| {
+                let result = encode_moss_td_chunks_with_runtime(&mut encoder.runtime, config, adaptor.merge_size, adaptor.input_dim, decoder_metadata.d_model, samples.as_slice());
+                let released = encoder.runtime.release_transient_compute_memory().map_err(encoder_error);
+                let audio = result?;
+                released?;
+                Ok(audio)
+            },
+            move |decoder, tokenizer, (audio_rows, audio_token_count)| {
         let decode_prompt = build_moss_td_decode_prompt(
-            &tokenizer,
+            tokenizer,
             audio_token_count,
-            request.request_options.phrase_bias.as_ref(),
+            phrase_bias.as_ref(),
         )
         .map_err(|error| MossTdExecutorError::DecodePromptFailed {
             reason: error.to_string(),
@@ -1395,7 +850,7 @@ impl MossTdGgmlExecutor {
         // Sized once the prompt is known, so the budget can claim the decoder
         // context the prompt did not need (see `moss_td_generated_token_budget`).
         let max_generated_tokens = moss_td_generated_token_budget(
-            samples.len(),
+            sample_count,
             decode_prompt.token_ids.len(),
             kv_capacity,
         )?;
@@ -1422,7 +877,7 @@ impl MossTdGgmlExecutor {
                 .max(0.0),
         })?;
         let kv_capacity_plan = LlmKvCacheCapacity::from_decoder_state(
-            &request.decoder_state,
+            &decoder_state,
             super::capacity::MOSS_TD_SELF_KV_STATE_ID,
         )
         .and_then(|capacity| {
@@ -1438,58 +893,11 @@ impl MossTdGgmlExecutor {
             });
         }
 
-        let control = Arc::clone(&request.execution_context.control);
-        let decode_work_progress = request
-            .execution_context
-            .decode_work_progress_observer()
-            .cloned();
-        let unstable_decode_text = request
-            .execution_context
-            .unstable_decode_text_observer()
-            .cloned();
-        let decoded = match unified_runtime.as_ref() {
-            Some(actor) => {
-                let token_ids = decode_prompt.token_ids;
-                let audio_positions = decode_prompt.audio_pad_positions;
-                actor
-                    .run(Stage::Decoder, move |state| {
-                        run_moss_td_decoder_with_runtime(
-                            &mut state.decoder,
-                            decoder_metadata,
-                            kv_capacity_plan,
-                            max_generated_tokens,
-                            &token_ids,
-                            &audio_positions,
-                            &audio_rows,
-                            tokenizer,
-                            control,
-                            decode_work_progress,
-                            unstable_decode_text,
-                        )
-                    })
-                    .map_err(|error| MossTdExecutorError::RuntimeOwnershipFailed {
-                        stage: "unified-decoder",
-                        reason: error.to_string(),
-                    })??
-            }
-            None => {
-                let decoder_actor =
-                    self.checkout_decoder_runtime(preflight, prepared, request.resolved_runtime)?;
-                run_moss_td_decoder_with_cached_runtime(
-                    &decoder_actor,
-                    decoder_metadata,
-                    kv_capacity_plan,
-                    max_generated_tokens,
-                    &decode_prompt.token_ids,
-                    &decode_prompt.audio_pad_positions,
-                    &audio_rows,
-                    tokenizer,
-                    control,
-                    decode_work_progress,
-                    unstable_decode_text,
-                )?
-            }
-        };
+                run_moss_td_decoder_with_runtime(decoder, decoder_metadata, kv_capacity_plan, max_generated_tokens,
+                    decode_prompt.token_ids, decode_prompt.audio_pad_positions, audio_rows, tokenizer,
+                    Arc::clone(&context.control), context.decode_work_progress_observer().cloned(), context.unstable_decode_text_observer().cloned())
+            },
+        )?;
         // Normalize the model's own inline `[start][end][SNN]` markup into the
         // engine's shared segment representation. The prompt always asks for
         // markers, including when speaker labels are disabled. This layer strips
@@ -1527,7 +935,6 @@ impl MossTdGgmlExecutor {
         })
     }
 }
-
 impl GgmlAsrViewExecutor for MossTdGgmlExecutor {
     fn evict_prepared_runtime_content_id(&self, pack_content_id: &str) {
         MossTdGgmlExecutor::evict_prepared_runtime_content_id(self, pack_content_id);
@@ -1554,23 +961,6 @@ impl GgmlAsrViewExecutor for MossTdGgmlExecutor {
         )
     }
 
-    fn plan_offline_decoder_state(
-        &self,
-        _selected_family: &crate::GgmlFamilyAdapterDescriptor,
-        input: &crate::models::ggml_asr_executor::GgmlAsrDecoderStatePlanningInput<'_>,
-    ) -> Result<crate::models::ggml_asr_executor::GgmlAsrDecoderState, GgmlAsrExecutionError> {
-        let count = if input.backend == GgmlCpuGraphBackend::Cpu
-            && input.request_options.phrase_bias.is_none()
-        {
-            self.cpu
-                .default_prompt_tokens(input.preflight.runtime_source())
-        } else {
-            None
-        };
-        let plan = super::capacity::plan_with_prompt_count(input, count)?;
-        Ok(crate::models::ggml_asr_executor::GgmlAsrDecoderState::planned(plan, input.envelope))
-    }
-
     fn execute_view(
         &self,
         request: &GgmlAsrExecutionViewRequest,
@@ -1593,7 +983,7 @@ impl MossTdGgmlExecutor {
         &self,
         request: &GgmlAsrExecutionViewRequest,
     ) -> Result<GgmlAsrExecutionResult, GgmlAsrExecutionError> {
-        self.execute_inner_with_runtime_mode(request, false)
+        self.execute_inner(request)
             .map_err(|error| GgmlAsrExecutionError::ExecutorFailed {
                 executor_id: MOSS_TD_STREAMING_EXECUTOR_ID,
                 adapter_id: request.selected_family.adapter_id,
@@ -1643,9 +1033,6 @@ mod tests {
     use std::time::Instant;
 
     use crate::arch::builtin_adapter_descriptor;
-    use crate::device::execution_route::{
-        DeviceAddressability, PhysicalResourceKey, ResolvedExecutionRoute, RouteDeviceKind,
-    };
     use crate::ggml_runtime::install_request_backend_override;
     use crate::models::ggml_asr_executor::{GgmlAsrBackendPreference, GgmlAsrPreparedAudioView};
 
@@ -1655,220 +1042,6 @@ mod tests {
     use super::super::speaker_segments::parse_moss_td_speaker_segments;
     use super::*;
 
-    #[test]
-    fn graph_runtime_cache_profile_separates_scheduler_and_threading() {
-        let base = crate::ggml_runtime::GgmlCpuGraphConfig {
-            backend: crate::ggml_runtime::GgmlCpuGraphBackend::Gpu,
-            use_scheduler: false,
-            n_threads: Some(2),
-            ..crate::ggml_runtime::GgmlCpuGraphConfig::conservative_default()
-        };
-        let direct: MossTdGraphRuntimeCacheProfile = base.into();
-        let scheduled: MossTdGraphRuntimeCacheProfile = crate::ggml_runtime::GgmlCpuGraphConfig {
-            use_scheduler: true,
-            ..base
-        }
-        .into();
-        let more_threads: MossTdGraphRuntimeCacheProfile =
-            crate::ggml_runtime::GgmlCpuGraphConfig {
-                n_threads: Some(4),
-                ..base
-            }
-            .into();
-
-        assert_ne!(direct, scheduled);
-        assert_ne!(direct, more_threads);
-    }
-
-    fn exactly_addressable_preference(provider: ExecutionProvider) -> RequestBackendPreference {
-        RequestBackendPreference::Exact(ResolvedExecutionRoute {
-            provider,
-            stable_id: format!("{}0", provider.as_str()),
-            registry_ordinal: 0,
-            kind: RouteDeviceKind::Accelerated,
-            addressability: DeviceAddressability::ExactlyAddressable {
-                physical_key: PhysicalResourceKey::new("0000:01:00.0")
-                    .expect("synthetic physical key"),
-            },
-        })
-    }
-
-    fn direct_gpu_config() -> GgmlCpuGraphConfig {
-        GgmlCpuGraphConfig {
-            backend: GgmlCpuGraphBackend::Gpu,
-            use_scheduler: false,
-            ..GgmlCpuGraphConfig::conservative_default()
-        }
-    }
-
-    #[test]
-    fn native_gqa_candidate_is_vulkan_only_on_discrete_gpu() {
-        let validated = GgmlNativeGqaCapability::Validated;
-        for (provider, expected) in [
-            (
-                ExecutionProvider::Cuda,
-                GgmlNativeGqaCapability::Unsupported,
-            ),
-            (ExecutionProvider::Vulkan, validated),
-            (ExecutionProvider::Hip, GgmlNativeGqaCapability::Unsupported),
-            (
-                ExecutionProvider::Accelerator,
-                GgmlNativeGqaCapability::Unsupported,
-            ),
-            (
-                ExecutionProvider::Unknown,
-                GgmlNativeGqaCapability::Unsupported,
-            ),
-        ] {
-            let preference = exactly_addressable_preference(provider);
-            assert_eq!(
-                moss_td_native_gqa_candidate(
-                    GgmlCpuGraphBackend::Gpu,
-                    Some(&preference),
-                    validated,
-                ),
-                expected,
-            );
-        }
-        assert_eq!(
-            moss_td_native_gqa_candidate(GgmlCpuGraphBackend::Cpu, None, validated),
-            validated,
-        );
-        assert_eq!(
-            moss_td_native_gqa_candidate(GgmlCpuGraphBackend::Metal, None, validated),
-            validated,
-        );
-    }
-
-    #[test]
-    fn unified_runtime_is_ordinary_exact_direct_cuda_hip_or_vulkan_full_device_only() {
-        for provider in [
-            ExecutionProvider::Cuda,
-            ExecutionProvider::Hip,
-            ExecutionProvider::Vulkan,
-        ] {
-            let preference = exactly_addressable_preference(provider);
-            assert!(moss_td_unified_runtime_enabled(
-                true,
-                GgmlCpuGraphBackend::Gpu,
-                Some(&preference),
-                Some(ExecutionPlacement::FullDevice),
-                direct_gpu_config(),
-                direct_gpu_config(),
-            ));
-            assert!(!moss_td_unified_runtime_enabled(
-                false,
-                GgmlCpuGraphBackend::Gpu,
-                Some(&preference),
-                Some(ExecutionPlacement::FullDevice),
-                direct_gpu_config(),
-                direct_gpu_config(),
-            ));
-            assert!(!moss_td_unified_runtime_enabled(
-                true,
-                GgmlCpuGraphBackend::Gpu,
-                Some(&preference),
-                Some(ExecutionPlacement::Hybrid),
-                direct_gpu_config(),
-                direct_gpu_config(),
-            ));
-            assert!(!moss_td_unified_runtime_enabled(
-                true,
-                GgmlCpuGraphBackend::Gpu,
-                Some(&preference),
-                Some(ExecutionPlacement::FullDevice),
-                GgmlCpuGraphConfig {
-                    use_scheduler: true,
-                    ..direct_gpu_config()
-                },
-                direct_gpu_config(),
-            ));
-            assert!(!moss_td_unified_runtime_enabled(
-                true,
-                GgmlCpuGraphBackend::Gpu,
-                Some(&preference),
-                Some(ExecutionPlacement::FullDevice),
-                direct_gpu_config(),
-                GgmlCpuGraphConfig {
-                    backend: GgmlCpuGraphBackend::Cpu,
-                    ..direct_gpu_config()
-                },
-            ));
-        }
-
-        for provider in [
-            ExecutionProvider::Cpu,
-            ExecutionProvider::Metal,
-            ExecutionProvider::Accelerator,
-            ExecutionProvider::Unknown,
-        ] {
-            let preference = exactly_addressable_preference(provider);
-            assert!(!moss_td_unified_runtime_enabled(
-                true,
-                GgmlCpuGraphBackend::Gpu,
-                Some(&preference),
-                Some(ExecutionPlacement::FullDevice),
-                direct_gpu_config(),
-                direct_gpu_config(),
-            ));
-        }
-    }
-
-    #[test]
-    fn unified_system_memory_shape_is_checked_and_phase_exact() {
-        assert_eq!(moss_td_unified_system_memory_shape(17, 29), Ok((46, 46)));
-        assert!(moss_td_unified_system_memory_shape(u64::MAX, 1).is_err());
-    }
-
-    #[test]
-    fn output_plan_partitions_unified_runtime_cache_identity() {
-        let content = PackContentKey::new("sha256:moss-td-output-plan-fixture");
-        let lane = current_execution_lane_key(GgmlCpuGraphBackend::Cpu);
-        let profile = MossTdGraphRuntimeCacheProfile {
-            context_bytes: 0,
-            graph_size: 0,
-            n_threads: None,
-            backend: GgmlCpuGraphBackend::Cpu,
-            use_scheduler: false,
-        };
-        let native_gqa = GgmlNativeGqaCapability::Validated;
-        let full_logits = MossTdUnifiedRuntimeCacheKey {
-            content: content.clone(),
-            lane: lane.clone(),
-            encoder_profile: profile,
-            decoder_profile: profile,
-            native_gqa,
-            output_plan: GgmlDecodeOutputPlan::FullLogits,
-        };
-        let compact = MossTdUnifiedRuntimeCacheKey {
-            content: content.clone(),
-            lane: lane.clone(),
-            encoder_profile: profile,
-            decoder_profile: profile,
-            native_gqa,
-            output_plan: GgmlDecodeOutputPlan::NativeFirstMaxToken,
-        };
-        assert_ne!(full_logits, compact);
-
-        let full_decoder: MossTdDecoderRuntimeCacheKey = (
-            content.clone(),
-            lane.clone(),
-            profile,
-            native_gqa,
-            GgmlDecodeOutputPlan::FullLogits,
-        );
-        let compact_decoder: MossTdDecoderRuntimeCacheKey = (
-            content,
-            lane,
-            profile,
-            native_gqa,
-            GgmlDecodeOutputPlan::NativeFirstMaxToken,
-        );
-        assert_ne!(full_decoder, compact_decoder);
-    }
-
-    /// Real converted local pack (fp16), not committed. It is a weight-bearing
-    /// fixture supplied for opt-in tests, which remain outside weight-free CI.
     fn dev_pack_path() -> Option<PathBuf> {
         crate::testing::external_test_fixture_path(
             "OPENASR_MOSS_TRANSCRIBE_DIARIZE_PACK",
@@ -2141,7 +1314,7 @@ mod tests {
         };
         plan_test_request_decoder_state(&executor, &mut request);
         let result = executor
-            .execute_inner_with_runtime_mode(&request, reference_kv_policy.is_none())
+            .execute_inner(&request)
             .expect("moss-td transcribe");
         Some(result.transcription.segments)
     }
@@ -2256,56 +1429,6 @@ mod tests {
     /// rather than creating another cache entry, and (2) reuse changes nothing
     /// observable: the second call's transcript is byte-for-byte identical to
     /// the first (and to `GOLDEN_JFK_TEXT`).
-    #[test]
-    #[ignore = "requires a local real moss-transcribe-diarize-fp16.oasr pack and \
-                tmp/moss-td/samples/*.wav; runs the CPU reference baseline outside weight-free CI"]
-    fn resident_runtime_cache_hits_on_a_second_transcribe_call_for_the_same_pack() {
-        let executor = MossTdGgmlExecutor::default();
-        let backend = crate::NativeBackend::for_pack_test();
-        let transcribe = || {
-            let _context = backend.begin_executor_fixture_request();
-            transcribe_with_dev_pack_backend_using_executor(
-                &executor,
-                backend.execution_services().clone(),
-                dev_sample_path("jfk.wav"),
-                GgmlAsrBackendPreference::CpuOnly,
-            )
-            .expect("MOSS reuse test requires the real pack and JFK fixture")
-            .0
-        };
-        let first_text = transcribe();
-        let first = backend.execution_services().runtime_receipts().snapshot();
-        assert_eq!(first_text, normalized_golden_text(GOLDEN_JFK_TEXT, 10.59));
-        assert_eq!(
-            executor.encoder_runtimes.usage_for_test().0,
-            1,
-            "first call must retain one idle encoder owner"
-        );
-        assert_eq!(
-            executor.decoder_runtimes.usage_for_test().0,
-            1,
-            "first call must retain one idle decoder owner"
-        );
-
-        let second_text = transcribe();
-        backend.assert_fixture_actor_reused("openasr-moss-td-encoder-owner", &first);
-        backend.assert_fixture_actor_reused("openasr-moss-td-decoder-owner", &first);
-        assert_eq!(
-            second_text, first_text,
-            "reusing the owner-actor runtimes must not change the decode"
-        );
-        assert_eq!(
-            executor.encoder_runtimes.usage_for_test().0,
-            1,
-            "second call must reuse the same idle encoder owner"
-        );
-        assert_eq!(
-            executor.decoder_runtimes.usage_for_test().0,
-            1,
-            "second call must reuse the same idle decoder owner"
-        );
-    }
-
     #[test]
     #[ignore = "requires a local real moss-transcribe-diarize-fp16.oasr pack and \
                 tmp/moss-td/samples/*.wav; runs the CPU reference baseline outside weight-free CI"]

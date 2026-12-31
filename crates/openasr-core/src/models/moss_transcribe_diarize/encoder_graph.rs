@@ -40,9 +40,8 @@ use std::sync::Arc;
 use thiserror::Error;
 
 use crate::ggml_runtime::{
-    GgmlCpuGraphError, GgmlCpuGraphRunner, GgmlLoadedWeightBindingIdentity,
-    GgmlLoadedWeightContext, GgufTensorDataReadError, GgufTensorDataReader, StaticWeightBuilder,
-    StaticWeights,
+    GgmlCpuGraphError, GgmlCpuGraphRunner, GgmlLoadedWeightContext, GgufTensorDataReadError,
+    GgufTensorDataReader, StaticWeightBuilder, StaticWeights,
 };
 use crate::nn::conv::{
     Conv1dParams, ConvActivation, ConvBlockSteps, apply_conv_1d_bias_activation,
@@ -388,14 +387,6 @@ pub(crate) struct MossEncoderRuntime {
 }
 
 impl MossEncoderRuntime {
-    pub(crate) fn graph_lane(&self) -> (crate::ggml_runtime::GgmlCpuGraphBackend, bool) {
-        (self.runner.backend_kind(), self.runner.uses_scheduler())
-    }
-
-    pub(crate) fn loaded_weight_binding_identity(&self) -> GgmlLoadedWeightBindingIdentity {
-        self.runner.loaded_weight_binding_identity(&self.loaded)
-    }
-
     pub(crate) fn new_with_prepared_weights_from_preflight(
         preflight: &crate::ggml_runtime::GgufRuntimeSourcePreflight,
         weights: Arc<MossEncoderWeights>,

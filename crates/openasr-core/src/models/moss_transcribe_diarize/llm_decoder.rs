@@ -41,36 +41,15 @@ pub(crate) struct MossTdDecoderRuntime {
 }
 
 impl MossTdDecoderRuntime {
-    pub(crate) fn graph_lanes(
-        &self,
-    ) -> (
-        (crate::ggml_runtime::GgmlCpuGraphBackend, bool),
-        Option<(crate::ggml_runtime::GgmlCpuGraphBackend, bool)>,
-    ) {
-        (
-            self.whole_decoder.graph_lane(),
-            self.logits_runtime.graph_lane(),
-        )
-    }
-
-    pub(crate) fn loaded_weight_binding_identity(
-        &self,
-    ) -> Option<crate::ggml_runtime::GgmlLoadedWeightBindingIdentity> {
-        self.whole_decoder.loaded_weight_binding_identity()
-    }
-
-    /// Quote the actor-local graph handles from the already-prepared plan.
-    ///
-    /// Accepting the plan instead of a raw layer count keeps runtime admission
-    /// on the same source of truth as materialization.
-    pub(crate) fn quoted_resident_system_memory_bytes(
-        plan: &QwenWholeDecoderPlan,
-    ) -> Result<u64, String> {
-        LlmWholeDecoderGraphExecutor::quoted_retained_system_memory_bytes(plan.layer_count())
-    }
-
     pub(crate) fn resident_system_memory_bytes(&self) -> Result<u64, String> {
-        self.whole_decoder.retained_system_memory_bytes()
+        crate::models::runtime_memory::checked_bytes(
+            [
+                self.whole_decoder.retained_system_memory_bytes()?,
+                self.logits_head.retained_system_memory_bytes()?,
+                self.token_embedding.retained_system_memory_bytes()?,
+            ],
+            "MOSS decoder owner",
+        )
     }
 
     pub(crate) fn new_with_prepared_state_from_preflight(
@@ -125,18 +104,6 @@ impl MossTdDecoderRuntime {
                 })?;
         }
         Ok(self)
-    }
-
-    pub(crate) fn backend_label(&self) -> String {
-        self.whole_decoder.backend_label()
-    }
-
-    pub(crate) fn uses_native_gqa(&self) -> bool {
-        self.whole_decoder.uses_native_gqa()
-    }
-
-    pub(crate) fn supports_graph_reuse(&self) -> bool {
-        self.whole_decoder.supports_graph_reuse()
     }
 
     /// Frees this decoder's per-token grow-to-fit host step buffer. Call

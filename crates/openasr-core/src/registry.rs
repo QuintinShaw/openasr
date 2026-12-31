@@ -3020,18 +3020,6 @@ pub fn load_embedded_signed_catalog(home: &Path) -> Result<ModelCatalog, Catalog
     parse_model_catalog(EMBEDDED_CATALOG_JSON, "<embedded catalog>")
 }
 
-/// Qualification by shipped artifact must not touch the home catalog or its
-/// epoch floor. An invalid embedded snapshot cannot authorize an optimization.
-pub(crate) fn embedded_model_quants(id: &str) -> Option<Vec<CatalogQuant>> {
-    embedded_catalog_fingerprint().ok()?;
-    parse_model_catalog(EMBEDDED_CATALOG_JSON, "<embedded catalog>")
-        .ok()?
-        .models
-        .into_iter()
-        .find(|model| model.id == id)
-        .map(|model| model.quants)
-}
-
 /// The embedded bundled catalog's signature-verified `(catalog_sha256,
 /// catalog_epoch)` fingerprint, with no filesystem side effects (unlike
 /// [`load_embedded_signed_catalog`], this never touches the on-disk
