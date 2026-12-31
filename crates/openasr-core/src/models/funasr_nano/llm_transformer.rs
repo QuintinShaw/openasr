@@ -48,10 +48,7 @@ impl FunasrNanoDecoderRuntime {
         resolved_runtime: ResolvedFamilyRuntimeInput,
     ) -> Result<Self, AudioDecoderError> {
         let contract = funasr_nano_qwen_decoder_contract(&metadata).map_err(|error| {
-            AudioDecoderError::TensorReadFailed(
-                FunasrNanoDecoderMetadata::COMPONENT,
-                error.to_string(),
-            )
+            AudioDecoderError::TensorRead(FunasrNanoDecoderMetadata::COMPONENT, error.to_string())
         })?;
         Self::from_contract(
             preflight,

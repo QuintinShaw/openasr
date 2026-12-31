@@ -3,7 +3,7 @@ use super::kv_seed::{
     seed_qwen_batched_resident_kv_slot,
 };
 use super::{
-    Qwen3AsrKvCacheCapacity, Qwen3AsrLayerKvCacheState, Qwen3AsrLlmFusedLogitsHeadHandles,
+    Qwen3AsrLayerKvCacheState, Qwen3AsrLlmFusedLogitsHeadHandles,
     Qwen3AsrLlmWholeDecoderGraphExecutor, Qwen3AsrLlmWholeStepOutput,
     Qwen3AsrLlmWholeStepTop1Output, QwenReusableDecodeInput, QwenReusableDecodeInputKind,
     qwen_llm_graph_context_bytes, qwen_llm_layer_weights, qwen_llm_stack_config,
@@ -64,17 +64,6 @@ impl Qwen3AsrLlmWholeDecoderGraphExecutor {
         cache_position: usize,
         layer_caches: &[Qwen3AsrLayerKvCacheState],
         rope_theta: f32,
-    ) -> Result<Qwen3AsrLlmWholeStepOutput, GgmlCpuGraphError> {
-        self.run_fresh_step(hidden, cache_position, layer_caches, rope_theta, false)
-    }
-
-    fn run_fresh_step(
-        &mut self,
-        hidden: &[f32],
-        cache_position: usize,
-        layer_caches: &[Qwen3AsrLayerKvCacheState],
-        rope_theta: f32,
-        project_logits: bool,
     ) -> Result<Qwen3AsrLlmWholeStepOutput, GgmlCpuGraphError> {
         let dims = self.dims;
         if hidden.len() != dims.d_model {
@@ -147,17 +136,7 @@ impl Qwen3AsrLlmWholeDecoderGraphExecutor {
         let state = stack.state;
         let kv_inputs = stack.kv_inputs;
         let kv_outputs = stack.kv_outputs;
-        // Project in the same submission without changing KV ownership or
-        // enabling persistent graphs. Output zero owns the selection evidence.
-        let head = self.fused_logits_head.as_ref().filter(|_| project_logits);
-        let primary = match head {
-            Some(head) => (
-                build_fused_full_logits(&self.arena, head, &mut graph, state, 1)?,
-                head.vocab_size,
-            ),
-            None => (state, dims.d_model),
-        };
-        graph.set_output(primary.0)?;
+        graph.set_output(state)?;
 
         graph.set_f32_slice(hidden_tensor, hidden, "qwen_llm_whole_hidden")?;
         for (layer_index, (key_history, value_history)) in kv_inputs.iter().enumerate() {
@@ -175,24 +154,19 @@ impl Qwen3AsrLlmWholeDecoderGraphExecutor {
 
         let mut requested: Vec<(GgmlCpuTensor, usize)> =
             Vec::with_capacity(1 + 2 * self.layers.len());
-        requested.push(primary);
+        requested.push((state, dims.d_model));
         for (k, v) in &kv_outputs {
             requested.push((*k, dims.k_width));
             requested.push((*v, dims.v_width));
         }
         let build_micros = build_started_at.elapsed().as_micros();
         let compute_started_at = std::time::Instant::now();
-        let (mut outputs, evidence) = graph
+        let (mut outputs, _) = graph
             .compute_outputs_f32_with_evidence(&requested)?
             .into_parts();
         let compute_micros = compute_started_at.elapsed().as_micros();
-        let primary = outputs.remove(0);
-        self.last_fused_compute_evidence = head.and(evidence);
-        let (hidden_out, fused_logits) = if head.is_some() {
-            (Vec::new(), Some(primary))
-        } else {
-            (primary, None)
-        };
+        let hidden_out = outputs.remove(0);
+        self.last_fused_compute_evidence = None;
         let mut layer_kv = Vec::with_capacity(self.layers.len());
         for _ in 0..self.layers.len() {
             let k = outputs.remove(0);
@@ -201,98 +175,11 @@ impl Qwen3AsrLlmWholeDecoderGraphExecutor {
         }
         Ok(Qwen3AsrLlmWholeStepOutput {
             hidden: hidden_out,
-            fused_logits,
+            fused_logits: None,
             layer_kv,
             build_micros,
             compute_micros,
         })
-    }
-
-    /// Single-token decode step that transparently prefers the persistent
-    /// reuse graph (`run_step_reused`) whenever the backend supports it
-    /// (`supports_graph_reuse`), falling back to
-    /// the plain per-token graph build (`run_step`) everywhere else --
-    /// byte-identical output either way. This is the one family-agnostic
-    /// entry point every LLM-decoder-stage family driving this executor
-    /// should call instead of `run_step` directly, so a new family gets the
-    /// Metal/GPU graph-reuse speedup for free without re-deriving the
-    /// reuse-eligibility branch itself.
-    pub(crate) fn run_step_auto(
-        &mut self,
-        hidden: &[f32],
-        cache_position: usize,
-        layer_caches: &[Qwen3AsrLayerKvCacheState],
-        capacity: Qwen3AsrKvCacheCapacity,
-        rope_theta: f32,
-    ) -> Result<Qwen3AsrLlmWholeStepOutput, GgmlCpuGraphError> {
-        self.validate_logical_cache_capacity(layer_caches, capacity)?;
-        if self.serial_cpu_resident_kv() {
-            // Non-canonical embedding layouts gather on the host. Use the same
-            // new-row writeback and poisoning as graph-side token lookup.
-            self.run_step_reused_batched(
-                hidden,
-                &[cache_position],
-                rope_theta,
-                capacity.resident_positions(),
-            )
-        } else if self.supports_graph_reuse() {
-            self.run_step_reused(
-                hidden,
-                cache_position,
-                layer_caches,
-                rope_theta,
-                capacity.resident_positions(),
-            )
-        } else {
-            self.run_fresh_step(hidden, cache_position, layer_caches, rope_theta, true)
-        }
-    }
-
-    /// Device-token variant of [`Self::run_step_auto`]. Direct GPU lanes bind
-    /// the canonical token-embedding tensor from the executor's existing
-    /// pack-wide loaded context and run `get_rows` inside the persistent decode
-    /// graph. CPU/scheduler paths return `None` so callers keep their existing
-    /// mmap-backed host gather without changing numerical behavior.
-    pub(crate) fn run_token_step_auto(
-        &mut self,
-        token_id: u32,
-        cache_position: usize,
-        layer_caches: &[Qwen3AsrLayerKvCacheState],
-        capacity: Qwen3AsrKvCacheCapacity,
-        rope_theta: f32,
-    ) -> Result<Option<Qwen3AsrLlmWholeStepOutput>, GgmlCpuGraphError> {
-        self.validate_logical_cache_capacity(layer_caches, capacity)?;
-        if !self.supports_device_token_embedding() {
-            return Ok(None);
-        }
-        self.run_token_step_reused_batched(
-            &[token_id],
-            &[cache_position],
-            rope_theta,
-            capacity.resident_positions(),
-        )
-        .map(Some)
-    }
-
-    pub(super) fn validate_logical_cache_capacity(
-        &self,
-        layer_caches: &[Qwen3AsrLayerKvCacheState],
-        capacity: Qwen3AsrKvCacheCapacity,
-    ) -> Result<(), GgmlCpuGraphError> {
-        if layer_caches.len() != self.layers.len() {
-            return Err(GgmlCpuGraphError::UnsupportedInputs {
-                reason: "whole-decoder layer/cache count mismatch",
-            });
-        }
-        if layer_caches
-            .iter()
-            .any(|cache| cache.max_positions() != capacity.logical_positions())
-        {
-            return Err(GgmlCpuGraphError::UnsupportedInputs {
-                reason: "whole-decoder host KV span does not match planned logical capacity",
-            });
-        }
-        Ok(())
     }
 
     /// Compute a fused device-side top-1 token from an already-materialized
@@ -336,29 +223,6 @@ impl Qwen3AsrLlmWholeDecoderGraphExecutor {
                 validate_fused_top1_token_id(token_id, fused_logits_head.vocab_size)
             })?;
         Ok(Some(token_id))
-    }
-
-    /// Fixed-max decode step that builds the graph ONCE into a persistent session
-    /// and re-runs it every token, refreshing only the inputs (P9 graph reuse).
-    /// The KV history is the full max_positions span with an additive f16 mask
-    /// (0 for valid rows, -inf above) so the graph shape is constant and the
-    /// build and Metal command-buffer encode are amortized across all decode tokens.
-    /// Byte-identical to the growing-KV `run_step`; used on the Metal/scheduler
-    /// path only (see `supports_graph_reuse`).
-    pub(crate) fn run_step_reused(
-        &mut self,
-        hidden: &[f32],
-        cache_position: usize,
-        layer_caches: &[Qwen3AsrLayerKvCacheState],
-        rope_theta: f32,
-        max_positions: usize,
-    ) -> Result<Qwen3AsrLlmWholeStepOutput, GgmlCpuGraphError> {
-        if layer_caches.len() != self.layers.len() {
-            return Err(GgmlCpuGraphError::UnsupportedInputs {
-                reason: "whole-decoder layer/cache count mismatch",
-            });
-        }
-        self.run_hidden_resident_step(hidden, cache_position, rope_theta, max_positions)
     }
 
     pub(crate) fn run_single_slot_hidden_reused(

@@ -3,33 +3,6 @@ use super::*;
 use crate::ggml_runtime::dequantize_q8_0_rows;
 
 #[test]
-fn resident_only_owner_has_no_host_payload_or_system_memory_charge() {
-    let services = crate::models::native_execution_services::test_native_execution_services();
-    let _scope = crate::models::native_execution_services::install_native_execution_services(
-        services.as_ref(),
-    );
-    let capacity = Qwen3AsrKvCacheCapacity::new(4, 8).unwrap();
-    let owner = Qwen3AsrHostKvCacheOwner::try_new(
-        "test.qwen.resident-only",
-        2,
-        capacity,
-        2,
-        32,
-        GgmlKvElementType::F32,
-        Qwen3AsrHostKvMode::ResidentOnly,
-    )
-    .unwrap();
-    assert!(!owner.has_materialized_payload());
-    assert_eq!(
-        services
-            .memory_broker()
-            .usage(&crate::device::execution_memory::MemoryDomainKey::SystemMemory)
-            .committed_bytes,
-        0
-    );
-}
-
-#[test]
 fn materialized_owner_commits_actual_vec_capacities_until_drop() {
     let services = crate::models::native_execution_services::test_native_execution_services();
     let _scope = crate::models::native_execution_services::install_native_execution_services(
@@ -43,7 +16,6 @@ fn materialized_owner_commits_actual_vec_capacities_until_drop() {
         2,
         32,
         GgmlKvElementType::F32,
-        Qwen3AsrHostKvMode::Materialized,
     )
     .unwrap();
     assert!(owner.has_materialized_payload());
@@ -79,7 +51,6 @@ fn admitted_owner_fork_accounts_for_overlap_and_preserves_prefix() {
         2,
         2,
         GgmlKvElementType::F32,
-        Qwen3AsrHostKvMode::Materialized,
     )
     .unwrap();
     source[0]
@@ -134,7 +105,6 @@ fn admitted_owner_reuses_destination_capacity_for_prefix_copy() {
         1,
         2,
         GgmlKvElementType::F32,
-        Qwen3AsrHostKvMode::Materialized,
     )
     .unwrap();
     source[0].write(0, &[1.0, 2.0], &[10.0, 20.0]).unwrap();
@@ -146,7 +116,6 @@ fn admitted_owner_reuses_destination_capacity_for_prefix_copy() {
         1,
         2,
         GgmlKvElementType::F32,
-        Qwen3AsrHostKvMode::Materialized,
     )
     .unwrap();
     let committed_before = services

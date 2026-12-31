@@ -76,21 +76,18 @@ impl FireRedLlmDecoderRuntime {
         let reader =
             crate::models::runtime_preflight::build_runtime_tensor_reader_from_preflight(preflight)
                 .map_err(|error| {
-                    AudioDecoderError::TensorReadFailed(
+                    AudioDecoderError::TensorRead(
                         FireRedLlmDecoderMetadata::COMPONENT,
                         error.to_string(),
                     )
                 })?;
         // Bind the Qwen decoder contract exactly once for plan + tail + compile.
         let contract = firered_llm_qwen_decoder_contract(&metadata).map_err(|error| {
-            AudioDecoderError::TensorReadFailed(
-                FireRedLlmDecoderMetadata::COMPONENT,
-                error.to_string(),
-            )
+            AudioDecoderError::TensorRead(FireRedLlmDecoderMetadata::COMPONENT, error.to_string())
         })?;
         let decoder_plan =
             QwenWholeDecoderPlan::for_qwen_family(&reader, &contract).map_err(|error| {
-                AudioDecoderError::TensorReadFailed(
+                AudioDecoderError::TensorRead(
                     FireRedLlmDecoderMetadata::COMPONENT,
                     error.to_string(),
                 )
@@ -115,10 +112,7 @@ impl FireRedLlmDecoderRuntime {
         };
         let whole_decoder = compile_qwen_whole_decoder_graph_from_prepared_plan(compile_request)
             .map_err(|error| {
-                AudioDecoderError::GraphFailed(
-                    FireRedLlmDecoderMetadata::COMPONENT,
-                    error.to_string(),
-                )
+                AudioDecoderError::Graph(FireRedLlmDecoderMetadata::COMPONENT, error.to_string())
             })?;
         Self::from_graph(
             whole_decoder,

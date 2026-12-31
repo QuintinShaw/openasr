@@ -1,5 +1,5 @@
 use super::{
-    CpuPrefill, Qwen3AsrKvCacheCapacity, Qwen3AsrLayerKvCacheState, Qwen3AsrLlmDecodeDims,
+    CpuPrefill, Qwen3AsrLayerKvCacheState, Qwen3AsrLlmDecodeDims,
     Qwen3AsrLlmWholeDecoderGraphExecutor, Qwen3AsrLlmWholeStepOutput, QwenReusableDecodeInputKind,
     qwen_llm_layer_weights, qwen_llm_stack_config,
 };
@@ -87,8 +87,7 @@ impl Qwen3AsrLlmWholeDecoderGraphExecutor {
     /// backends now share the multi-query policy because wide steps are routed
     /// through the non-flash attention graph (`llm_prefill_uses_flash_attention`)
     /// and are width-safe. Callers that also decode via resident-graph reuse
-    /// must still seed that arena from the same path (prefer
-    /// `run_prefill_auto_last_hidden`); host-cache chunking alone does not
+    /// must still seed that arena; host-cache chunking alone does not
     /// populate the reuse arena.
     pub(crate) fn safe_host_cache_prefill_chunk_size_for(
         &self,
@@ -119,86 +118,6 @@ impl Qwen3AsrLlmWholeDecoderGraphExecutor {
             .backend_capabilities()
             .multi_query_prefill_width_multiple()
             > 1
-    }
-
-    /// Prompt prefill for families that keep the plain "whole prompt as one
-    /// `run_prefill` call" CPU path (no HIP/GPU chunk tuning) but still want
-    /// `run_step_auto`'s Metal/GPU decode-graph reuse: `run_step_auto` and
-    /// bulk `run_prefill` cannot be mixed for one utterance, because the
-    /// persistent resident-KV graph `run_step_auto` builds on its first call
-    /// is zero-initialized and only ever gets a prompt token's real K/V by
-    /// that token flowing through the SAME resident arena -- a prompt
-    /// prefilled instead through the bulk host-cache `run_prefill` never
-    /// touches that arena, so decode would resume attending over a KV
-    /// history that was never populated for the prompt span.
-    ///
-    /// This seeds the resident arena via `run_prefill_into_reused_batched`
-    /// (`n_seq=1`): ONE graph build plus ONE batched compute over the whole
-    /// prompt, exactly like bulk `run_prefill`'s own single-shot efficiency,
-    /// except its `set_rows` writes land in the persistent resident arena
-    /// instead of a growing/host-cache graph. An earlier version of this
-    /// method instead replayed the prompt token-by-token through
-    /// `run_step_auto`: correct, but serializing what is otherwise one wide
-    /// batched matmul into N narrow batch-1 matmuls (plus N Metal dispatches)
-    /// measured slower than bulk prefill outright on an M1 (151 tokens: 8.4s
-    /// bulk vs 14.6-19.0s serialized) -- a real loss, not merely "no gain",
-    /// so it was replaced with this batched seeding instead.
-    /// Returns `None` when the backend does not support graph reuse, so the
-    /// caller falls back to its own bulk `run_prefill` + host-cache KV write.
-    pub(crate) fn run_prefill_auto_last_hidden(
-        &mut self,
-        token_major_values: &[f32],
-        token_count: usize,
-        layer_caches: &[Qwen3AsrLayerKvCacheState],
-        capacity: Qwen3AsrKvCacheCapacity,
-        rope_theta: f32,
-        control: &std::sync::Arc<crate::api::backend::TranscriptionControl>,
-    ) -> Result<Option<Vec<f32>>, GgmlCpuGraphError> {
-        self.validate_logical_cache_capacity(layer_caches, capacity)?;
-        if !self.supports_graph_reuse() {
-            return Ok(None);
-        }
-        let step = self.run_prefill_into_reused_batched(
-            token_major_values,
-            token_count,
-            1,
-            capacity.resident_positions(),
-            rope_theta,
-            control,
-        )?;
-        Ok(Some(step.hidden))
-    }
-
-    /// Device-resident counterpart to [`Self::run_prefill_auto_last_hidden`].
-    /// Canonical prompt token embeddings are gathered from the pack-bound
-    /// embedding tensor inside each resident prefill graph; encoder-produced
-    /// audio rows replace only the declared contiguous placeholder span via
-    /// `ggml_set_rows`. CPU/non-reuse backends return `None` so family wrappers
-    /// retain their existing host gather + splice fallback.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn run_token_prefill_auto_last_hidden(
-        &mut self,
-        token_ids: &[u32],
-        audio_rows: &[f32],
-        audio_positions: &[usize],
-        layer_caches: &[Qwen3AsrLayerKvCacheState],
-        capacity: Qwen3AsrKvCacheCapacity,
-        rope_theta: f32,
-        control: &std::sync::Arc<crate::api::backend::TranscriptionControl>,
-    ) -> Result<Option<Vec<f32>>, GgmlCpuGraphError> {
-        self.validate_logical_cache_capacity(layer_caches, capacity)?;
-        if !self.supports_device_token_embedding() {
-            return Ok(None);
-        }
-        self.run_token_prefill_into_reused(
-            token_ids,
-            audio_rows,
-            audio_positions,
-            capacity.resident_positions(),
-            rope_theta,
-            control,
-        )
-        .map(Some)
     }
 
     pub(crate) fn run_token_prefill_into_reused(

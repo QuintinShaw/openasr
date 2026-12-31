@@ -50,8 +50,8 @@ pub(crate) use contract::{
     QwenDecoderVariant, QwenFamilyDecoderProfile, QwenFamilyLlmLayerTensorNames,
 };
 pub(crate) use kv::{
-    Qwen3AsrHostKvCacheOwner, Qwen3AsrHostKvMode, Qwen3AsrKvCacheCapacity,
-    Qwen3AsrKvCacheCapacityError, Qwen3AsrLayerKvCacheState,
+    Qwen3AsrHostKvCacheOwner, Qwen3AsrKvCacheCapacity, Qwen3AsrKvCacheCapacityError,
+    Qwen3AsrLayerKvCacheState,
 };
 pub(crate) use logits::{
     DEFAULT_RMS_NORM_EPSILON, Qwen3AsrLlmLogitsHead, Qwen3AsrLlmLogitsHeadError,
@@ -401,10 +401,6 @@ impl Qwen3AsrLlmWholeDecoderGraphExecutor {
 
     pub(crate) fn layer_count(&self) -> usize {
         self.layers.len()
-    }
-
-    pub(crate) fn kv_cache_spec(&self) -> LlmKvCacheSpec {
-        self.kv_cache_spec
     }
 
     /// Set the host/resident KV element-type policy for this decoder.

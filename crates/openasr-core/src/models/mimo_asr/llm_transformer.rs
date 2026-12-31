@@ -43,18 +43,15 @@ impl MimoLlmDecoderRuntime {
         let reader =
             crate::models::runtime_preflight::build_runtime_tensor_reader_from_preflight(preflight)
                 .map_err(|error| {
-                    AudioDecoderError::TensorReadFailed(
-                        MimoLlmMetadata::COMPONENT,
-                        error.to_string(),
-                    )
+                    AudioDecoderError::TensorRead(MimoLlmMetadata::COMPONENT, error.to_string())
                 })?;
         // Bind the Qwen decoder contract exactly once for plan + tail + compile.
         let contract = mimo_asr_qwen_decoder_contract(&metadata).map_err(|error| {
-            AudioDecoderError::TensorReadFailed(MimoLlmMetadata::COMPONENT, error.to_string())
+            AudioDecoderError::TensorRead(MimoLlmMetadata::COMPONENT, error.to_string())
         })?;
         let decoder_plan =
             QwenWholeDecoderPlan::for_qwen_family(&reader, &contract).map_err(|error| {
-                AudioDecoderError::TensorReadFailed(MimoLlmMetadata::COMPONENT, error.to_string())
+                AudioDecoderError::TensorRead(MimoLlmMetadata::COMPONENT, error.to_string())
             })?;
         let QwenDecoderTail {
             logits_head,
@@ -83,9 +80,7 @@ impl MimoLlmDecoderRuntime {
                 resolved_runtime,
             },
         )
-        .map_err(|error| {
-            AudioDecoderError::GraphFailed(MimoLlmMetadata::COMPONENT, error.to_string())
-        })?;
+        .map_err(|error| AudioDecoderError::Graph(MimoLlmMetadata::COMPONENT, error.to_string()))?;
         // The graph constructor has copied/bound every planned tensor handle;
         // release the heap-heavy transient plan before materializing the token
         // embedding so construction peak follows the quoted phase topology.

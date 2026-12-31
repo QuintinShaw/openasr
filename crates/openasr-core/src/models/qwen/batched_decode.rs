@@ -46,7 +46,7 @@ use crate::nn::causal_lm::Qwen3AsrPromptTokenInput;
 #[cfg(test)]
 use crate::nn::causal_lm::qwen_runtime_graph_config;
 use crate::nn::causal_lm::{
-    Qwen3AsrHostKvCacheOwner, Qwen3AsrHostKvMode, Qwen3AsrKvCacheCapacity, Qwen3AsrLlmLogitsHead,
+    Qwen3AsrHostKvCacheOwner, Qwen3AsrKvCacheCapacity, Qwen3AsrLlmLogitsHead,
     Qwen3AsrLlmLogitsHeadRuntime, Qwen3AsrLlmWholeDecoderGraphExecutor, QwenQkvExecutionMode,
     QwenWholeDecoderPlan, resolve_qwen_family_production_kv_cache_policy,
 };
@@ -1724,7 +1724,6 @@ impl Qwen3AsrBatchSlot {
             job.metadata.llm_kv_heads,
             job.metadata.llm_head_dim,
             host,
-            Qwen3AsrHostKvMode::Materialized,
         )
         .map_err(|reason| Qwen3AsrServeBatchError::DecodeFailed { reason })?;
         let stop_token_ids = build_seq2seq_greedy_stop_token_ids(&job.decode_config);
@@ -1783,7 +1782,6 @@ impl Qwen3AsrBatchSlot {
             metadata.llm_kv_heads,
             metadata.llm_head_dim,
             host,
-            Qwen3AsrHostKvMode::Materialized,
         )
         .map_err(|reason| Qwen3AsrServeBatchError::DecodeFailed { reason })?;
         for cache in layers.iter_mut() {

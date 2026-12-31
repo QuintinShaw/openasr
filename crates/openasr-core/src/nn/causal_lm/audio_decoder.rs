@@ -39,13 +39,13 @@ pub(crate) trait AudioDecoderMetadata {
 #[derive(Debug, Error)]
 pub(crate) enum AudioDecoderError {
     #[error("{0} tensor read failed: {1}")]
-    TensorReadFailed(&'static str, String),
+    TensorRead(&'static str, String),
     #[error("{0} graph failed: {1}")]
-    GraphFailed(&'static str, String),
+    Graph(&'static str, String),
     #[error("{0} token-embedding gather failed: {1}")]
-    TokenEmbeddingFailed(&'static str, String),
+    TokenEmbedding(&'static str, String),
     #[error("{0} logits head failed: {1}")]
-    LogitsHeadFailed(&'static str, String),
+    LogitsHead(&'static str, String),
 }
 
 pub(crate) struct QwenAudioDecoder<M> {
@@ -60,9 +60,9 @@ impl<M: AudioDecoderMetadata> QwenAudioDecoder<M> {
     pub(crate) fn map_tail_load_error(error: QwenDecoderTailLoadError) -> AudioDecoderError {
         match error {
             QwenDecoderTailLoadError::TokenEmbedding(error) => {
-                AudioDecoderError::TokenEmbeddingFailed(M::COMPONENT, error.to_string())
+                AudioDecoderError::TokenEmbedding(M::COMPONENT, error.to_string())
             }
-            other => AudioDecoderError::LogitsHeadFailed(M::COMPONENT, other.to_string()),
+            other => AudioDecoderError::LogitsHead(M::COMPONENT, other.to_string()),
         }
     }
 
@@ -78,9 +78,9 @@ impl<M: AudioDecoderMetadata> QwenAudioDecoder<M> {
         let backend = resolved_runtime.backend();
         let reader =
             crate::models::runtime_preflight::build_runtime_tensor_reader_from_preflight(preflight)
-                .map_err(|e| AudioDecoderError::TensorReadFailed(M::COMPONENT, e.to_string()))?;
+                .map_err(|e| AudioDecoderError::TensorRead(M::COMPONENT, e.to_string()))?;
         let plan = super::QwenWholeDecoderPlan::for_qwen_family(&reader, contract)
-            .map_err(|e| AudioDecoderError::TensorReadFailed(M::COMPONENT, e.to_string()))?;
+            .map_err(|e| AudioDecoderError::TensorRead(M::COMPONENT, e.to_string()))?;
         let super::QwenDecoderTail {
             logits_head,
             token_embedding,
@@ -101,7 +101,7 @@ impl<M: AudioDecoderMetadata> QwenAudioDecoder<M> {
                 resolved_runtime,
             },
         )
-        .map_err(|e| AudioDecoderError::GraphFailed(M::COMPONENT, e.to_string()))?;
+        .map_err(|e| AudioDecoderError::Graph(M::COMPONENT, e.to_string()))?;
         // Preserve the original single-prompt CPU attention boundary: no
         // intermediate reference rounding until all prompt queries complete.
         Self::from_graph(
@@ -120,14 +120,13 @@ impl<M: AudioDecoderMetadata> QwenAudioDecoder<M> {
         metadata: M,
         backend: GgmlCpuGraphBackend,
     ) -> Result<Self, AudioDecoderError> {
-        let logits_runtime = if backend == GgmlCpuGraphBackend::Cpu
-            && whole_decoder.supports_graph_reuse()
-        {
-            logits_head.new_decoder_runtime(backend, whole_decoder.loaded_weights(), true)
-        } else {
-            logits_head.new_runtime(backend)
-        }
-        .map_err(|error| AudioDecoderError::LogitsHeadFailed(M::COMPONENT, error.to_string()))?;
+        let logits_runtime =
+            if backend == GgmlCpuGraphBackend::Cpu && whole_decoder.supports_graph_reuse() {
+                logits_head.new_decoder_runtime(backend, whole_decoder.loaded_weights(), true)
+            } else {
+                logits_head.new_runtime(backend)
+            }
+            .map_err(|error| AudioDecoderError::LogitsHead(M::COMPONENT, error.to_string()))?;
         Ok(Self {
             whole_decoder,
             logits_head,

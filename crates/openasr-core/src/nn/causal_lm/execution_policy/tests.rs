@@ -3,12 +3,12 @@ use crate::ggml_runtime::{
     GgmlBackendCapabilities, GgmlCpuGraphBackend as Backend, GgmlDecodeOutputPlan as Output,
     GgmlDecodeReuseMode as Reuse, GgmlNativeGqaCapability as Gqa,
 };
+use crate::nn::causal_lm::CpuPrefill;
 use crate::nn::causal_lm::audio_decoder::cpu_split_weights;
 use crate::nn::causal_lm::prefill::{
     even_prefill_chunk_len, qwen_llm_prefill_uses_flash_attention_for_backend,
     qwen_llm_safe_gpu_prefill_query_tokens_for_backend,
 };
-use crate::nn::causal_lm::{CpuPrefill, Qwen3AsrHostKvMode};
 use crate::nn::decoder::{LlmKvCacheSpec, resolve_production_llm_kv_cache_policy};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -79,7 +79,7 @@ struct LlmExecutionPolicy {
     native_gqa: bool,
     decoder_scheduler: bool,
     reuse: Reuse,
-    storage: Qwen3AsrHostKvMode,
+    resident_storage: bool,
     kv: LlmKvCacheSpec,
     prefill: Prefill,
     prefill_width_multiple: usize,
@@ -159,11 +159,7 @@ impl LlmExecutionPolicy {
             native_gqa,
             decoder_scheduler: f.decoder_scheduler,
             reuse: f.reuse,
-            storage: if resident && !batch {
-                Qwen3AsrHostKvMode::ResidentOnly
-            } else {
-                Qwen3AsrHostKvMode::Materialized
-            },
+            resident_storage: resident && !batch,
             // The legacy constructor authorizes Q8 by backend/geometry, with
             // native GQA and flash guaranteed on admitted CPU/Metal routes.
             kv: resolve_production_llm_kv_cache_policy(
@@ -262,7 +258,6 @@ fn facts(backend: Backend, name: &str) -> LlmExecutionFacts<'static> {
 fn admitted_routes_match_legacy_storage_owner_and_prefill() {
     use Owner::{Batch, Split, Unified};
     use Prefill::{BatchHostSeed, HostBulk, HostChunks, Resident};
-    use Qwen3AsrHostKvMode::{Materialized, ResidentOnly};
     let mut cpu = facts(Backend::Cpu, "CPU");
     cpu.reuse = Reuse::FreshGraph;
     cpu.full_device = false;
@@ -296,15 +291,8 @@ fn admitted_routes_match_legacy_storage_owner_and_prefill() {
         unified_gpu,
     };
     for (input, owner, prefill, storage, qkv, align) in [
-        (cpu, Split, host(8), Materialized, Qkv::FusedArena, 1),
-        (
-            cpu_small,
-            Unified,
-            resident(32),
-            ResidentOnly,
-            Qkv::FusedArena,
-            1,
-        ),
+        (cpu, Split, host(8), false, Qkv::FusedArena, 1),
+        (cpu_small, Unified, resident(32), true, Qkv::FusedArena, 1),
         (
             LlmExecutionFacts {
                 linux_x86_64: true,
@@ -312,7 +300,7 @@ fn admitted_routes_match_legacy_storage_owner_and_prefill() {
             },
             Unified,
             resident(32),
-            ResidentOnly,
+            true,
             Qkv::BindPackOrStage,
             1,
         ),
@@ -324,26 +312,12 @@ fn admitted_routes_match_legacy_storage_owner_and_prefill() {
             },
             Unified,
             resident(32),
-            ResidentOnly,
+            true,
             Qkv::FusedArena,
             1,
         ),
-        (
-            rumble_cpu,
-            Split,
-            host(128),
-            Materialized,
-            Qkv::BindPackOrStage,
-            1,
-        ),
-        (
-            metal,
-            Unified,
-            resident(128),
-            ResidentOnly,
-            Qkv::BindPackOrStage,
-            1,
-        ),
+        (rumble_cpu, Split, host(128), false, Qkv::BindPackOrStage, 1),
+        (metal, Unified, resident(128), true, Qkv::BindPackOrStage, 1),
         (
             LlmExecutionFacts {
                 batch_limit: 4,
@@ -351,7 +325,7 @@ fn admitted_routes_match_legacy_storage_owner_and_prefill() {
             },
             batch(4, true),
             BatchHostSeed { limit: 8 },
-            Materialized,
+            false,
             Qkv::BindPackOrStage,
             1,
         ),
@@ -364,7 +338,7 @@ fn admitted_routes_match_legacy_storage_owner_and_prefill() {
             },
             batch(1, false),
             BatchHostSeed { limit: 8 },
-            Materialized,
+            false,
             Qkv::FusedArena,
             1,
         ),
@@ -376,18 +350,11 @@ fn admitted_routes_match_legacy_storage_owner_and_prefill() {
             },
             Unified,
             resident(128),
-            ResidentOnly,
+            true,
             Qkv::BindPackOrStage,
             1,
         ),
-        (
-            cuda,
-            Unified,
-            resident(256),
-            ResidentOnly,
-            Qkv::BindPackOrStage,
-            1,
-        ),
+        (cuda, Unified, resident(256), true, Qkv::BindPackOrStage, 1),
         (
             LlmExecutionFacts {
                 exact_discrete_route: false,
@@ -396,7 +363,7 @@ fn admitted_routes_match_legacy_storage_owner_and_prefill() {
             },
             Split,
             resident(256),
-            ResidentOnly,
+            true,
             Qkv::FusedArena,
             1,
         ),
@@ -407,7 +374,7 @@ fn admitted_routes_match_legacy_storage_owner_and_prefill() {
             },
             batch(8, true),
             BatchHostSeed { limit: 8 },
-            Materialized,
+            false,
             Qkv::BindPackOrStage,
             1,
         ),
@@ -418,7 +385,7 @@ fn admitted_routes_match_legacy_storage_owner_and_prefill() {
             },
             Unified,
             resident(256),
-            ResidentOnly,
+            true,
             Qkv::FusedArena,
             2,
         ),
@@ -429,18 +396,18 @@ fn admitted_routes_match_legacy_storage_owner_and_prefill() {
             },
             Split,
             HostBulk,
-            Materialized,
+            false,
             Qkv::FusedArena,
             2,
         ),
-        (unknown, Split, HostBulk, Materialized, Qkv::FusedArena, 1),
+        (unknown, Split, HostBulk, false, Qkv::FusedArena, 1),
     ] {
         let policy = LlmExecutionPolicy::resolve(input);
         assert_eq!(
             (
                 policy.owner,
                 policy.prefill,
-                policy.storage,
+                policy.resident_storage,
                 policy.qkv(true),
                 policy.prefill_width_multiple
             ),
@@ -516,7 +483,7 @@ fn graph_and_request_capabilities_are_independent() {
                 baseline.owner == Owner::Unified,
                 backend != Backend::Cpu && has(0) && full_device && !decoder_scheduler
             );
-            assert_eq!(baseline.storage == Qwen3AsrHostKvMode::ResidentOnly, has(0));
+            assert_eq!(baseline.resident_storage, has(0));
         }
     }
 }

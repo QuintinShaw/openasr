@@ -196,15 +196,6 @@ pub(crate) struct Qwen3AsrLayerKvCacheHistory<'a> {
     pub values_q8: Option<&'a [u8]>,
 }
 
-/// Whether one Qwen-shaped execution route owns a Rust host KV payload.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Qwen3AsrHostKvMode {
-    /// CPU/growing-graph and serve-batch refill paths read and update host KV.
-    Materialized,
-    /// Single-sequence persistent graph reuse keeps K/V entirely resident.
-    ResidentOnly,
-}
-
 /// One transactionally-admitted host-KV owner for every layer of a
 /// Qwen-shaped decoder invocation.
 ///
@@ -214,7 +205,6 @@ pub(crate) enum Qwen3AsrHostKvMode {
 pub(crate) struct Qwen3AsrHostKvCacheOwner(SystemMemoryOwner<Vec<Qwen3AsrLayerKvCacheState>>);
 
 impl Qwen3AsrHostKvCacheOwner {
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn try_new(
         resource_id: &'static str,
         layer_count: usize,
@@ -222,59 +212,41 @@ impl Qwen3AsrHostKvCacheOwner {
         kv_heads: usize,
         head_dim: usize,
         element_type: GgmlKvElementType,
-        mode: Qwen3AsrHostKvMode,
     ) -> Result<Self, String> {
         let logical_positions = capacity.logical_positions();
-        match mode {
-            Qwen3AsrHostKvMode::ResidentOnly => {
-                let layers = build_empty_layers(
-                    layer_count,
-                    logical_positions,
-                    kv_heads,
-                    head_dim,
-                    element_type,
-                )?;
-                Ok(Self(SystemMemoryOwner::without_allocation(layers)))
+        let quoted_bytes = qwen_host_kv_quoted_bytes(
+            layer_count,
+            logical_positions,
+            kv_heads,
+            head_dim,
+            element_type,
+        )?;
+        let allocate_layers = || -> Result<(Vec<Qwen3AsrLayerKvCacheState>, u64), String> {
+            let mut layers = build_empty_layers(
+                layer_count,
+                logical_positions,
+                kv_heads,
+                head_dim,
+                element_type,
+            )?;
+            for layer in &mut layers {
+                layer.materialize_storage_for_owner()?;
             }
-            Qwen3AsrHostKvMode::Materialized => {
-                let quoted_bytes = qwen_host_kv_quoted_bytes(
-                    layer_count,
-                    logical_positions,
-                    kv_heads,
-                    head_dim,
-                    element_type,
-                )?;
-                let allocate_layers =
-                    || -> Result<(Vec<Qwen3AsrLayerKvCacheState>, u64), String> {
-                        let mut layers = build_empty_layers(
-                            layer_count,
-                            logical_positions,
-                            kv_heads,
-                            head_dim,
-                            element_type,
-                        )?;
-                        for layer in &mut layers {
-                            layer.materialize_storage_for_owner()?;
-                        }
-                        let actual_bytes =
-                            qwen_host_kv_actual_capacity_bytes(&layers, layers.capacity())?;
-                        Ok((layers, actual_bytes))
-                    };
-                let quote =
-                    SystemMemoryAllocationQuote::new(resource_id, quoted_bytes, quoted_bytes)
-                        .map_err(|error| error.to_string())?;
-                let owner = SystemMemoryOwner::try_allocate(quote, || {
-                    let (layers, actual_bytes) = allocate_layers()?;
-                    Ok(SystemMemoryAllocationOutcome::new(
-                        layers,
-                        actual_bytes,
-                        actual_bytes,
-                    ))
-                })
-                .map_err(|error| error.to_string())?;
-                Ok(Self(owner))
-            }
-        }
+            let actual_bytes = qwen_host_kv_actual_capacity_bytes(&layers, layers.capacity())?;
+            Ok((layers, actual_bytes))
+        };
+        let quote = SystemMemoryAllocationQuote::new(resource_id, quoted_bytes, quoted_bytes)
+            .map_err(|error| error.to_string())?;
+        let owner = SystemMemoryOwner::try_allocate(quote, || {
+            let (layers, actual_bytes) = allocate_layers()?;
+            Ok(SystemMemoryAllocationOutcome::new(
+                layers,
+                actual_bytes,
+                actual_bytes,
+            ))
+        })
+        .map_err(|error| error.to_string())?;
+        Ok(Self(owner))
     }
 
     #[allow(dead_code)] // Reconciled by aggregate decoder owners.
@@ -666,6 +638,7 @@ impl Qwen3AsrLayerKvCacheState {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn max_positions(&self) -> usize {
         self.max_positions
     }
