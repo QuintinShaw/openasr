@@ -3438,8 +3438,7 @@ mod tests {
                 .expect("populate cross cache");
             incremental_runtime
                 .compute_step_output(&prompt.token_ids)
-                .expect("prefill logits")
-                .logits;
+                .expect("prefill logits");
             let mut next_prefix = prompt.token_ids.clone();
             next_prefix.push(0);
             let incremental_logits = incremental_runtime
@@ -3500,10 +3499,7 @@ mod tests {
                 loaded
                     .populate_cross_attention_cache(&encoder_output)
                     .unwrap();
-                loaded
-                    .compute_step_output(&prompt.token_ids)
-                    .unwrap()
-                    .logits;
+                loaded.compute_step_output(&prompt.token_ids).unwrap();
                 let actual = loaded.compute_step_output(&next_prefix).unwrap().logits;
                 assert!(actual.iter().all(|value| value.is_finite()));
                 assert_logits_select_same_token(&actual, &full_logits, "loaded reusable");

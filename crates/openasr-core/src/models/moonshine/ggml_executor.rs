@@ -1008,12 +1008,10 @@ fn moonshine_execute_error_to_ggml(
     error: MoonshineGgmlExecutorError,
     request: &GgmlAsrExecutionViewRequest,
 ) -> GgmlAsrExecutionError {
-    match error {
-        error => GgmlAsrExecutionError::ExecutorFailed {
-            executor_id: GgmlAsrViewExecutor::executor_id(executor),
-            adapter_id: request.selected_family.adapter_id,
-            reason: error.to_string(),
-        },
+    GgmlAsrExecutionError::ExecutorFailed {
+        executor_id: GgmlAsrViewExecutor::executor_id(executor),
+        adapter_id: request.selected_family.adapter_id,
+        reason: error.to_string(),
     }
 }
 

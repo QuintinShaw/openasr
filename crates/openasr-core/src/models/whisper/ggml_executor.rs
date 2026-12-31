@@ -3848,12 +3848,10 @@ impl WhisperGgmlExecutor {
             request.resolved_runtime.backend(),
             request.resolved_runtime.reuse_mode(),
         )
-        .map_err(|error| match error {
-            error => GgmlAsrExecutionError::ExecutorFailed {
-                executor_id: GgmlAsrViewExecutor::executor_id(self),
-                adapter_id: request.selected_family.adapter_id,
-                reason: error.to_string(),
-            },
+        .map_err(|error| GgmlAsrExecutionError::ExecutorFailed {
+            executor_id: GgmlAsrViewExecutor::executor_id(self),
+            adapter_id: request.selected_family.adapter_id,
+            reason: error.to_string(),
         })?;
 
         let stop_reason = output.stop_reason;
