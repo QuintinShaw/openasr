@@ -52,7 +52,7 @@ cargo run -p openasr-cli -- transcribe fixtures/jfk.wav --model whisper-small --
 Default tests stay deterministic, local, and network-free.
 
 ```bash
-cargo nextest run --workspace   # or: cargo test
+cargo nextest run --workspace
 ```
 
 Do not require model weights, runtime binaries, private data, or network access in
@@ -101,6 +101,10 @@ cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo nextest run --workspace
 ```
+
+For model-family changes, run `cargo xtask family conformance --profile-id <profile-id>`
+**instead of** the standalone nextest command. It validates the ID and runs the
+full workspace suite plus the global family checks.
 
 ## Docs expectations
 

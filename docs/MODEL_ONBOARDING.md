@@ -263,6 +263,11 @@ Python metadata scanner or copy path; the CLI owns copy, sync, verification,
 read-only sealing, and cleanup of invalid stages. The receipt is data-only
 release evidence, not a replacement for the in-process `VerifiedPack` proof.
 
+Run `cargo xtask family conformance --profile-id <profile-id>` once for the
+weight-free checks: inventory drift, `cargo nextest run --workspace`, publish-model
+Python tests, catalog regeneration (`--check`), and static GPU weight placement.
+The optional ID must match a registered profile; it does not limit the checks.
+
 Conformance obligations have two distinct gates. Omitting a typed conformance
 profile or gate declaration is a compile-time/weight-free-CI failure. Real
 weights, backend smoke, and benchmark receipts remain release/manual gates
@@ -289,7 +294,7 @@ on the rendered card.
 proves the *numbers* are right; it says nothing about which backend actually
 computed them, because ggml produces the same output on CPU or GPU. Run the
 [GPU weight placement gate](../scripts/gpu-weight-placement-gate.sh) as well --
-`scripts/gpu-weight-placement-gate.sh` plus a one-shot `GGML_SCHED_DEBUG=2`
+the static check included in `family conformance` plus a one-shot `GGML_SCHED_DEBUG=2`
 real forward pass -- so a new encoder/decoder that quietly uploads its weights
 per-request (and is therefore pinned to CPU under any GPU backend) doesn't
 pass review on golden-diff output alone. This is exactly how Dolphin's and

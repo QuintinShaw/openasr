@@ -123,8 +123,6 @@ jobs:
         run: cargo xtask family export-inventory --check
       - name: Catalog drift gate
         run: tooling/publish-model/scripts/regenerate_all.sh --check
-      - name: Catalog consistency gate
-        run: python3 tooling/publish-model/scripts/check_catalog_consistency.py
       - name: Check measured evidence for new or changed public models
         if: github.event_name == 'pull_request'
         run: |
@@ -146,6 +144,7 @@ jobs:
         run: python3 -c 'import numpy; print(numpy.__version__)'
       - name: Public source hygiene gate
         run: python3 tooling/check_public_source_hygiene.py
+      # GateCliTest runs check_catalog_consistency.py on the committed registry.
       - name: Python helper gates
         run: |
           python3 -m unittest discover -s tooling/publish-model/scripts -p '*_test.py'
@@ -199,10 +198,6 @@ jobs:
           cargo fmt --check --manifest-path tooling/system-audio-check/Cargo.toml
           cargo test --locked --manifest-path tooling/system-audio-check/Cargo.toml -- --nocapture
           cargo check --locked --manifest-path tooling/system-audio-check/Cargo.toml --target x86_64-pc-windows-msvc
-      - name: Golden diff gate
-        run: cargo test -p openasr-core golden_diff -- --nocapture
-      - name: Catalog signature gate
-        run: cargo test -p openasr-core bundled_catalog_signature_verifies_committed_catalog_and_epoch -- --nocapture
       - uses: taiki-e/install-action@nextest
       - name: Workspace tests
         run: cargo nextest run --workspace

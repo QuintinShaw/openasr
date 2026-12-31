@@ -14,7 +14,7 @@
 
 - [ ] `cargo fmt --check`
 - [ ] `cargo clippy --all-targets -- -D warnings`
-- [ ] `cargo nextest run --workspace`
+- [ ] `cargo nextest run --workspace` (included in `family conformance`)
 - [ ] `cargo test --workspace --doc`
 - [ ] `cargo deny check`
 
@@ -26,6 +26,7 @@
 
 - [ ] I followed the root `AGENTS.md` model-family onboarding entry point and
       ran `cargo xtask family conformance --profile-id <profile-id>`.
+      The ID is validated; checks run globally.
 - [ ] I stated `core-only`, `staged release candidate`, or `public-ready`; I listed
       remaining requirements for the agreed target. Full onboarding includes
       [measured qualification](../docs/MODEL_ONBOARDING.md#step-4--gate-the-pack-runtime-and-output).
