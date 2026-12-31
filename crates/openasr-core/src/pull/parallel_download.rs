@@ -15,10 +15,10 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     PullError, PullProgress,
+    download::{DownloadedPartial, cleanup_partial},
     download_policy::{PullOptions, SegmentLowSpeedWindow, SegmentThroughputReference},
     file_size_and_sha256,
     http_download::{ByteRange, DownloadClient},
-    model_download::{DownloadedPartial, cleanup_partial},
     segment_worker::{
         SEGMENT_MAX_RETRIES, SegmentEvent, SegmentWriteOutcome, run_segment_worker,
         write_segment_body,
@@ -130,7 +130,7 @@ pub(super) fn segment_range(index: usize, size_bytes: u64, segment_bytes: u64) -
 /// stall on out-of-order bytes to hash them in file order, which defeats the
 /// point of concurrency. Instead, integrity is checked once, the same way an
 /// already-fully-resumed single-stream download is
-/// (`download_with_retries`' `resume_from == target.size_bytes` shortcut):
+/// (`download_with_retries`' complete-partial shortcut):
 /// after every segment is marked done, `download_parallel_attempt` rereads
 /// the whole file and compares its sha256 against the catalog-pinned digest
 /// in `verify_partial_and_install`, exactly like every other pull path. The
@@ -156,8 +156,8 @@ pub(super) struct SegmentedPartialMeta {
     /// The ETag every segment's response is checked against
     /// (`fetch_segment_once`); `None` when the source sent no ETag at all,
     /// in which case cross-segment consistency can't be checked and the
-    /// final sha256 comparison is the only integrity gate (same gap the
-    /// single-stream path already has today).
+    /// final sha256 comparison is the only integrity gate, as for a
+    /// single-stream response without an ETag.
     pub(super) etag: Option<String>,
     pub(super) segments_done: Vec<bool>,
     pub(super) updated_at_unix_seconds: u64,

@@ -8,6 +8,7 @@ mod backend_install;
 mod backend_objects;
 mod backend_preparation;
 mod backend_verify;
+mod download;
 mod download_policy;
 mod error;
 mod http_download;
@@ -95,9 +96,8 @@ use std::collections::BTreeSet;
 
 #[cfg(test)]
 use backend_download::{
-    backend_partial_paths, check_backend_head, download_backend_file,
-    download_backend_file_attempt, extract_backend_archive_with_expected_size,
-    hashed_backend_image, write_backend_partial_meta,
+    check_backend_head, download_backend_file, extract_backend_archive_with_expected_size,
+    hashed_backend_image, pull_paths_for_backend_dest,
 };
 #[cfg(test)]
 use backend_gc::protected_backend_roots_bytes;
@@ -117,6 +117,11 @@ use backend_preparation::{
 #[cfg(test)]
 use backend_verify::materialized_tree_sha256;
 #[cfg(test)]
+use download::{
+    DownloadedPartial, PartialMeta, ResumeState, download_response, prepare_partial_for_resume,
+    write_partial_meta,
+};
+#[cfg(test)]
 use download_policy::{
     DOWNLOAD_MAX_RETRIES, ImmediateClock, LowSpeedWindow, PullOptions, RecordingClock,
     SEGMENT_LOW_SPEED_ABSOLUTE_FLOOR_BYTES, SegmentLowSpeedWindow, SegmentThroughputReference,
@@ -135,10 +140,9 @@ use locks::LOCK_STALE_AFTER;
 use locks::{BackendInstallLock, lock_is_stale, lock_owner_is_gone};
 #[cfg(test)]
 use model_download::{
-    DownloadedPartial, PartialMeta, download_response, prepare_partial_for_resume,
     pull_model_pack_with_client, pull_model_pack_with_client_and_cancel,
     pull_model_pack_with_client_parallel, pull_model_pack_with_client_sources_and_cancel,
-    source_targets, write_partial_meta,
+    source_targets,
 };
 #[cfg(test)]
 use model_install::{

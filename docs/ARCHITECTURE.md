@@ -21,6 +21,8 @@ A transcription request crosses three layers. The entry point changes how audio 
 - Server transcription uses a local pack. Only an authenticated operator can install through the server pull endpoint. Shared resolution never downloads a missing model.
 - `openasr-ffi` exposes the engine through a [C ABI](../crates/openasr-ffi/include/openasr.h).
 
+Model packs and backend artifacts share the same staged download and single-stream resume path. On resume, the downloader rehashes the actual on-disk prefix and restarts if the server returns a different ETag for the suffix. Invalid or obsolete checkpoints are discarded. The model and backend installers still own their own verification and publication; an ETag never substitutes for the signed SHA-256.
+
 ## 2. Model selection and ownership
 
 Model lookups are read-only. Before resolving an installed default, CLI and server startup migrate legacy packs in the configured models directory. `openasr serve` shares one `ServerStartup` preparation with the server. Migration takes the install lock for each variant and publishes verified content before removing its legacy copy. Busy or conflicting records produce warnings and can be retried on a later start.

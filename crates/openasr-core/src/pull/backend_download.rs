@@ -1,11 +1,10 @@
 use std::{
     collections::BTreeSet,
-    fs::{self, File, OpenOptions},
-    io::{self, Read, Write},
-    path::{Path, PathBuf},
+    fs::{self, File},
+    io::{self, Read},
+    path::Path,
 };
 
-use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::{
@@ -15,33 +14,13 @@ use crate::{
 use super::{
     PullError, PullProgress,
     backend_objects::backend_file_matches,
-    download_policy::{
-        DOWNLOAD_MAX_RETRIES, LowSpeedWindow, METADATA_WRITE_INTERVAL_BYTES, PullOptions,
-        is_retryable_download_error, is_source_fallback_error, sleep_backoff,
-    },
+    download::{cleanup_partial, download_with_retries, read_partial_resume},
+    download_policy::{PullOptions, is_source_fallback_error},
     file_size_and_sha256,
-    http_download::{
-        ByteRange, DOWNLOAD_BUFFER_BYTES, DownloadClient, ensure_https_url,
-        map_download_read_error, resume_content_range_matches,
-    },
-    model_download::{cleanup_partial, download_with_retries, hash_existing_partial},
+    http_download::{DownloadClient, ensure_https_url},
     parallel_download::ParallelDownloadConfig,
-    storage::{PullPaths, PullTarget, hash_file_range, unix_seconds_now, write_json_atomic},
+    storage::{PullPaths, PullTarget, hash_file_range},
 };
-
-pub(super) fn write_backend_partial_meta(
-    path: &Path,
-    file: &CatalogBackendFile,
-    etag: Option<String>,
-    bytes_done: u64,
-) -> Result<(), PullError> {
-    let meta = BackendPartialMeta::for_file(file, etag, bytes_done);
-    let json = serde_json::to_string_pretty(&meta).map_err(|source| PullError::SerializeMeta {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    write_json_atomic(path, &format!("{json}\n"))
-}
 
 /// The binary shape a downloaded backend-pack file must have, for the magic-byte
 /// preflight ([`preflight_backend_file`]).
@@ -169,35 +148,6 @@ fn is_zip_archive(head: &[u8]) -> bool {
         || head.starts_with(b"PK\x07\x08")
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-struct BackendPartialMeta {
-    filename: String,
-    sha256: String,
-    size_bytes: u64,
-    etag: Option<String>,
-    bytes_done: u64,
-    updated_at_unix_seconds: u64,
-}
-
-impl BackendPartialMeta {
-    fn for_file(file: &CatalogBackendFile, etag: Option<String>, bytes_done: u64) -> Self {
-        Self {
-            filename: file.filename.clone(),
-            sha256: file.sha256.clone(),
-            size_bytes: file.size_bytes,
-            etag,
-            bytes_done,
-            updated_at_unix_seconds: unix_seconds_now(),
-        }
-    }
-
-    fn matches_file(&self, file: &CatalogBackendFile) -> bool {
-        self.filename == file.filename
-            && self.sha256 == file.sha256
-            && self.size_bytes == file.size_bytes
-    }
-}
-
 /// See [`super::backend_vendor_dirname`]'s doc comment: same fail-closed contract for
 /// an unrecognized backend file `role`.
 pub(super) fn backend_file_format(
@@ -217,46 +167,23 @@ pub(super) fn backend_file_format(
     })
 }
 
-pub(super) fn backend_partial_paths(dest: &Path) -> Result<(PathBuf, PathBuf), PullError> {
-    let stem = dest
-        .file_name()
-        .and_then(|name| name.to_str())
-        .ok_or_else(|| PullError::InvalidTarget {
-            field: "backend.files.filename",
-            reason: format!("'{}' has no UTF-8 file name", dest.display()),
-        })?;
-    Ok((
-        dest.with_file_name(format!(".{stem}.partial")),
-        dest.with_file_name(format!(".{stem}.partial.json")),
-    ))
-}
-
 pub(super) fn verified_backend_partial_len(file: &CatalogBackendFile, dest: &Path) -> u64 {
-    let Ok((partial, partial_meta)) = backend_partial_paths(dest) else {
+    let (Ok(target), Ok(paths)) = (
+        PullTarget::for_backend_file(file),
+        pull_paths_for_backend_dest(dest),
+    ) else {
         return 0;
     };
-    let Ok(meta_text) = fs::read_to_string(partial_meta) else {
+    let Ok(Some(resume)) = read_partial_resume(&target, &paths) else {
         return 0;
     };
-    let Ok(meta) = serde_json::from_str::<BackendPartialMeta>(&meta_text) else {
-        return 0;
-    };
-    if !meta.matches_file(file) {
+    if resume.bytes_done == file.size_bytes && !backend_file_matches(&paths.partial_path, file) {
         return 0;
     }
-    let len = fs::metadata(&partial)
-        .ok()
-        .map(|metadata| metadata.len())
-        .filter(|len| *len <= file.size_bytes)
-        .unwrap_or(0);
-    if len == file.size_bytes && !backend_file_matches(&partial, file) {
-        return 0;
-    }
-    len
+    resume.bytes_done
 }
 
-fn pull_paths_for_backend_dest(dest: &Path) -> Result<PullPaths, PullError> {
-    let (partial, partial_meta) = backend_partial_paths(dest)?;
+pub(super) fn pull_paths_for_backend_dest(dest: &Path) -> Result<PullPaths, PullError> {
     let stem = dest
         .file_name()
         .and_then(|name| name.to_str())
@@ -271,9 +198,11 @@ fn pull_paths_for_backend_dest(dest: &Path) -> Result<PullPaths, PullError> {
             field: "backend install path",
             reason: "destination has no parent".to_string(),
         })?;
+    // The directory supplies the content namespace. Keep staging leaves
+    // short for Windows tools with legacy path-length limits.
     Ok(PullPaths {
-        partial_path: partial,
-        partial_meta_path: partial_meta,
+        partial_path: dest.with_file_name(format!(".{stem}.partial")),
+        partial_meta_path: dest.with_file_name(format!(".{stem}.partial.json")),
         partial_segments_meta_path: dest.with_file_name(format!(".{stem}.partial.segments.json")),
         installed_meta_path: dest.with_file_name(format!(".{stem}.installed.json")),
         lock_path: dest.with_file_name(format!(".{stem}.pull.lock")),
@@ -282,20 +211,23 @@ fn pull_paths_for_backend_dest(dest: &Path) -> Result<PullPaths, PullError> {
     })
 }
 
-fn download_backend_file_via_pull<C: DownloadClient>(
+fn download_backend_candidate<C: DownloadClient>(
     client: &mut C,
     file: &CatalogBackendFile,
-    dest: &Path,
+    paths: &PullPaths,
     progress: &mut impl FnMut(PullProgress),
     parallel: Option<&ParallelDownloadConfig>,
     options: &PullOptions,
 ) -> Result<(), PullError> {
+    let dest = &paths.final_path;
+    if backend_file_matches(dest, file) {
+        return Ok(());
+    }
     let target = PullTarget::for_backend_file(file)?;
     ensure_https_url(&target.url)?;
-    let paths = pull_paths_for_backend_dest(dest)?;
     let downloaded = download_with_retries(
         &target,
-        &paths,
+        paths,
         client,
         options.clone(),
         parallel,
@@ -303,8 +235,16 @@ fn download_backend_file_via_pull<C: DownloadClient>(
         &|| false,
         &|| false,
     )?;
+    if downloaded.bytes_done != file.size_bytes {
+        cleanup_partial(paths);
+        return Err(PullError::SizeMismatch {
+            path: dest.to_path_buf(),
+            expected: file.size_bytes,
+            actual: downloaded.bytes_done,
+        });
+    }
     if !downloaded.sha256.eq_ignore_ascii_case(&file.sha256) {
-        cleanup_partial(&paths);
+        cleanup_partial(paths);
         return Err(PullError::ShaMismatch {
             path: dest.to_path_buf(),
             expected: file.sha256.clone(),
@@ -322,22 +262,8 @@ fn download_backend_file_via_pull<C: DownloadClient>(
     Ok(())
 }
 
-/// Download a single backend-pack file (plugin binary or archive) to `dest`,
-/// streamed to a `.partial` file and sha256-verified before the atomic
-/// rename -- the backend-pack analogue of the model-pack single-stream path
-/// (`download_with_retries` / `download_response`), sharing its retry
-/// backoff, resume, and stall/low-speed detection rather than a second,
-/// weaker re-derivation of that machinery (previously: any dropped
-/// connection failed the whole ~150 MB backend pack permanently). Every
-/// `DownloadClient::open` response already comes back wrapped in
-/// `StallGuardedReader`, so `map_download_read_error` promotes a stalled
-/// read into the retryable `PullError::Http` variant here exactly as it does
-/// for model packs.
-///
-/// The partial and its metadata are keyed by the signed content identity, so
-/// a replacement Desktop process can resume after NSIS terminates the old
-/// process. The signed sha256 remains the final authority; ETag is only a
-/// transport guard that prevents appending bytes from two representations.
+/// Try the signed sources in order, using the shared model/backend transfer.
+/// The staged file must match the signed size and SHA-256 before publication.
 pub(super) fn download_backend_file_from_signed_urls<C: DownloadClient>(
     client: &mut C,
     file: &CatalogBackendFile,
@@ -354,15 +280,15 @@ pub(super) fn download_backend_file_from_signed_urls<C: DownloadClient>(
             reason: "at least one signed URL is required".to_string(),
         });
     }
+    let paths = pull_paths_for_backend_dest(dest)?;
     let mut last_error = None;
     for (index, url) in urls.iter().enumerate() {
         if index > 0 {
-            let (partial, partial_meta) = backend_partial_paths(dest)?;
-            discard_backend_partial(&partial, &partial_meta);
+            cleanup_partial(&paths);
         }
         let mut candidate = file.clone();
         candidate.url.clone_from(url);
-        match download_backend_file_once(client, &candidate, dest, progress, parallel, options) {
+        match download_backend_candidate(client, &candidate, &paths, progress, parallel, options) {
             Ok(()) => return Ok(()),
             Err(error) if is_source_fallback_error(&error) => {
                 last_error = Some(error);
@@ -414,73 +340,6 @@ pub(super) fn download_backend_file<C: DownloadClient>(
     )
 }
 
-fn download_backend_file_once<C: DownloadClient>(
-    client: &mut C,
-    file: &CatalogBackendFile,
-    dest: &Path,
-    progress: &mut impl FnMut(PullProgress),
-    parallel: Option<&ParallelDownloadConfig>,
-    options: &PullOptions,
-) -> Result<(), PullError> {
-    if backend_file_matches(dest, file) {
-        return Ok(());
-    }
-    if let Some(parallel) = parallel {
-        return download_backend_file_via_pull(
-            client,
-            file,
-            dest,
-            progress,
-            Some(parallel),
-            options,
-        );
-    }
-    // The parent pack/object directory is already keyed by the full artifact
-    // digest. Keep the leaf short enough for Windows MAX_PATH-era tools while
-    // the metadata still repeats and verifies the complete sha256 identity.
-    let (partial, partial_meta) = backend_partial_paths(dest)?;
-
-    let mut attempt = 0_usize;
-    let (partial_len, mut expected_etag) =
-        prepare_backend_partial_for_resume(file, &partial, &partial_meta)?;
-    if partial_len == file.size_bytes {
-        let verified = file_size_and_sha256(&partial).is_ok_and(|(size, sha256)| {
-            size == file.size_bytes && sha256.eq_ignore_ascii_case(&file.sha256)
-        });
-        if verified {
-            atomic_file::replace_file_atomically(&partial, dest).map_err(|source| {
-                PullError::Io {
-                    path: dest.to_path_buf(),
-                    source,
-                }
-            })?;
-            let _ = fs::remove_file(partial_meta);
-            return Ok(());
-        }
-        discard_backend_partial(&partial, &partial_meta);
-        expected_etag = None;
-    }
-    loop {
-        match download_backend_file_attempt(
-            client,
-            file,
-            dest,
-            &partial,
-            &partial_meta,
-            &mut expected_etag,
-            progress,
-            options,
-        ) {
-            Ok(()) => return Ok(()),
-            Err(error) if attempt < DOWNLOAD_MAX_RETRIES && is_retryable_download_error(&error) => {
-                attempt += 1;
-                sleep_backoff(&*options.time, attempt);
-            }
-            Err(error) => return Err(error),
-        }
-    }
-}
-
 fn copy_local_backend_file(
     source: &Path,
     dest: &Path,
@@ -521,196 +380,6 @@ fn copy_local_backend_file(
         path: dest.to_path_buf(),
         source: source_error,
     })?;
-    Ok(())
-}
-
-fn discard_backend_partial(partial: &Path, partial_meta: &Path) {
-    let _ = fs::remove_file(partial);
-    let _ = fs::remove_file(partial_meta);
-}
-
-fn prepare_backend_partial_for_resume(
-    file: &CatalogBackendFile,
-    partial: &Path,
-    partial_meta: &Path,
-) -> Result<(u64, Option<String>), PullError> {
-    if !partial.is_file() || !partial_meta.is_file() {
-        discard_backend_partial(partial, partial_meta);
-        return Ok((0, None));
-    }
-    let meta_text = match fs::read_to_string(partial_meta) {
-        Ok(text) => text,
-        Err(_) => {
-            discard_backend_partial(partial, partial_meta);
-            return Ok((0, None));
-        }
-    };
-    let meta = match serde_json::from_str::<BackendPartialMeta>(&meta_text) {
-        Ok(meta) if meta.matches_file(file) => meta,
-        _ => {
-            discard_backend_partial(partial, partial_meta);
-            return Ok((0, None));
-        }
-    };
-    let partial_len = fs::metadata(partial)
-        .map_err(|source| PullError::Io {
-            path: partial.to_path_buf(),
-            source,
-        })?
-        .len();
-    if partial_len > file.size_bytes {
-        discard_backend_partial(partial, partial_meta);
-        return Ok((0, None));
-    }
-    if meta.bytes_done != partial_len {
-        write_backend_partial_meta(partial_meta, file, meta.etag.clone(), partial_len)?;
-    }
-    Ok((partial_len, meta.etag))
-}
-
-pub(super) fn download_backend_file_attempt<C: DownloadClient>(
-    client: &mut C,
-    file: &CatalogBackendFile,
-    dest: &Path,
-    partial: &Path,
-    partial_meta: &Path,
-    expected_etag: &mut Option<String>,
-    progress: &mut impl FnMut(PullProgress),
-    options: &PullOptions,
-) -> Result<(), PullError> {
-    let (resume_from, persisted_etag) =
-        prepare_backend_partial_for_resume(file, partial, partial_meta)?;
-    if expected_etag.is_none() {
-        *expected_etag = persisted_etag;
-    }
-    let response = client.open(
-        &file.url,
-        (resume_from > 0).then(|| ByteRange::from_start(resume_from)),
-    )?;
-
-    if resume_from > 0
-        && let (Some(expected), Some(actual)) = (expected_etag.as_deref(), response.etag.as_deref())
-        && expected != actual
-    {
-        discard_backend_partial(partial, partial_meta);
-        *expected_etag = None;
-        return Err(PullError::RestartedPartial {
-            url: file.url.clone(),
-        });
-    }
-    if expected_etag.is_none() {
-        *expected_etag = response.etag.clone();
-    }
-
-    let append = match (resume_from, response.status) {
-        (0, 200 | 206) => false,
-        (_, 206) => true,
-        (_, 200) => false,
-        (_, status) => {
-            return Err(PullError::UnexpectedStatus {
-                url: file.url.clone(),
-                status,
-            });
-        }
-    };
-    if append && !resume_content_range_matches(file.size_bytes, &response, resume_from) {
-        discard_backend_partial(partial, partial_meta);
-        *expected_etag = None;
-        return Err(PullError::RestartedPartial {
-            url: file.url.clone(),
-        });
-    }
-    let actual_resume = if append { resume_from } else { 0 };
-    if resume_from > 0 && !append {
-        discard_backend_partial(partial, partial_meta);
-        *expected_etag = response.etag.clone();
-    }
-    if let Some(content_length) = response.content_length {
-        let expected_body = file.size_bytes.saturating_sub(actual_resume);
-        if content_length != expected_body {
-            discard_backend_partial(partial, partial_meta);
-            *expected_etag = None;
-            return Err(PullError::SizeMismatch {
-                path: dest.to_path_buf(),
-                expected: expected_body,
-                actual: content_length,
-            });
-        }
-    }
-
-    let mut hasher = Sha256::new();
-    if append {
-        hash_existing_partial(partial, &mut hasher)?;
-    }
-    let mut out = OpenOptions::new()
-        .create(true)
-        .write(true)
-        .append(append)
-        .truncate(!append)
-        .open(partial)
-        .map_err(|source| PullError::Io {
-            path: partial.to_path_buf(),
-            source,
-        })?;
-    let mut reader = response.reader;
-    let mut buffer = vec![0_u8; DOWNLOAD_BUFFER_BYTES];
-    let mut bytes_done = actual_resume;
-    write_backend_partial_meta(partial_meta, file, expected_etag.clone(), bytes_done)?;
-    let mut last_meta_bytes = bytes_done;
-    let mut low_speed = LowSpeedWindow::new(options);
-    progress(PullProgress::DownloadStarted {
-        bytes_total: file.size_bytes,
-        resume_from: actual_resume,
-    });
-    loop {
-        let read = reader
-            .read(&mut buffer)
-            .map_err(|source| map_download_read_error(&file.url, partial, source))?;
-        if read == 0 {
-            break;
-        }
-        out.write_all(&buffer[..read])
-            .map_err(|source| PullError::Io {
-                path: partial.to_path_buf(),
-                source,
-            })?;
-        hasher.update(&buffer[..read]);
-        bytes_done = bytes_done.saturating_add(read as u64);
-        if bytes_done.saturating_sub(last_meta_bytes) >= METADATA_WRITE_INTERVAL_BYTES {
-            out.flush().map_err(|source| PullError::Io {
-                path: partial.to_path_buf(),
-                source,
-            })?;
-            write_backend_partial_meta(partial_meta, file, expected_etag.clone(), bytes_done)?;
-            last_meta_bytes = bytes_done;
-        }
-        progress(PullProgress::Downloading {
-            bytes_done,
-            bytes_total: file.size_bytes,
-        });
-        low_speed.observe(&file.url, file.size_bytes, bytes_done, read as u64)?;
-    }
-    out.sync_all().map_err(|source| PullError::Io {
-        path: partial.to_path_buf(),
-        source,
-    })?;
-    drop(out);
-    write_backend_partial_meta(partial_meta, file, expected_etag.clone(), bytes_done)?;
-    let actual = hex::encode(hasher.finalize());
-    if actual != file.sha256 {
-        discard_backend_partial(partial, partial_meta);
-        *expected_etag = None;
-        return Err(PullError::ShaMismatch {
-            path: dest.to_path_buf(),
-            expected: file.sha256.clone(),
-            actual,
-        });
-    }
-    atomic_file::replace_file_atomically(partial, dest).map_err(|source| PullError::Io {
-        path: dest.to_path_buf(),
-        source,
-    })?;
-    let _ = fs::remove_file(partial_meta);
     Ok(())
 }
 

@@ -11,8 +11,9 @@ use crate::{
 };
 
 use super::{
-    InstalledPack, PullError, PullLock, PullProgress, file_size_and_sha256,
-    model_download::{DownloadedPartial, cleanup_partial},
+    InstalledPack, PullError, PullLock, PullProgress,
+    download::{DownloadedPartial, cleanup_partial},
+    file_size_and_sha256,
     model_store::object_commit_lock,
     reject_symlink,
     storage::{

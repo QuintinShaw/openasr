@@ -146,6 +146,17 @@ impl DownloadClient for StalledThenSuccessClient {
         let range_start = range.map(|range| range.start);
         self.ranges.push(range_start);
         self.attempts += 1;
+        if let Some(start) = range_start {
+            let body = self.bytes[start as usize..].to_vec();
+            let content_length = body.len() as u64;
+            return Ok(DownloadResponse {
+                status: 206,
+                content_length: Some(content_length),
+                content_range: fake_content_range(206, range_start, content_length),
+                etag: Some("etag-test".to_string()),
+                reader: Box::new(Cursor::new(body)),
+            });
+        }
         let reader: Box<dyn Read> = match (&self.first_response, self.attempts) {
             (FirstResponse::Timeout, 1) => Box::new(TimedOutReader),
             (FirstResponse::SingleByte, 1) => Box::new(Cursor::new(vec![self.bytes[0]])),
@@ -1547,6 +1558,96 @@ fn pull_resumes_partial_when_server_returns_206() {
 }
 
 #[test]
+fn pull_resumes_from_disk_length_when_metadata_lags() {
+    let bytes = tiny_pack_bytes();
+    let split = bytes.len() / 2;
+    let client = pull_with_interrupted_partial(
+        &bytes,
+        |target| {
+            serde_json::to_string(&PartialMeta::for_target(
+                target,
+                Some("etag-test".to_string()),
+                (split - 1) as u64,
+            ))
+            .unwrap()
+        },
+        vec![ResponseSpec {
+            status: 206,
+            body: bytes[split..].to_vec(),
+        }],
+    );
+    assert_eq!(client.ranges(), vec![Some(split as u64)]);
+}
+
+#[test]
+fn pull_restarts_when_resumed_etag_changes() {
+    let bytes = tiny_pack_bytes();
+    let split = bytes.len() / 2;
+    let client = pull_with_interrupted_partial(
+        &bytes,
+        |target| {
+            serde_json::to_string(&PartialMeta::for_target(
+                target,
+                Some("previous-etag".to_string()),
+                split as u64,
+            ))
+            .unwrap()
+        },
+        vec![
+            ResponseSpec {
+                status: 206,
+                body: bytes[split..].to_vec(),
+            },
+            ResponseSpec {
+                status: 200,
+                body: bytes.clone(),
+            },
+        ],
+    );
+    assert_eq!(client.ranges(), vec![Some(split as u64), None]);
+}
+
+#[test]
+fn pull_discards_partial_with_corrupt_metadata() {
+    let bytes = tiny_pack_bytes();
+    let client = pull_with_interrupted_partial(
+        &bytes,
+        |_| "{\"incomplete\":".to_string(),
+        vec![ResponseSpec {
+            status: 200,
+            body: bytes.clone(),
+        }],
+    );
+    assert_eq!(client.ranges(), vec![None]);
+}
+
+fn pull_with_interrupted_partial(
+    bytes: &[u8],
+    metadata: impl FnOnce(&PullTarget) -> String,
+    responses: Vec<ResponseSpec>,
+) -> FakeClient {
+    let resolved = resolved_for(bytes);
+    let temp = tempfile::tempdir().unwrap();
+    let target = PullTarget::from_resolved(&resolved).unwrap();
+    let paths = pull_paths(temp.path(), &target).unwrap();
+    fs::create_dir_all(&paths.dir).unwrap();
+    fs::write(&paths.partial_path, &bytes[..bytes.len() / 2]).unwrap();
+    fs::write(&paths.partial_meta_path, metadata(&target)).unwrap();
+    let mut client = FakeClient::with_responses(responses);
+    pull_model_pack_with_client(
+        &resolved,
+        temp.path(),
+        &mut client,
+        PullOptions::for_tests(),
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(fs::read(paths.final_path).unwrap(), bytes);
+    assert!(!paths.partial_meta_path.exists());
+    client
+}
+
+#[test]
 fn pull_keeps_partial_when_meta_url_came_from_another_download_source() {
     let bytes = tiny_pack_bytes();
     let resolved = resolved_for(&bytes);
@@ -1790,7 +1891,7 @@ fn download_response_rejects_fresh_content_length_mismatch_before_reading() {
     let error = match download_response(
         &target,
         &paths,
-        0,
+        ResumeState::default(),
         response,
         &PullOptions::for_tests(),
         &mut progress,
@@ -1863,7 +1964,7 @@ fn pull_retries_body_read_timeout_and_restarts_safely() {
 }
 
 #[test]
-fn pull_retries_low_speed_body_and_restarts_safely() {
+fn pull_retries_low_speed_body_and_resumes_written_prefix() {
     let bytes = tiny_pack_bytes();
     let resolved = resolved_for(&bytes);
     let temp = tempfile::tempdir().unwrap();
@@ -1883,13 +1984,12 @@ fn pull_retries_low_speed_body_and_restarts_safely() {
     .unwrap();
 
     assert_eq!(installed.pull, "moonshine-tiny:q8");
-    assert_eq!(client.ranges(), vec![None, None]);
+    assert_eq!(client.ranges(), vec![None, Some(1)]);
 }
 
 /// Default `PullOptions` low-speed knobs, but with a zero window timeout so
 /// `SegmentLowSpeedWindow::observe` judges its window on the very first call
-/// regardless of real elapsed time (matches the same trick the whole-file
-/// `pull_retries_low_speed_body_and_restarts_safely` test above uses). Safe
+/// regardless of real elapsed time (as in the whole-file low-speed test). Safe
 /// here specifically because `observe` compares raw per-window *byte counts*,
 /// never a computed bytes/sec rate, so there is no division-by-elapsed-time
 /// to make unstable.
@@ -3879,16 +3979,8 @@ fn backend_pack_download_plan_accounts_for_fresh_cached_and_partial_bytes() {
     let staging = backend_pack_staging_dir(home.path(), &next).unwrap();
     fs::create_dir_all(&staging).unwrap();
     let plugin_dest = staging.join(&next.files[0].filename);
-    let (partial, partial_meta) = backend_partial_paths(&plugin_dest).unwrap();
     let prefix_len = plugin.len() / 2;
-    fs::write(&partial, &plugin[..prefix_len]).unwrap();
-    write_backend_partial_meta(
-        &partial_meta,
-        &next.files[0],
-        Some("stable-etag".to_string()),
-        prefix_len as u64,
-    )
-    .unwrap();
+    stage_backend_partial(&next.files[0], &plugin_dest, &plugin[..prefix_len]);
 
     // A mirror may restart an interrupted transfer, so the consent prompt
     // covers the whole DLL even while the progress estimate credits a prefix.
@@ -3937,15 +4029,7 @@ fn complete_backend_partial_is_verified_and_promoted_without_network() {
     let staging = backend_pack_staging_dir(home.path(), &resolved).unwrap();
     fs::create_dir_all(&staging).unwrap();
     let dest = staging.join(&resolved.files[0].filename);
-    let (partial, partial_meta) = backend_partial_paths(&dest).unwrap();
-    fs::write(&partial, &plugin).unwrap();
-    write_backend_partial_meta(
-        &partial_meta,
-        &resolved.files[0],
-        Some("stable-etag".to_string()),
-        plugin.len() as u64,
-    )
-    .unwrap();
+    let paths = stage_backend_partial(&resolved.files[0], &dest, &plugin);
 
     let plan = backend_pack_download_plan(home.path(), &resolved).unwrap();
     assert_eq!(plan.required_download_bytes, 0);
@@ -3956,8 +4040,20 @@ fn complete_backend_partial_is_verified_and_promoted_without_network() {
         fs::read(installed.dir.join("ggml-hip.dll")).unwrap(),
         plugin
     );
-    assert!(!partial.exists());
-    assert!(!partial_meta.exists());
+    assert!(!paths.partial_path.exists());
+    assert!(!paths.partial_meta_path.exists());
+}
+
+fn stage_backend_partial(file: &CatalogBackendFile, dest: &Path, bytes: &[u8]) -> PullPaths {
+    let paths = pull_paths_for_backend_dest(dest).unwrap();
+    let target = PullTarget::for_backend_file(file).unwrap();
+    fs::write(&paths.partial_path, bytes).unwrap();
+    write_partial_meta(
+        &paths.partial_meta_path,
+        &PartialMeta::for_target(&target, Some("etag-test".to_string()), bytes.len() as u64),
+    )
+    .unwrap();
+    paths
 }
 
 #[test]
@@ -3969,15 +4065,73 @@ fn corrupted_complete_backend_partial_is_not_counted_as_resumable() {
     let staging = backend_pack_staging_dir(home.path(), &resolved).unwrap();
     fs::create_dir_all(&staging).unwrap();
     let dest = staging.join(&resolved.files[0].filename);
-    let (partial, partial_meta) = backend_partial_paths(&dest).unwrap();
+    let file = &resolved.files[0];
     let mut corrupted = plugin.clone();
     corrupted[0] ^= 0xff;
-    fs::write(&partial, corrupted).unwrap();
-    write_backend_partial_meta(&partial_meta, &resolved.files[0], None, plugin.len() as u64)
-        .unwrap();
+    let paths = stage_backend_partial(file, &dest, &corrupted);
 
     let plan = backend_pack_download_plan(home.path(), &resolved).unwrap();
     assert_eq!(plan.required_download_bytes, plugin.len() as u64);
+    let mut client = FakeClient::with_responses(vec![ResponseSpec {
+        status: 200,
+        body: plugin.clone(),
+    }]);
+    download_backend_file(
+        &mut client,
+        file,
+        &dest,
+        &mut |_| {},
+        None,
+        &PullOptions::for_tests(),
+    )
+    .unwrap();
+    assert_eq!(client.ranges(), vec![None]);
+    assert_eq!(fs::read(&dest).unwrap(), plugin);
+    assert!(!paths.partial_path.exists());
+    assert!(!paths.partial_meta_path.exists());
+}
+
+#[test]
+fn backend_file_discards_legacy_single_stream_metadata() {
+    let home = tempfile::tempdir().unwrap();
+    let plugin = minimal_pe_bytes();
+    let resolved = hip_pack_resolved(&plugin, &tensile_zip_bytes());
+    let file = &resolved.files[0];
+    let dest = home.path().join(&file.filename);
+    let paths = pull_paths_for_backend_dest(&dest).unwrap();
+    let prefix_len = plugin.len() / 2;
+    fs::write(&paths.partial_path, &plugin[..prefix_len]).unwrap();
+    fs::write(
+        &paths.partial_meta_path,
+        serde_json::json!({
+            "filename": file.filename,
+            "sha256": file.sha256,
+            "size_bytes": file.size_bytes,
+            "etag": "etag-test",
+            "bytes_done": prefix_len,
+            "updated_at_unix_seconds": 0,
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let mut client = FakeClient::with_responses(vec![ResponseSpec {
+        status: 200,
+        body: plugin.clone(),
+    }]);
+    download_backend_file(
+        &mut client,
+        file,
+        &dest,
+        &mut |_| {},
+        None,
+        &PullOptions::for_tests(),
+    )
+    .unwrap();
+    assert_eq!(client.ranges(), vec![None]);
+    assert_eq!(fs::read(&dest).unwrap(), plugin);
+    assert!(!paths.partial_path.exists());
+    assert!(!paths.partial_meta_path.exists());
 }
 
 #[test]
@@ -4644,6 +4798,7 @@ struct BackendMidStreamDropThenResumeClient {
     split: usize,
     attempts: usize,
     ranges: Vec<Option<u64>>,
+    stop_after_drop: bool,
 }
 
 impl BackendMidStreamDropThenResumeClient {
@@ -4653,6 +4808,7 @@ impl BackendMidStreamDropThenResumeClient {
             split,
             attempts: 0,
             ranges: Vec::new(),
+            stop_after_drop: false,
         }
     }
 
@@ -4662,11 +4818,7 @@ impl BackendMidStreamDropThenResumeClient {
 }
 
 impl DownloadClient for BackendMidStreamDropThenResumeClient {
-    fn open(
-        &mut self,
-        _url: &str,
-        range: Option<ByteRange>,
-    ) -> Result<DownloadResponse, PullError> {
+    fn open(&mut self, url: &str, range: Option<ByteRange>) -> Result<DownloadResponse, PullError> {
         let range_start = range.map(|range| range.start);
         self.ranges.push(range_start);
         self.attempts += 1;
@@ -4680,6 +4832,12 @@ impl DownloadClient for BackendMidStreamDropThenResumeClient {
                     inner: Cursor::new(self.bytes.clone()),
                     remaining: self.split,
                 }),
+            });
+        }
+        if self.stop_after_drop {
+            return Err(PullError::UnexpectedStatus {
+                url: url.to_string(),
+                status: 400,
             });
         }
         let start = range_start.unwrap_or(0) as usize;
@@ -4768,32 +4926,31 @@ fn backend_pack_resume_survives_process_boundary_metadata_reload() {
     let partial = dir.join(".libbackend.so.partial");
     let partial_meta = dir.join(".libbackend.so.partial.json");
     let mut first = BackendMidStreamDropThenResumeClient::new(plugin.clone(), 700);
-    let mut expected_etag = None;
-    assert!(
-        download_backend_file_attempt(
-            &mut first,
-            file,
-            &dest,
-            &partial,
-            &partial_meta,
-            &mut expected_etag,
-            &mut |_| {},
-            &PullOptions::for_tests(),
-        )
-        .is_err()
-    );
+    first.stop_after_drop = true;
+    let error = download_backend_file(
+        &mut first,
+        file,
+        &dest,
+        &mut |_| {},
+        None,
+        &PullOptions::for_tests(),
+    )
+    .unwrap_err();
+    assert!(matches!(
+        error,
+        PullError::UnexpectedStatus { status: 400, .. }
+    ));
+    assert_eq!(first.ranges(), vec![None, Some(700)]);
     assert_eq!(fs::metadata(&partial).unwrap().len(), 700);
     assert!(partial_meta.is_file());
 
     // A new client and a fresh in-memory ETag represent the replacement
     // process after NSIS terminates the old one. Resume provenance must come
     // entirely from the stable on-disk metadata.
-    let mut replacement = BackendMidStreamDropThenResumeClient {
-        bytes: plugin.clone(),
-        split: 700,
-        attempts: 1,
-        ranges: Vec::new(),
-    };
+    let mut replacement = FakeClient::with_responses(vec![ResponseSpec {
+        status: 206,
+        body: plugin[700..].to_vec(),
+    }]);
     download_backend_file(
         &mut replacement,
         file,
@@ -6791,7 +6948,12 @@ fn prepare_partial_for_resume_keeps_matching_bytes_and_discards_stale_or_orphan_
     let paths = pull_paths(temp.path(), &target).unwrap();
     fs::create_dir_all(&paths.dir).unwrap();
 
-    assert_eq!(prepare_partial_for_resume(&target, &paths).unwrap(), 0);
+    assert_eq!(
+        prepare_partial_for_resume(&target, &paths)
+            .unwrap()
+            .bytes_done,
+        0
+    );
 
     let split = bytes.len() / 2;
     fs::write(&paths.partial_path, &bytes[..split]).unwrap();
@@ -6801,7 +6963,9 @@ fn prepare_partial_for_resume_keeps_matching_bytes_and_discards_stale_or_orphan_
     )
     .unwrap();
     assert_eq!(
-        prepare_partial_for_resume(&target, &paths).unwrap(),
+        prepare_partial_for_resume(&target, &paths)
+            .unwrap()
+            .bytes_done,
         split as u64
     );
     assert!(paths.partial_path.exists());
@@ -6813,12 +6977,22 @@ fn prepare_partial_for_resume_keeps_matching_bytes_and_discards_stale_or_orphan_
         &PartialMeta::for_target(&stale, Some("etag-test".to_string()), split as u64),
     )
     .unwrap();
-    assert_eq!(prepare_partial_for_resume(&target, &paths).unwrap(), 0);
+    assert_eq!(
+        prepare_partial_for_resume(&target, &paths)
+            .unwrap()
+            .bytes_done,
+        0
+    );
     assert!(!paths.partial_path.exists());
     assert!(!paths.partial_meta_path.exists());
 
     fs::write(&paths.partial_path, &bytes[..split]).unwrap();
-    assert_eq!(prepare_partial_for_resume(&target, &paths).unwrap(), 0);
+    assert_eq!(
+        prepare_partial_for_resume(&target, &paths)
+            .unwrap()
+            .bytes_done,
+        0
+    );
     assert!(
         !paths.partial_path.exists(),
         "a partial without metadata must be discarded, not resumed"
