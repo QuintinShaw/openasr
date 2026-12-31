@@ -47,15 +47,6 @@
 //! decode-policy registration all exist. A pack produced by this importer is
 //! runnable by `openasr transcribe`.
 
-// Module-wide (not narrowed to individual items): matches every other model
-// family's importer in this crate (e.g. `firered_aed::package_import`) --
-// most of this module's public surface is exercised only from `#[cfg(test)]`
-// round-trip tests and the CLI's `model-pack import` dispatch, both of which
-// are invisible to `dead_code` analysis per-item. Narrowing this to a smaller
-// item list here alone would diverge from the established per-family
-// convention without a matching crate-wide pass.
-#![allow(dead_code)]
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
