@@ -338,14 +338,17 @@ pub(super) fn run_dispatch_once(
                 resolved_runtime
             }
         }
-        crate::arch::OpenAsrDecoderReuse::ProviderDefault => {
-            crate::models::graph_runtime_config::serial_seq2seq_runtime(
-                resolved_runtime,
-                selected_family.adapter_id,
-                runtime_preflight.metadata.get_string("openasr.model.id"),
-                tensor_types(),
-            )
+        crate::arch::OpenAsrDecoderReuse::SerialCpuSeq2Seq => {
+            if resolved_runtime.backend() == crate::ggml_runtime::GgmlCpuGraphBackend::Cpu
+                && crate::models::graph_runtime_config::default_cpu_owners_enabled()
+                && decoder_reuse.admits_cpu_resident_kv(tensor_types())
+            {
+                resolved_runtime.for_serial_cpu_seq2seq()
+            } else {
+                resolved_runtime
+            }
         }
+        crate::arch::OpenAsrDecoderReuse::ProviderDefault => resolved_runtime,
     };
     let execution_lane =
         crate::models::native_execution_services::ExecutionLaneKey::from_candidate(

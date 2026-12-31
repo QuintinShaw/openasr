@@ -5,14 +5,26 @@
 //! allocations: those are quoted by the selected backend and admitted in the
 //! corresponding physical memory domain.
 
+use crate::device::pack_weight_residency::PackWeightResidencyHandle;
 use crate::ggml_runtime::{
     GgmlCpuGraphBackend, GgufMetadata, GgufRuntimeSourcePreflight, GgufTensorIndex,
 };
 
-use super::prepared_runtime_cache::PreparedRuntimeQuoteContext;
+use super::native_execution_services::session::LoadedModel;
+use super::prepared_runtime_cache::{PreparedRuntimeQuoteContext, SystemMemoryMaterialization};
 use super::system_memory_owner::{
     SystemMemoryAllocationQuote, SystemMemoryAllocationTransactionError, SystemMemoryOwnerError,
 };
+
+impl SystemMemoryMaterialization for LoadedModel<PackWeightResidencyHandle> {
+    fn retained_system_memory_bytes(&self) -> Result<u64, String> {
+        Self::binding_bytes(
+            self.preflight.metadata(),
+            self.preflight.tensor_index(),
+            self.preflight.runtime_source().content_id(),
+        )
+    }
+}
 
 pub(crate) fn cpu_quote_context<'a>(
     model_architecture: &'a str,

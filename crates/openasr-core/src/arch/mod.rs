@@ -833,6 +833,8 @@ pub(crate) struct OpenAsrTopologyContract {
 pub(crate) enum OpenAsrDecoderReuse {
     #[default]
     ProviderDefault,
+    /// Serial CPU seq2seq with F32 or Q8 tensors.
+    SerialCpuSeq2Seq,
     /// One resident KV graph on CPU for F16 and Q8 packs.
     SerialCpuLlm,
     /// The same for F16, Q8 and Q4_K packs, plus reusable compact GPU output.
@@ -843,8 +845,13 @@ impl OpenAsrDecoderReuse {
     /// Whether a pack with these tensor types may keep one KV graph on CPU.
     pub(crate) fn admits_cpu_resident_kv(self, tensor_types: impl Iterator<Item = i32>) -> bool {
         use crate::ggml_runtime::{GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_Q4_K, GGML_TYPE_Q8_0};
+        if self == Self::SerialCpuSeq2Seq {
+            let mut types = tensor_types.peekable();
+            return types.peek().is_some()
+                && types.all(|ty| matches!(ty, GGML_TYPE_F32 | GGML_TYPE_Q8_0));
+        }
         let q4 = match self {
-            Self::ProviderDefault => return false,
+            Self::ProviderDefault | Self::SerialCpuSeq2Seq => return false,
             Self::SerialCpuLlm => false,
             Self::SerialCpuLlmAndReusableCompact => true,
         };
@@ -2349,7 +2356,7 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
             // default, so composing them (taking the min) is a no-op here.
         },
         optimization_contract: OpenAsrOptimizationContract {
-            decoder_reuse: OpenAsrDecoderReuse::ProviderDefault,
+            decoder_reuse: OpenAsrDecoderReuse::SerialCpuSeq2Seq,
             prefer_cpu_decoder_for_multichunk_metal: false,
             // Host waveform/token preparation sits outside Moonshine's neural
             // graphs. Metal/CUDA/HIP run the complete encoder and decoder on
@@ -3102,6 +3109,12 @@ mod tests {
         ));
         assert!(!admits(nano, &[GGML_TYPE_Q8_0, GGML_TYPE_Q4_K]));
         assert!(!admits(QWEN3_ASR_GGML_ARCHITECTURE_ID, &[GGML_TYPE_F32]));
+        let moon = MOONSHINE_GGML_ARCHITECTURE_ID;
+        assert!(admits(moon, &[GGML_TYPE_F32]));
+        assert!(admits(moon, &[GGML_TYPE_F32, GGML_TYPE_Q8_0]));
+        assert!(!admits(moon, &[]));
+        assert!(!admits(moon, &[GGML_TYPE_F16]));
+        assert!(!admits(moon, &[GGML_TYPE_Q4_K]));
     }
 
     #[test]

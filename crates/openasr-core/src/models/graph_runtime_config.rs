@@ -59,33 +59,8 @@ pub(crate) fn linux_x86_openmp() -> bool {
     )) && matches!(option_env!("OPENASR_GGML_OPENMP"), None | Some("1"))
 }
 
-pub(super) fn default_cpu_owners_enabled() -> bool {
+pub(crate) fn default_cpu_owners_enabled() -> bool {
     linux_x86_openmp() && !has_explicit_thread_override() && !has_explicit_scheduler_override()
-}
-
-/// Only the offline single-sequence route has been qualified.
-pub(crate) fn serial_seq2seq_runtime(
-    runtime: crate::ggml_runtime::ResolvedFamilyRuntimeInput,
-    family: &str,
-    model: Option<&str>,
-    types: impl Iterator<Item = i32>,
-) -> crate::ggml_runtime::ResolvedFamilyRuntimeInput {
-    use crate::ggml_runtime::{GGML_TYPE_F32, GGML_TYPE_Q8_0};
-    if runtime.backend() != GgmlCpuGraphBackend::Cpu
-        || family != crate::arch::MOONSHINE_GGML_ADAPTER_ID
-        || model != Some("moonshine-tiny")
-        || !default_cpu_owners_enabled()
-    {
-        return runtime;
-    }
-    // Moonshine derives words after decode. Its unquantized importer writes
-    // F32 matrices; qualify the actual storage rather than the pack label.
-    let mut types = types.peekable();
-    if types.peek().is_some() && types.all(|ty| matches!(ty, GGML_TYPE_F32 | GGML_TYPE_Q8_0)) {
-        runtime.for_serial_cpu_seq2seq()
-    } else {
-        runtime
-    }
 }
 
 /// Make the policy candidate's placement an executable request contract.
@@ -173,53 +148,6 @@ pub(crate) fn configure_model_runtime_graph_config_from_env(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn serial_cpu_seq2seq_requires_a_qualified_layout_and_request() {
-        use crate::arch::{MOONSHINE_GGML_ADAPTER_ID as MOON, WHISPER_GGML_ADAPTER_ID as WHISPER};
-        use crate::ggml_runtime::{
-            AutoGpuPolicy, GGML_TYPE_F16 as F16, GGML_TYPE_F32 as F32, GGML_TYPE_Q4_K as Q4,
-            GGML_TYPE_Q8_0 as Q8, RequestBackendPreference, ResolvedFamilyRuntimeInput,
-        };
-        let cpu = ResolvedFamilyRuntimeInput::resolve(
-            Some(RequestBackendPreference::CpuOnly),
-            AutoGpuPolicy::AllBackends,
-        );
-        let gpu = ResolvedFamilyRuntimeInput::resolve(
-            Some(RequestBackendPreference::Accelerated),
-            AutoGpuPolicy::AllBackends,
-        );
-        let resolve = |runtime, family, id, types: &[i32]| {
-            serial_seq2seq_runtime(runtime, family, Some(id), types.iter().copied())
-        };
-        let expected = if linux_x86_openmp()
-            && !has_explicit_thread_override()
-            && std::env::var_os(GgmlCpuGraphConfig::USE_SCHEDULER_ENV).is_none()
-        {
-            cpu.for_serial_cpu_seq2seq()
-        } else {
-            cpu
-        };
-        assert_eq!(resolve(cpu, WHISPER, "whisper-tiny", &[F16, F32]), cpu);
-        assert_eq!(resolve(gpu, MOON, "moonshine-tiny", &[F32]), gpu);
-        assert_eq!(resolve(cpu, WHISPER, "whisper-base", &[F16, Q8]), cpu);
-        assert_eq!(resolve(cpu, WHISPER, "whisper-large", &[F16]), cpu);
-        assert_eq!(resolve(cpu, MOON, "moonshine-tiny", &[Q8, F32, Q4]), cpu);
-        assert_eq!(resolve(cpu, MOON, "whisper-tiny", &[F32]), cpu);
-        assert_eq!(resolve(cpu, MOON, "moonshine-base", &[F32]), cpu);
-        assert_eq!(
-            resolve(
-                cpu,
-                crate::arch::FIRERED_AED_GGML_ADAPTER_ID,
-                "firered-aed-l-v2",
-                &[F16, F32]
-            ),
-            cpu
-        );
-        assert_eq!(resolve(cpu, MOON, "moonshine-tiny", &[F32]), expected);
-        assert_eq!(resolve(cpu, MOON, "moonshine-tiny", &[Q8, F32]), expected);
-        assert_eq!(resolve(cpu, MOON, "moonshine-base", &[Q8, F32]), cpu);
-    }
 
     #[test]
     fn session_requires_two_cpu_stages_and_preserves_request_budgets() {
