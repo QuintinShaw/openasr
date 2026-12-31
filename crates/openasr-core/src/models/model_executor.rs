@@ -225,13 +225,22 @@ where
     LoadedModel<S::ModelData>: HostNeutralPreparedRuntime,
 {
     pub(crate) fn new(name: &'static str, limits: SessionPoolLimits) -> Self {
+        let resident = StagePool::<S>::new(name, limits);
+        let sessions = resident.clone();
+        let models = SealedModelCache::with_lru_retirement(move |(id, file, variant)| {
+            sessions.evict_where(|(content, lane, identity, ..)| {
+                content.pack_content_id == id.as_ref()
+                    && identity == file
+                    && S::model_variant(lane.backend()) == *variant
+            });
+        });
         Self {
-            resident: SessionPool::new(name, limits),
+            resident,
             transient: SessionPool::new(
                 name,
                 SessionPoolLimits::new(0, 0, limits.max_instances_per_key),
             ),
-            models: SealedModelCache::default(),
+            models,
             max_sessions: limits.max_instances_per_key,
         }
     }
@@ -505,9 +514,15 @@ where
         let input = prepare(&model.weights, &mut stages)?;
         check_cancel::<S::Error>(&control)?;
         let key = Self::session_key(proof, resolved, &stages, release_before_decode);
-        // The split policy keeps neither graph beyond the view. It can load a
-        // smaller decoder only after releasing the encoder's device buffers.
-        let pool = if ticket.is_some() && !release_before_decode {
+        // A nonretained model (or one evicted during preparation) must not
+        // borrow/publish a resident actor. Pin only through checkout; after
+        // that, LRU invalidates the pool generation even for a busy lease.
+        // Split graphs always use the transient pool.
+        let pin = ticket
+            .as_ref()
+            .filter(|_| !release_before_decode)
+            .and_then(|ticket| self.models.pin_current(ticket, &model));
+        let pool = if pin.is_some() {
             &self.resident
         } else {
             &self.transient
@@ -591,6 +606,7 @@ where
             },
             S::Error::from,
         )?;
+        drop(pin);
         let mut session = ModelSession {
             session,
             stages,
@@ -776,9 +792,8 @@ mod tests {
     }
 
     // A subprocess keeps the content store independent of the user's and
-    // of other tests. The tiny fixture exercises real mappings and admission.
-    #[test]
-    fn long_checkout_pins_generation_waits_and_returns_to_the_shared_pool() {
+    // of other tests. The tiny fixtures exercise real mappings and admission.
+    fn in_isolated_store() -> bool {
         const FIXTURE_CHILD: &str = "OPENASR_TEST_MODEL_EXECUTOR_STORE";
         if std::env::var_os(FIXTURE_CHILD).is_none() {
             let home = tempfile::tempdir().unwrap();
@@ -792,6 +807,14 @@ mod tests {
                     .unwrap()
                     .success()
             );
+            return false;
+        }
+        true
+    }
+
+    #[test]
+    fn long_checkout_pins_generation_waits_and_returns_to_the_shared_pool() {
+        if !in_isolated_store() {
             return;
         }
         let services = test_native_execution_services();
@@ -910,6 +933,101 @@ mod tests {
         assert_eq!(observe(&replacement_stream).1, magic);
         drop(replacement_stream);
         assert_eq!(executor.resident.usage_for_test().0, 0);
+    }
+
+    #[test]
+    fn model_lru_retires_idle_and_busy_sessions_without_duplicate_weight_charges() {
+        use crate::device::execution_memory::MemoryDomainKey;
+        use crate::models::admitted_host_object_cache::DEFAULT_ADMITTED_HOST_OBJECT_CACHE_MAX_ENTRIES as LIMIT;
+
+        if !in_isolated_store() {
+            return;
+        }
+        let services = test_native_execution_services();
+        let _root = install_native_execution_services(&services);
+        let _cohort =
+            install_activation_reservation_context(Some(ActivationReservationContext::mint()));
+        let dir = tempfile::tempdir().unwrap();
+        let root = crate::content_store::default_models_root().unwrap();
+        let packs = (0..=LIMIT)
+            .map(|i| {
+                let loose = dir.path().join(format!("fixture-{i}.oasr"));
+                write_tiny_gguf_runtime_source(
+                    &loose,
+                    &TinyGgufFixtureSpec::new(Default::default())
+                        .with_tensor_shape(format!("tensor-{i}"), vec![8]),
+                )
+                .unwrap();
+                let pack = fixture_pack(&loose);
+                let digest = pack.content_id().strip_prefix("sha256:").unwrap();
+                let object = crate::content_store::object_path(&root, digest).unwrap();
+                fs::create_dir_all(object.parent().unwrap()).unwrap();
+                fs::copy(loose, &object).unwrap();
+                crate::content_store::seal_object(&object).unwrap();
+                fixture_pack(&object)
+            })
+            .collect::<Vec<_>>();
+        let executor =
+            ModelExecutor::new("model-lru-test", SessionPoolLimits::new(LIMIT + 1, 1024, 1));
+        let resolved = ResolvedFamilyRuntimeInput::resolve(None, AutoGpuPolicy::Never);
+        let checkout = |index: usize| {
+            executor
+                .checkout(&packs[index], resolved, FixtureStages, None, Arc::default())
+                .unwrap()
+        };
+        let ready =
+            |index: usize| executor.ready_model(packs[index].preflight(), resolved.backend());
+        let bytes = || {
+            services
+                .memory_broker()
+                .usage(&MemoryDomainKey::SystemMemory)
+                .committed_bytes
+        };
+
+        let start = bytes();
+        let first = observe(&checkout(0)).0;
+        let one = bytes() - start;
+        assert!(one > 0);
+        for index in 1..=LIMIT {
+            drop(checkout(index));
+        }
+        let full = start + one * LIMIT as u64;
+        assert!(ready(0).is_none());
+        let keeper = observe(&checkout(2)).0;
+        assert_eq!(bytes(), full, "evicted idle session kept its model charged");
+        let held = checkout(0);
+        let replacement = observe(&held);
+        assert_ne!(replacement.0, first);
+        assert_eq!(
+            bytes(),
+            full,
+            "reloading the first pack must charge only one copy"
+        );
+        assert_eq!(
+            observe(&checkout(2)).0,
+            keeper,
+            "a still-cached peer was retired"
+        );
+
+        // Make the held actor's model oldest and evict it without stopping its work.
+        for index in 2..=LIMIT {
+            drop(checkout(index));
+        }
+        drop(checkout(1));
+        assert!(ready(0).is_none());
+        assert_eq!(observe(&held), replacement);
+        assert_eq!(
+            bytes(),
+            full + one,
+            "the in-flight lease still owns its model"
+        );
+        drop(held);
+        assert_eq!(
+            bytes(),
+            full,
+            "the evicted in-flight lease must retire on return"
+        );
+        assert_eq!(executor.resident.usage_for_test().0, LIMIT);
     }
 
     #[test]

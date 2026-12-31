@@ -1749,6 +1749,12 @@ mod pool {
 
     pub(crate) struct SessionPool<K, R>(Arc<Pool<K, R>>);
 
+    impl<K, R> Clone for SessionPool<K, R> {
+        fn clone(&self) -> Self {
+            Self(Arc::clone(&self.0))
+        }
+    }
+
     impl<K, R> std::fmt::Debug for SessionPool<K, R> {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             f.debug_struct("SessionPool")
@@ -2834,13 +2840,17 @@ mod cache {
         Build(Building<'a, K>),
     }
 
+    fn sealed_model_cache_limits() -> AdmittedHostObjectCacheLimits {
+        AdmittedHostObjectCacheLimits::new(
+            DEFAULT_ADMITTED_HOST_OBJECT_CACHE_MAX_ENTRIES,
+            crate::host::host_available_memory_bytes().unwrap_or(u64::MAX),
+        )
+    }
+
     impl<M, K: Clone + Eq + Hash> Default for SealedModelCache<M, K> {
         fn default() -> Self {
             Self {
-                owners: AdmittedHostObjectCache::new(AdmittedHostObjectCacheLimits::new(
-                    DEFAULT_ADMITTED_HOST_OBJECT_CACHE_MAX_ENTRIES,
-                    crate::host::host_available_memory_bytes().unwrap_or(u64::MAX),
-                )),
+                owners: AdmittedHostObjectCache::new(sealed_model_cache_limits()),
                 registry: Mutex::default(),
             }
         }
@@ -2853,6 +2863,28 @@ mod cache {
     }
 
     impl<M: HostNeutralPreparedRuntime, K: Clone + Eq + Hash> SealedModelCache<M, K> {
+        pub(crate) fn with_lru_retirement(
+            retire: impl Fn(&ModelKey<K>) + Send + Sync + 'static,
+        ) -> Self {
+            Self {
+                owners: AdmittedHostObjectCache::with_lru_retirement(
+                    sealed_model_cache_limits(),
+                    retire,
+                ),
+                registry: Mutex::default(),
+            }
+        }
+
+        /// Bridge model lookup to registration in the dependent session pool.
+        /// After registration, the pool's own generation fences lease return.
+        pub(crate) fn pin_current(
+            &self,
+            ticket: &SealedModelTicket<K>,
+            model: &PreparedRuntimeHandle<M>,
+        ) -> Option<impl Sized> {
+            self.owners.pin_current(&ticket.key, model)
+        }
+
         /// Planning may borrow immutable data but must never wait for a build.
         pub(crate) fn ready(
             &self,
