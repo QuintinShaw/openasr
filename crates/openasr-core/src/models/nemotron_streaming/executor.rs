@@ -22,7 +22,7 @@ use crate::models::ggml_asr_executor::{
 use crate::models::ggml_streaming_session::GgmlAsrStreamingTranscriptSession;
 use crate::models::model_executor::{ModelExecutor, ModelSession, ModelStages};
 use crate::models::native_execution_services::session::{
-    LoadedModel, SessionError, SessionPoolLimits, SessionRequest,
+    CpuSessionDemand, LoadedModel, SessionError, SessionPoolLimits, SessionRequest,
     acquire_sealed_pack_weight_residency, is_sealed_store_source,
 };
 use crate::models::prepared_runtime_cache::{
@@ -240,6 +240,10 @@ impl GgmlAsrViewExecutor for NemotronStreamingGgmlExecutor {
     ) -> Result<GgmlAsrExecutionResult, GgmlAsrExecutionError> {
         check_request(FILE, &request.selected_family, &request.request_options)?;
         let fail = |reason: String| GgmlAsrExecutionError::executor_failed(FILE, ADAPTER, reason);
+        let demand = (request.resolved_runtime.backend() == GgmlCpuGraphBackend::Cpu)
+            .then(CpuSessionDemand::preparing);
+        #[cfg(test)]
+        tests::on_preparing();
         let mut stream = Stream::new(request.request_options.language.as_deref()).map_err(fail)?;
         let samples = request.prepared_audio.samples_f32.to_vec();
         let timestamps = request.request_options.word_timestamps;
@@ -258,6 +262,7 @@ impl GgmlAsrViewExecutor for NemotronStreamingGgmlExecutor {
                 }),
             )
             .map_err(|error| fail(error.to_string()))?;
+        drop(demand);
         let progress = request
             .execution_context
             .decode_work_progress_observer()
@@ -352,6 +357,19 @@ impl GgmlAsrStreamingExecutor for NemotronStreamingGgmlExecutor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    thread_local! {
+        static PREPARING_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    pub(super) fn on_preparing() {
+        PREPARING_HOOK.with(|hook| {
+            if let Some(hook) = hook.borrow_mut().take() {
+                hook();
+            }
+        });
+    }
+
     #[test]
     fn silent_stream_limit_does_not_block_nemotron_cpu_file() {
         use crate::models::ggml_asr_executor::{
@@ -444,6 +462,102 @@ mod tests {
             result
                 .expect("silent Nemotron stream blocked CPU file")
                 .expect("CPU file failed");
+        });
+    }
+
+    #[test]
+    fn concurrent_nemotron_files_announce_preparing_before_checkout() {
+        use crate::models::ggml_asr_executor::{
+            GgmlAsrBackendPreference, GgmlAsrDecoderState, GgmlAsrPreparedAudioView,
+        };
+        use crate::models::native_execution_services::{
+            ActivationReservationContext, current_execution_lane_key,
+            install_activation_reservation_context, install_native_execution_services,
+            install_resolved_execution_lane, test_native_execution_services,
+        };
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("nemotron.oasr");
+        let spec =
+            crate::arch::SkeletonFixtureKind::NemotronStreaming.build_runtime_ready_fixture();
+        crate::testing::write_tiny_gguf_runtime_source(&path, &spec).unwrap();
+        let source = crate::validate_ggml_runtime_source_path(&path).unwrap();
+        let proof = GgufRuntimeSourcePreflight::from_runtime_source(&source).unwrap();
+        let pack = crate::models::pack_verifier::VerifiedPack::from_unverified_preflight_for_test(
+            proof,
+            crate::NEMOTRON_STREAMING_GGML_ARCHITECTURE_ID,
+        );
+        let services = test_native_execution_services();
+        let _services = install_native_execution_services(&services);
+        let resolved = ResolvedFamilyRuntimeInput::resolve(
+            Some(crate::ggml_runtime::RequestBackendPreference::CpuOnly),
+            crate::ggml_runtime::AutoGpuPolicy::Never,
+        );
+        let lane = current_execution_lane_key(resolved.backend());
+        let executor = NemotronStreamingGgmlExecutor {
+            executor: ModelExecutor::new(
+                "nemotron-preparing-test",
+                SessionPoolLimits::new(2, u64::MAX, 2),
+            ),
+        };
+        let cohort = ActivationReservationContext::files(2);
+        std::thread::scope(|scope| {
+            let (ready_tx, ready_rx) = mpsc::channel();
+            let mut releases = Vec::new();
+            let mut jobs = Vec::new();
+            for _ in 0..2 {
+                let (release_tx, release_rx) = mpsc::channel();
+                releases.push(release_tx);
+                let ready_tx = ready_tx.clone();
+                let services = Arc::clone(&services);
+                let pack = pack.clone();
+                let lane = lane.clone();
+                let executor = &executor;
+                jobs.push(scope.spawn(move || {
+                    let _services = install_native_execution_services(&services);
+                    let _lane = install_resolved_execution_lane(lane);
+                    let _cohort = install_activation_reservation_context(Some(cohort));
+                    PREPARING_HOOK.with(|slot| {
+                        *slot.borrow_mut() = Some(Box::new(move || {
+                            ready_tx.send(()).unwrap();
+                            release_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+                        }))
+                    });
+                    let file = GgmlAsrExecutionViewRequest {
+                        execution_services: Arc::clone(&services),
+                        decoder_state: GgmlAsrDecoderState::NoPersistentState,
+                        verified_pack: pack,
+                        selected_family: crate::arch::builtin_adapter_descriptor(
+                            crate::NEMOTRON_STREAMING_GGML_ARCHITECTURE_ID,
+                        ),
+                        prepared_audio: GgmlAsrPreparedAudioView::mono_16khz(Vec::new()),
+                        request_options: Default::default(),
+                        backend_preference: GgmlAsrBackendPreference::CpuOnly,
+                        resolved_runtime: resolved,
+                        execution_context: Arc::new(crate::RequestExecutionContext::uncancellable(
+                            "nemotron-preparing",
+                        )),
+                    };
+                    executor.execute_view(&file)
+                }));
+            }
+            for _ in 0..2 {
+                ready_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+            }
+            let preparing =
+                crate::models::native_execution_services::session::test_cpu_preparing_count();
+            for release in releases {
+                release.send(()).unwrap();
+            }
+            for job in jobs {
+                job.join().unwrap().unwrap();
+            }
+            assert_eq!(
+                preparing, 2,
+                "both actual CPU file requests must announce demand before checkout"
+            );
         });
     }
 

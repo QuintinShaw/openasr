@@ -233,6 +233,13 @@ struct ProcessCpuThreadBudget {
 }
 
 #[cfg(test)]
+pub(crate) fn test_cpu_preparing_count() -> usize {
+    ProcessCpuThreadBudget::process()
+        .preparing
+        .load(Ordering::Relaxed)
+}
+
+#[cfg(test)]
 pub(crate) fn test_active_cpu_file_sessions() -> usize {
     ProcessCpuThreadBudget::process()
         .usage
