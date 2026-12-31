@@ -54,8 +54,8 @@ use super::{
     ApiError, DistributionContext, ServerAuth, ServerRuntime,
     apply_remote_compute_client_request_policy, blocking_request,
     native_hardware_target_from_execution_target, parse_transcription_multipart,
-    realtime_capabilities_for_runtime_and_distribution, record_file_job_operator_run,
-    record_file_transcription_history, transcribe_file_with_runtime, transcribe_with_runtime,
+    realtime_capabilities_for_runtime_and_distribution, record_file_transcription_history,
+    transcribe_with_runtime,
 };
 
 mod native_worker;
@@ -218,31 +218,10 @@ pub(crate) async fn stream_transcription(
     let (job, request, _) = parsed.into_file_job(runtime.clone(), distribution.clone(), None, None);
     let model_id = request.model_id.clone();
     let history_request = request.clone();
-    let run_started = Instant::now();
     // One-shot file jobs finish before SSE starts. Any error is already
     // determined, so fail closed with HTTP 4xx/409/429 instead of a 200
     // event-stream that hides pack, admission, and diarization refusals.
-    let run = job
-        .run(&auth, &headers, |execution_context| {
-            transcribe_file_with_runtime(
-                runtime.clone(),
-                request,
-                execution_context,
-                distribution.clone(),
-            )
-        })
-        .await;
-    record_file_job_operator_run(
-        &runtime,
-        &distribution,
-        &auth,
-        &headers,
-        run_started,
-        run.admitted,
-        &run.result,
-    )
-    .await;
-    let transcription = run.result?;
+    let transcription = job.transcribe(&auth, &headers, request).await?;
 
     let (sender, receiver) =
         mpsc::channel::<Result<Event, Infallible>>(OUTGOING_EVENT_QUEUE_CAPACITY);

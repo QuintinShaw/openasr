@@ -246,7 +246,7 @@ pub(crate) async fn precise_timeline(
         None,
     );
     let audio_keepalive = Arc::clone(&job.upload);
-    let refined = job
+    let (refined, _) = job
         .run(&auth, &headers, move |execution_context| {
             let runtime = worker_runtime;
             let distribution = worker_distribution;
@@ -261,7 +261,7 @@ pub(crate) async fn precise_timeline(
                 tokio::task::spawn_blocking(move || {
                     let _completion = AuxiliaryExecutionCompletion {
                         admission: Some(admission),
-                        runtime: runtime.clone(),
+                        runtime,
                         distribution,
                     };
                     if execution_context.is_canceled() {
@@ -339,8 +339,8 @@ pub(crate) async fn precise_timeline(
                 .map_err(ApiError::BackendJoin)?
             }
         })
-        .await
-        .result?;
+        .await;
+    let refined = refined?;
     let rendered = render_transcription(&refined, response_format).map_err(ApiError::Serialize)?;
     let content_type = match response_format {
         ResponseFormat::Json | ResponseFormat::VerboseJson => mime::APPLICATION_JSON.as_ref(),
@@ -967,7 +967,6 @@ async fn record_file_operator_run(
     auth: &ServerAuth,
     headers: &HeaderMap,
     started: Instant,
-    success: bool,
     error_type: Option<&str>,
 ) {
     let device_name = match auth
@@ -995,39 +994,10 @@ async fn record_file_operator_run(
             started_at,
             duration: started.elapsed(),
             kind: "file".to_string(),
-            success,
+            success: error_type.is_none(),
             error_type: error_type.map(str::to_string),
         });
     schedule_apply_pending_idle_switch_when_native_idle(runtime.clone(), distribution.clone());
-}
-
-pub(crate) async fn record_file_job_operator_run(
-    runtime: &ServerRuntime,
-    distribution: &DistributionContext,
-    auth: &ServerAuth,
-    headers: &HeaderMap,
-    started: Instant,
-    admitted: bool,
-    result: &Result<Transcription, ApiError>,
-) {
-    let (success, error_type) = match result {
-        Ok(_) => (true, None),
-        Err(ApiError::Backend(openasr_core::BackendError::TranscriptionCanceled)) => {
-            (false, Some("canceled"))
-        }
-        Err(_) if admitted => (false, Some("error")),
-        Err(_) => return,
-    };
-    record_file_operator_run(
-        runtime,
-        distribution,
-        auth,
-        headers,
-        started,
-        success,
-        error_type,
-    )
-    .await;
 }
 
 fn register_active_transcription(
@@ -1134,11 +1104,6 @@ pub(crate) async fn resume_transcription_job(
         .await?
         .request_resume();
     control_body_response(id, "running")
-}
-
-pub(crate) struct FileTranscriptionRun {
-    pub(crate) result: Result<Transcription, ApiError>,
-    pub(crate) admitted: bool,
 }
 
 /// Owns one file job's upload temp file, control registration and removal,
@@ -1265,30 +1230,57 @@ impl FileTranscriptionJob {
         }
     }
 
-    pub(crate) async fn run<F, Fut>(
+    /// Runs one admitted unit of file work. The flag reports whether the job
+    /// was admitted, which decides if a failure counts as an operator run.
+    async fn run<F, Fut>(
         mut self,
         auth: &ServerAuth,
         headers: &HeaderMap,
         work: F,
-    ) -> FileTranscriptionRun
+    ) -> (Result<Transcription, ApiError>, bool)
     where
         F: FnOnce(Arc<openasr_core::RequestExecutionContext>) -> Fut,
         Fut: std::future::Future<Output = Result<Transcription, ApiError>>,
     {
         let execution_context = match self.admit(auth, headers).await {
             Ok(execution_context) => execution_context,
-            Err(error) => {
-                return FileTranscriptionRun {
-                    result: Err(error),
-                    admitted: false,
-                };
-            }
+            Err(error) => return (Err(error), false),
         };
         let result = work(execution_context).await;
-        FileTranscriptionRun {
-            result: self.finish(result),
-            admitted: true,
-        }
+        (self.finish(result), true)
+    }
+
+    /// Transcribes the upload for the JSON and SSE routes and writes the
+    /// operator run. Precise timeline is not an operator run and uses `run`.
+    pub(crate) async fn transcribe(
+        self,
+        auth: &ServerAuth,
+        headers: &HeaderMap,
+        request: TranscriptionRequest,
+    ) -> Result<Transcription, ApiError> {
+        let runtime = self.runtime.clone();
+        let distribution = self.distribution.clone();
+        let started = Instant::now();
+        let (result, admitted) = self
+            .run(auth, headers, |execution_context| {
+                transcribe_with_runtime_and_catalog(
+                    runtime.clone(),
+                    request,
+                    execution_context,
+                    Some(distribution.clone()),
+                )
+            })
+            .await;
+        let error_type = match &result {
+            Ok(_) => None,
+            Err(ApiError::Backend(openasr_core::BackendError::TranscriptionCanceled)) => {
+                Some("canceled")
+            }
+            Err(_) if admitted => Some("error"),
+            Err(_) => return result,
+        };
+        record_file_operator_run(&runtime, &distribution, auth, headers, started, error_type).await;
+        result
     }
 }
 
@@ -1356,28 +1348,7 @@ async fn run_offline_transcription(
         request_receipt.clone(),
     );
     let history_request = request.clone();
-    let run_started = Instant::now();
-    let run = job
-        .run(&auth, &headers, |execution_context| {
-            transcribe_with_runtime_and_catalog(
-                runtime.clone(),
-                request,
-                execution_context,
-                Some(distribution.clone()),
-            )
-        })
-        .await;
-    record_file_job_operator_run(
-        &runtime,
-        &distribution,
-        &auth,
-        &headers,
-        run_started,
-        run.admitted,
-        &run.result,
-    )
-    .await;
-    let transcription = run.result?;
+    let transcription = job.transcribe(&auth, &headers, request).await?;
     let rendered =
         render_transcription(&transcription, response_format).map_err(ApiError::Serialize)?;
     let truncated = truncated_decodes_header_value(&transcription);
@@ -3292,16 +3263,6 @@ pub(crate) async fn transcribe_with_runtime(
     execution_context: Arc<openasr_core::RequestExecutionContext>,
 ) -> Result<openasr_core::Transcription, ApiError> {
     transcribe_with_runtime_and_catalog(runtime, request, execution_context, None).await
-}
-
-pub(crate) async fn transcribe_file_with_runtime(
-    runtime: ServerRuntime,
-    request: TranscriptionRequest,
-    execution_context: Arc<openasr_core::RequestExecutionContext>,
-    distribution: DistributionContext,
-) -> Result<openasr_core::Transcription, ApiError> {
-    transcribe_with_runtime_and_catalog(runtime, request, execution_context, Some(distribution))
-        .await
 }
 
 async fn transcribe_with_runtime_and_catalog(
