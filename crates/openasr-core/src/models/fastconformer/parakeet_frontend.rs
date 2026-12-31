@@ -38,9 +38,6 @@ const NORM_EPS: f32 = 1.0e-5;
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum ParakeetFrontendError {
-    #[allow(dead_code)]
-    #[error("Parakeet frontend requires 16 kHz mono f32 audio (got {channels}ch {sample_rate}Hz)")]
-    UnsupportedAudio { channels: usize, sample_rate: u32 },
     #[error("Parakeet frontend: audio too short ({samples} samples) for one STFT frame")]
     TooShort { samples: usize },
     #[error("Parakeet frontend: invalid STFT geometry n_fft={n_fft}, hop={hop}")]
