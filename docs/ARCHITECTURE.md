@@ -25,7 +25,7 @@ Model packs and backend artifacts share the same staged download and single-stre
 
 ## 2. Model selection and ownership
 
-Model lookups are read-only. Before resolving an installed default, CLI and server startup migrate legacy packs in the configured models directory. `openasr serve` shares one `ServerStartup` preparation with the server. Migration takes the install lock for each variant and publishes verified content before removing its legacy copy. Busy or conflicting records produce warnings and can be retried on a later start.
+Model lookups are read-only. `openasr serve` shares one `ServerStartup` preparation with the server; see [user-data startup](#user-data-startup).
 
 Verify the [pack](format/OASR_PACKAGE_CONTRACT_V1.md) before dispatch. The [architecture registry](../crates/openasr-core/src/arch/mod.rs) describes 16 model families. It selects the frontend, tokenizer, execution strategy and decode policy. The [family adapters](../crates/openasr-core/src/models.rs) bind tensors and implement model-specific operations. Registry support does not imply [public availability](https://openasr.org/models/).
 

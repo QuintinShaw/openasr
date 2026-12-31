@@ -664,10 +664,9 @@ pub(super) fn native_catalog_or_embedded(
 
 /// With no explicit reference, resolving the persisted default against installed
 /// packs is delegated to `openasr_core::default_selection`, the single authority
-/// also used by the server. The V2 record wins over compatibility projections;
-/// only a missing V2 file falls back to legacy state. The no-persisted-default-at-
-/// all fallback to `DEFAULT_MODEL_ID` stays here, since that bare-invocation
-/// convention is CLI-specific, not part of "the default".
+/// also used by the server. The fallback to `DEFAULT_MODEL_ID` when no default is
+/// persisted stays here, since that bare-invocation convention is CLI-specific,
+/// not part of "the default".
 fn resolve_installed_native_pack_opt(
     model: Option<&str>,
     // Kept for signature parity with `resolve_installed_native_pack`, whose error
