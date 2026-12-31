@@ -37,15 +37,7 @@ pub const OPENASR_MODELS_DIR_ENV: &str = "OPENASR_MODELS_DIR";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OpenAsrConfig {
-    /// The user's persisted default model, or `None` when nothing has been
-    /// explicitly selected yet. Unlike `default_backend`, this field carries
-    /// no implicit value: a fresh config (missing field, or `OpenAsrConfig::
-    /// default()`) deserializes to `None`, not `DEFAULT_MODEL_ID`. Conflating
-    /// "the CLI's bare-invocation convention" with "the user's saved choice"
-    /// is what made a fresh install report a phantom default that was never
-    /// actually installed; see `openasr_core::default_selection` for the
-    /// single resolver that turns this (plus the `default.json` pointer)
-    /// into an actual installed pack.
+    /// Public configuration field; the disk selection lives in V2.
     #[serde(default)]
     pub default_model: Option<String>,
     #[serde(default = "default_backend")]
@@ -650,30 +642,73 @@ pub fn load_config(openasr_home: impl AsRef<Path>) -> Result<OpenAsrConfig, Conf
 pub fn load_config_document(
     openasr_home: impl AsRef<Path>,
 ) -> Result<OpenAsrConfigDocument, ConfigError> {
-    let path = config_path(openasr_home);
-    match fs::read_to_string(&path) {
-        Ok(contents) => {
-            let document: OpenAsrConfigDocument = serde_json::from_str(&contents)
-                .map_err(|source| ConfigError::ParseConfig { path, source })?;
-            // User-facing knobs stay china/global. A hand-edited pin must not
-            // sneak ModelScope past parse_env_value.
-            if matches!(
-                document.config.download_source,
-                DownloadSourcePref::Pinned {
-                    source: DownloadSource::ModelScope
-                }
-            ) {
-                return Err(ConfigError::UnsupportedDownloadSource(
-                    "modelscope".to_string(),
-                ));
-            }
-            Ok(document)
-        }
-        Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
-            Ok(OpenAsrConfigDocument::default())
-        }
-        Err(source) => Err(ConfigError::ReadConfig { path, source }),
+    let home = openasr_home.as_ref();
+    let Some(mut value) = read_disk_config(home)? else {
+        return Ok(OpenAsrConfigDocument::default());
+    };
+    if has_legacy_retention(&value) {
+        return Err(ConfigError::InvalidPreference {
+            field: "history_retention",
+            reason: "run startup preparation before reading old preferences".into(),
+        });
     }
+    if let Some(fields) = value.as_object_mut() {
+        fields.remove("default_model");
+    }
+    let document: OpenAsrConfigDocument =
+        serde_json::from_value(value).map_err(|source| ConfigError::ParseConfig {
+            path: config_path(home),
+            source,
+        })?;
+    if matches!(
+        document.config.download_source,
+        DownloadSourcePref::Pinned {
+            source: DownloadSource::ModelScope
+        }
+    ) {
+        return Err(ConfigError::UnsupportedDownloadSource(
+            "modelscope".to_string(),
+        ));
+    }
+    Ok(document)
+}
+
+pub(crate) fn read_disk_config(home: &Path) -> Result<Option<serde_json::Value>, ConfigError> {
+    let path = config_path(home);
+    let contents = match fs::read_to_string(&path) {
+        Ok(contents) => contents,
+        Err(source) if source.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(source) => return Err(ConfigError::ReadConfig { path, source }),
+    };
+    let value: serde_json::Value = serde_json::from_str(&contents)
+        .map_err(|source| ConfigError::ParseConfig { path, source })?;
+    if let Some(version) = value.get("preferences").and_then(|p| p.get("version")) {
+        let found: u32 =
+            serde_json::from_value(version.clone()).map_err(|source| ConfigError::ParseConfig {
+                path: config_path(home),
+                source,
+            })?;
+        if found != PREFERENCES_SCHEMA_VERSION {
+            return Err(ConfigError::UnsupportedPreferencesVersion {
+                found,
+                expected: PREFERENCES_SCHEMA_VERSION,
+            });
+        }
+    }
+    Ok(Some(value))
+}
+
+pub(crate) fn has_legacy_retention(value: &serde_json::Value) -> bool {
+    value["preferences"]["history_retention"].as_str() == Some("never")
+}
+
+pub(crate) fn check_disk_config_version(home: &Path) -> Result<(), ConfigError> {
+    read_disk_config(home).map(|_| ())
+}
+
+pub(crate) fn write_disk_config(home: &Path, value: &serde_json::Value) -> Result<(), ConfigError> {
+    let contents = serde_json::to_string_pretty(value).map_err(ConfigError::SerializeConfig)?;
+    write_config_atomically(&config_path(home), format!("{contents}\n").as_bytes())
 }
 
 pub fn save_config_document(
@@ -696,15 +731,23 @@ pub(crate) fn save_config_document_unlocked(
     openasr_home: impl AsRef<Path>,
     document: &OpenAsrConfigDocument,
 ) -> Result<(), ConfigError> {
+    if document.preferences.version != PREFERENCES_SCHEMA_VERSION {
+        return Err(ConfigError::UnsupportedPreferencesVersion {
+            found: document.preferences.version,
+            expected: PREFERENCES_SCHEMA_VERSION,
+        });
+    }
     let home = openasr_home.as_ref();
     fs::create_dir_all(home).map_err(|source| ConfigError::CreateHome {
         path: home.to_path_buf(),
         source,
     })?;
 
-    let path = config_path(home);
-    let contents = serde_json::to_string_pretty(document).map_err(ConfigError::SerializeConfig)?;
-    write_config_atomically(&path, format!("{contents}\n").as_bytes())
+    let mut value = serde_json::to_value(document).map_err(ConfigError::SerializeConfig)?;
+    if let Some(fields) = value.as_object_mut() {
+        fields.remove("default_model");
+    }
+    write_disk_config(home, &value)
 }
 
 pub fn save_config(
@@ -714,18 +757,6 @@ pub fn save_config(
     let home = openasr_home.as_ref();
     let mut document = load_config_document(home)?;
     document.config = config.clone();
-    save_config_document(home, &document)
-}
-
-pub fn save_default_model_selection(
-    openasr_home: impl AsRef<Path>,
-    model_id: impl Into<String>,
-    quant_preference: QuantPreference,
-) -> Result<(), ConfigError> {
-    let home = openasr_home.as_ref();
-    let mut document = load_config_document(home)?;
-    document.config.default_model = Some(model_id.into());
-    document.preferences.quant_preference = quant_preference;
     save_config_document(home, &document)
 }
 

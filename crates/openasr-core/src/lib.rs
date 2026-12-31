@@ -269,7 +269,7 @@ pub use config::{
     ConfigError, ConfigKey, DEFAULT_BACKEND_ID, DEFAULT_MODEL_BOOTSTRAP_QUANT, DEFAULT_MODEL_ID,
     MAX_INFERENCE_THREADS, OPENASR_MODELS_DIR_ENV, OpenAsrConfig, OpenAsrConfigDocument,
     config_path, load_config, load_config_document, models_dir, resolve_models_dir, save_config,
-    save_config_document, save_default_model_selection,
+    save_config_document,
 };
 pub use content_store::{ContentLease, ContentStoreError, is_content_addressed_object_path};
 pub use device::capabilities::{
@@ -438,21 +438,20 @@ pub use output::{
     atomic_write_text_to_resolved_target, resolve_output_target, resolve_output_target_handle,
 };
 pub use pull::{
-    BackendFileFormat, BackendPackDownloadPlan, BackendStoreGcReport, DefaultPackPointer,
-    InstalledBackend, InstalledPack, LegacyMigrationFailure, LegacyMigrationReport,
-    ModelPackPreflightReceipt, PullError, PullModelPackRequest, PullProgress,
-    available_disk_space_bytes, backend_artifact_fingerprint, backend_pack_download_plan,
-    default_pack_pointer_path, gc_backend_store, install_backend_pack,
-    install_backend_pack_from_local_path, install_catalog_model_pack_from_path,
+    BackendFileFormat, BackendPackDownloadPlan, BackendStoreGcReport, InstalledBackend,
+    InstalledPack, LegacyMigrationFailure, LegacyMigrationReport, ModelPackPreflightReceipt,
+    PullError, PullModelPackRequest, PullProgress, available_disk_space_bytes,
+    backend_artifact_fingerprint, backend_pack_download_plan, gc_backend_store,
+    install_backend_pack, install_backend_pack_from_local_path,
+    install_catalog_model_pack_from_path,
     install_catalog_model_pack_from_path_with_execution_services, install_model_pack_from_path,
     install_model_pack_from_path_with_execution_services, installed_backend_protected_bytes,
     list_installed_backend_packs, list_installed_packs, migrate_legacy_model_store,
-    migrate_model_store_at_startup, open_installed_content_lease, persist_default_pack_pointer,
-    preflight_model_pack_for_install, preflight_model_pack_with_receipt, pull_model_pack,
-    read_default_pack_pointer, remove_model_pack, remove_model_pack_with_execution_services,
-    resolve_catalog_model_pack_from_path, resolve_installed_pack_path,
-    resolve_installed_pack_reference, resolve_installed_pack_reference_with_catalog,
-    uninstall_backend_packs_for_vendor,
+    migrate_model_store_at_startup, open_installed_content_lease, preflight_model_pack_for_install,
+    preflight_model_pack_with_receipt, pull_model_pack, remove_model_pack,
+    remove_model_pack_with_execution_services, resolve_catalog_model_pack_from_path,
+    resolve_installed_pack_path, resolve_installed_pack_reference,
+    resolve_installed_pack_reference_with_catalog, uninstall_backend_packs_for_vendor,
 };
 pub use realtime::{
     BufferedUtterance, CaptureBackpressureQueue, CaptureEngine, CaptureEngineError,

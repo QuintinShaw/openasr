@@ -16,7 +16,7 @@ fn expected_default_dictation_shortcut() -> &'static str {
 }
 
 #[test]
-fn concurrent_generic_config_save_preserves_v2_default_projection() {
+fn concurrent_generic_config_save_leaves_v2_untouched() {
     let temp = tempfile::tempdir().unwrap();
     let initial = crate::default_selection::ActiveModelSelectionV2 {
         schema_version: crate::default_selection::ACTIVE_MODEL_SELECTION_V2_SCHEMA_VERSION,
@@ -70,7 +70,7 @@ fn concurrent_generic_config_save_preserves_v2_default_projection() {
         .unwrap();
     let saved = load_config(&home).unwrap();
     assert_eq!(record.model_id.as_deref(), Some("updated-model"));
-    assert_eq!(saved.default_model.as_deref(), Some("updated-model"));
+    assert!(saved.default_model.is_none());
 }
 
 fn registry() -> Vec<ModelCard> {
@@ -236,7 +236,7 @@ fn preferences_missing_dictation_fields_fall_back_to_product_defaults() {
 fn save_and_load_config_roundtrip() {
     let temp = tempfile::tempdir().unwrap();
     let config = OpenAsrConfig {
-        default_model: Some("whisper-small".to_string()),
+        default_model: None,
         default_backend: Some("mock".to_string()),
         media: MediaConfig {
             ffmpeg_bin: Some("/tmp/ffmpeg".to_string()),
@@ -256,7 +256,7 @@ fn save_and_load_config_document_roundtrip_preserves_preferences() {
     let temp = tempfile::tempdir().unwrap();
     let document = OpenAsrConfigDocument {
         config: OpenAsrConfig {
-            default_model: Some("whisper-small".to_string()),
+            default_model: None,
             default_backend: Some("mock".to_string()),
             media: MediaConfig {
                 ffmpeg_bin: Some("/tmp/ffmpeg".to_string()),
@@ -310,10 +310,7 @@ fn legacy_config_file_defaults_config_document_preferences() {
 
     let loaded = load_config_document(temp.path()).unwrap();
 
-    assert_eq!(
-        loaded.config.default_model.as_deref(),
-        Some("whisper-small")
-    );
+    assert!(loaded.config.default_model.is_none());
     assert_eq!(loaded.preferences, Preferences::default());
 }
 
@@ -353,7 +350,7 @@ fn save_config_preserves_existing_config_document_preferences() {
     save_config_document(temp.path(), &original).unwrap();
 
     let updated_config = OpenAsrConfig {
-        default_model: Some("whisper-small".to_string()),
+        default_model: None,
         default_backend: Some("mock".to_string()),
         media: MediaConfig::default(),
         download_source: DownloadSourcePref::Auto,

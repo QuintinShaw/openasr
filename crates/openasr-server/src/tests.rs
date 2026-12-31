@@ -1822,9 +1822,23 @@ async fn default_model_response_reports_installed_not_installed_and_unset() {
     assert!(unset.pack.is_none());
     assert_eq!(unset.activation, DefaultModelActivationState::Unavailable);
 
-    let mut document = openasr_core::load_config_document(temp.path()).unwrap();
-    document.config.default_model = Some("whisper-small".to_string());
-    openasr_core::save_config_document(temp.path(), &document).unwrap();
+    openasr_core::default_selection::persist_v2_record(
+        temp.path(),
+        openasr_core::default_selection::ActiveModelSelectionV2 {
+            schema_version: 2,
+            selection_generation: 0,
+            status: openasr_core::default_selection::ActiveModelSelectionStatus::NotInstalled,
+            pull: Some("whisper-small".into()),
+            model_id: Some("whisper-small".into()),
+            quant: None,
+            architecture_id: None,
+            expected_pack: None,
+            quant_preference: QuantPreference::Auto,
+            execution_intent: "auto".into(),
+            checksum: String::new(),
+        },
+    )
+    .unwrap();
     let not_installed =
         default_model_response(temp.path(), distribution.catalog_source(), None).unwrap();
     assert_eq!(not_installed.default_model_status, "not_installed");

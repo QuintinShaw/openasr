@@ -3,7 +3,7 @@ use std::path::Path;
 
 use super::*;
 use crate::testing::{TinyGgufFixtureSpec, write_tiny_gguf_runtime_source};
-use crate::{OpenAsrConfigDocument, config_path, save_config_document};
+use crate::{config_path, load_config_document};
 use sha2::Digest;
 
 /// Installs `model_id`/`quant` the way the store actually holds it: an immutable
@@ -60,14 +60,11 @@ fn write_installed_pack(home: &Path, model_id: &str, quant: &str, suffix: &str) 
 }
 
 fn write_config_default_model(home: &Path, model_id: &str) {
-    let document = OpenAsrConfigDocument {
-        config: crate::OpenAsrConfig {
-            default_model: Some(model_id.to_string()),
-            ..crate::OpenAsrConfig::default()
-        },
-        ..OpenAsrConfigDocument::default()
-    };
-    save_config_document(home, &document).expect("save config document");
+    fs::write(
+        config_path(home),
+        serde_json::json!({"default_model": model_id}).to_string(),
+    )
+    .unwrap();
 }
 
 #[test]
@@ -113,7 +110,7 @@ fn activation_reconciliation_compares_generation_before_any_selection_write() {
     let other = write_installed_pack(home, "whisper-base", "q4_0", "q4");
     persist(home, &other, QuantPreference::pinned(&other.quant)).unwrap();
     let newer = read_active_model_selection_v2(home).unwrap().unwrap();
-    let config = fs::read(config_path(home)).unwrap();
+    assert!(!config_path(home).exists());
     assert!(matches!(
         reconcile(committed.selection_generation),
         DefaultSelectionCommitOutcome::NotCommitted { .. }
@@ -122,7 +119,7 @@ fn activation_reconciliation_compares_generation_before_any_selection_write() {
         read_active_model_selection_v2(home).unwrap().unwrap(),
         newer
     );
-    assert_eq!(fs::read(config_path(home)).unwrap(), config);
+    assert!(!config_path(home).exists());
 
     // Re-selecting the original model is not permission to accept a stale
     // generation (ABA); a concurrent user action still wins over old boot.
@@ -135,109 +132,6 @@ fn activation_reconciliation_compares_generation_before_any_selection_write() {
     assert_eq!(
         read_active_model_selection_v2(home).unwrap().unwrap(),
         reselected
-    );
-}
-
-#[test]
-fn resolve_is_installed_when_config_default_matches_an_installed_pack() {
-    let temp = tempfile::tempdir().unwrap();
-    let pack = write_installed_pack(temp.path(), "whisper-small", "q8_0", "q8");
-    write_config_default_model(temp.path(), "whisper-small");
-
-    let resolution = resolve(temp.path(), None).unwrap();
-
-    assert_eq!(resolution, DefaultModelResolution::Installed(pack));
-}
-
-#[test]
-fn resolve_is_not_installed_when_configured_model_has_no_matching_pack() {
-    let temp = tempfile::tempdir().unwrap();
-    write_config_default_model(temp.path(), "whisper-small");
-
-    let resolution = resolve(temp.path(), None).unwrap();
-
-    assert_eq!(
-        resolution,
-        DefaultModelResolution::NotInstalled("whisper-small".to_string())
-    );
-}
-
-/// Fail-closed core assertion: a configured-but-uninstalled default model
-/// must resolve to `NotInstalled`, never silently substitute a different
-/// pack that happens to be on disk (even with no pointer file at all). This
-/// is the exact bug class described in the refactor brief: a fresh install
-/// with a stale/unreachable `default_model` must not fall back to "whatever
-/// is installed".
-#[test]
-fn resolve_does_not_fall_back_to_a_different_installed_pack() {
-    let temp = tempfile::tempdir().unwrap();
-    // A different model is installed on disk...
-    write_installed_pack(temp.path(), "dolphin-base", "q8_0", "q8");
-    // ...but the configured default points elsewhere, and there is no
-    // default.json pointer to fall back to.
-    write_config_default_model(temp.path(), "whisper-small");
-    assert!(
-        !crate::default_pack_pointer_path(temp.path()).exists(),
-        "test setup must not have a pointer file"
-    );
-
-    let resolution = resolve(temp.path(), None).unwrap();
-
-    assert_eq!(
-        resolution,
-        DefaultModelResolution::NotInstalled("whisper-small".to_string())
-    );
-    assert!(resolution.installed_pack().is_none());
-}
-
-#[test]
-fn resolve_falls_back_to_pointer_model_id_when_config_default_is_unset() {
-    let temp = tempfile::tempdir().unwrap();
-    let pack = write_installed_pack(temp.path(), "whisper-small", "q8_0", "q8");
-    persist_default_pack_pointer(temp.path(), &pack).unwrap();
-    // config.default_model stays None (fresh config document).
-
-    let resolution = resolve(temp.path(), None).unwrap();
-
-    assert_eq!(resolution, DefaultModelResolution::Installed(pack));
-}
-
-#[test]
-fn persist_writes_config_and_pointer_together() {
-    let temp = tempfile::tempdir().unwrap();
-    let pack = write_installed_pack(temp.path(), "whisper-small", "q8_0", "q8");
-
-    persist(temp.path(), &pack, QuantPreference::pinned("q8_0")).unwrap();
-
-    let document = load_config_document(temp.path()).unwrap();
-    assert_eq!(
-        document.config.default_model.as_deref(),
-        Some("whisper-small")
-    );
-    let pointer = read_default_pack_pointer(temp.path()).unwrap().unwrap();
-    assert_eq!(pointer.model_id, "whisper-small");
-    assert_eq!(
-        resolve(temp.path(), None).unwrap(),
-        DefaultModelResolution::Installed(pack)
-    );
-}
-
-#[test]
-fn clear_resets_config_and_removes_pointer() {
-    let temp = tempfile::tempdir().unwrap();
-    let pack = write_installed_pack(temp.path(), "whisper-small", "q8_0", "q8");
-    persist(temp.path(), &pack, QuantPreference::pinned("q8_0")).unwrap();
-    assert!(config_path(temp.path()).exists());
-
-    clear(temp.path()).unwrap();
-
-    let document = load_config_document(temp.path()).unwrap();
-    assert_eq!(document.config.default_model, None);
-    assert_eq!(document.preferences.quant_preference, QuantPreference::Auto);
-    assert!(!crate::default_pack_pointer_path(temp.path()).exists());
-    assert_eq!(
-        resolve(temp.path(), None).unwrap(),
-        DefaultModelResolution::Unset
     );
 }
 
@@ -298,9 +192,9 @@ fn v2_generation_is_monotonic_and_unset_is_a_complete_record() {
 #[test]
 fn v2_unset_does_not_fall_back_to_stale_legacy_projection() {
     let temp = tempfile::tempdir().unwrap();
-    let pack = write_installed_pack(temp.path(), "whisper-small", "q8_0", "q8");
+    write_installed_pack(temp.path(), "whisper-small", "q8_0", "q8");
     write_config_default_model(temp.path(), "whisper-small");
-    persist_default_pack_pointer(temp.path(), &pack).unwrap();
+    fs::write(temp.path().join("default.json"), b"old pointer").unwrap();
 
     let record = ActiveModelSelectionV2 {
         schema_version: ACTIVE_MODEL_SELECTION_V2_SCHEMA_VERSION,
@@ -396,162 +290,10 @@ fn concurrent_writers_serialize_generation_and_leave_valid_v2() {
 }
 
 #[test]
-fn clear_reports_v2_committed_when_legacy_projection_fails() {
-    let temp = tempfile::tempdir().unwrap();
-    let pack = write_installed_pack(temp.path(), "whisper-small", "q8_0", "q8");
-    persist(temp.path(), &pack, QuantPreference::Auto).unwrap();
-    fs::remove_file(config_path(temp.path())).unwrap();
-    fs::create_dir_all(config_path(temp.path())).unwrap();
-
-    let outcome = clear_detailed(temp.path()).unwrap();
-
-    assert!(matches!(
-        outcome,
-        DefaultSelectionCommitOutcome::V2CommittedProjectionFailed { .. }
-    ));
-    assert_eq!(
-        resolve(temp.path(), None).unwrap(),
-        DefaultModelResolution::Unset
-    );
-}
-
-#[test]
-fn persist_reports_v2_committed_when_legacy_projection_fails() {
-    let temp = tempfile::tempdir().unwrap();
-    let pack = write_installed_pack(temp.path(), "whisper-small", "q8_0", "q8");
-    fs::create_dir_all(config_path(temp.path())).unwrap();
-
-    assert!(persist(temp.path(), &pack, QuantPreference::Auto).is_ok());
-    let outcome = persist_detailed(temp.path(), &pack, QuantPreference::Auto).unwrap();
-
-    assert!(matches!(
-        outcome,
-        DefaultSelectionCommitOutcome::V2CommittedProjectionFailed { .. }
-    ));
-    assert_eq!(
-        resolve(temp.path(), None).unwrap(),
-        DefaultModelResolution::Installed(pack)
-    );
-}
-
-#[test]
-fn legacy_migration_reuses_pointer_quant_policy_and_writes_v2() {
-    let temp = tempfile::tempdir().unwrap();
-    let auto_pack = write_installed_pack(temp.path(), "whisper-small", "q4_k", "q4");
-    let pinned_pack = write_installed_pack(temp.path(), "whisper-small", "q8_0", "q8");
-    let mut document = OpenAsrConfigDocument::default();
-    document.config.default_model = Some("whisper-small".to_string());
-    document.preferences.quant_preference = QuantPreference::Pinned {
-        quant: "q8_0".to_string(),
-    };
-    save_config_document(temp.path(), &document).unwrap();
-    persist_default_pack_pointer(temp.path(), &pinned_pack).unwrap();
-
-    let migrated = migrate_legacy_to_v2(temp.path()).unwrap().unwrap();
-
-    assert_eq!(migrated.status, ActiveModelSelectionStatus::Installed);
-    assert_eq!(migrated.pull.as_deref(), Some(pinned_pack.pull.as_str()));
-    assert_ne!(migrated.pull.as_deref(), Some(auto_pack.pull.as_str()));
-    assert_eq!(
-        resolve(temp.path(), None).unwrap(),
-        DefaultModelResolution::Installed(pinned_pack)
-    );
-}
-
-#[test]
-fn legacy_migration_uses_catalog_alias_and_explicit_quant_tag() {
-    let temp = tempfile::tempdir().unwrap();
-    let pack = write_installed_pack(temp.path(), "whisper-small", "q8_0", "q8");
-    let mut document = OpenAsrConfigDocument::default();
-    document.config.default_model = Some("legacy-whisper:q8".to_string());
-    save_config_document(temp.path(), &document).unwrap();
-
-    let mut catalog = crate::load_embedded_signed_catalog(temp.path()).unwrap();
-    catalog
-        .models
-        .iter_mut()
-        .find(|model| model.id == "whisper-small")
-        .expect("embedded catalog contains whisper-small")
-        .aliases
-        .push("legacy-whisper".to_string());
-
-    let migrated = migrate_legacy_to_v2_with_catalog(temp.path(), Some(&catalog))
-        .unwrap()
-        .unwrap();
-
-    assert_eq!(migrated.status, ActiveModelSelectionStatus::Installed);
-    assert_eq!(migrated.model_id.as_deref(), Some("whisper-small"));
-    assert_eq!(migrated.quant.as_deref(), Some("q8_0"));
-    assert_eq!(migrated.pull.as_deref(), Some(pack.pull.as_str()));
-}
-
-#[test]
-fn legacy_alias_without_pack_migrates_to_canonical_and_resolves_after_install() {
-    let temp = tempfile::tempdir().unwrap();
-    let mut document = OpenAsrConfigDocument::default();
-    document.config.default_model = Some("legacy-whisper".to_string());
-    crate::config::save_config_document_unlocked(temp.path(), &document).unwrap();
-
-    let mut catalog = crate::load_embedded_signed_catalog(temp.path()).unwrap();
-    catalog
-        .models
-        .iter_mut()
-        .find(|model| model.id == "whisper-small")
-        .expect("embedded catalog contains whisper-small")
-        .aliases
-        .push("legacy-whisper".to_string());
-
-    let migrated = migrate_legacy_to_v2_with_catalog(temp.path(), Some(&catalog))
-        .unwrap()
-        .unwrap();
-    assert_eq!(migrated.status, ActiveModelSelectionStatus::NotInstalled);
-    assert_eq!(migrated.model_id.as_deref(), Some("whisper-small"));
-    assert_eq!(migrated.pull.as_deref(), Some("whisper-small"));
-    assert_eq!(migrated.quant, None);
-
-    let pack = write_installed_pack(temp.path(), "whisper-small", "q8_0", "q8");
-    assert_eq!(
-        resolve_with_catalog(temp.path(), Some(&catalog)).unwrap(),
-        DefaultModelResolution::Installed(pack)
-    );
-}
-
-#[test]
-fn legacy_alias_with_quant_without_pack_keeps_canonical_identity() {
-    let temp = tempfile::tempdir().unwrap();
-    let mut document = OpenAsrConfigDocument::default();
-    document.config.default_model = Some("legacy-whisper:q8".to_string());
-    crate::config::save_config_document_unlocked(temp.path(), &document).unwrap();
-
-    let mut catalog = crate::load_embedded_signed_catalog(temp.path()).unwrap();
-    catalog
-        .models
-        .iter_mut()
-        .find(|model| model.id == "whisper-small")
-        .expect("embedded catalog contains whisper-small")
-        .aliases
-        .push("legacy-whisper".to_string());
-
-    let migrated = migrate_legacy_to_v2_with_catalog(temp.path(), Some(&catalog))
-        .unwrap()
-        .unwrap();
-    assert_eq!(migrated.status, ActiveModelSelectionStatus::NotInstalled);
-    assert_eq!(migrated.model_id.as_deref(), Some("whisper-small"));
-    assert_eq!(migrated.pull.as_deref(), Some("whisper-small:q8_0"));
-    assert_eq!(migrated.quant.as_deref(), Some("q8_0"));
-
-    let pack = write_installed_pack(temp.path(), "whisper-small", "q8_0", "q8");
-    assert_eq!(
-        resolve_with_catalog(temp.path(), Some(&catalog)).unwrap(),
-        DefaultModelResolution::Installed(pack)
-    );
-}
-
-#[test]
 fn corrupt_recovery_evidence_copy_failure_keeps_original_v2_in_place() {
     let temp = tempfile::tempdir().unwrap();
     let path = active_model_selection_v2_path(temp.path());
-    let original = br#"{"schema_version":999,"checksum":"bad"}"#;
+    let original = br#"{"schema_version":2,"checksum":"bad"}"#;
     fs::write(&path, original).unwrap();
     set_recovery_fail_after_evidence(true);
 
@@ -574,26 +316,11 @@ fn corrupt_recovery_evidence_copy_failure_keeps_original_v2_in_place() {
 }
 
 #[test]
-fn legacy_migration_preserves_not_installed_config_intent() {
-    let temp = tempfile::tempdir().unwrap();
-    write_config_default_model(temp.path(), "missing-model");
-
-    let migrated = migrate_legacy_to_v2(temp.path()).unwrap().unwrap();
-
-    assert_eq!(migrated.status, ActiveModelSelectionStatus::NotInstalled);
-    assert_eq!(migrated.model_id.as_deref(), Some("missing-model"));
-    assert_eq!(
-        resolve(temp.path(), None).unwrap(),
-        DefaultModelResolution::NotInstalled("missing-model".to_string())
-    );
-}
-
-#[test]
 fn corrupt_v2_recovery_preserves_evidence_and_does_not_use_legacy() {
     let temp = tempfile::tempdir().unwrap();
     write_config_default_model(temp.path(), "legacy-model");
     let path = active_model_selection_v2_path(temp.path());
-    fs::write(&path, br#"{"schema_version":999,"checksum":"bad"}"#).unwrap();
+    fs::write(&path, br#"{"schema_version":2,"checksum":"bad"}"#).unwrap();
 
     let recovered = recover_corrupt_v2(temp.path()).unwrap();
 
@@ -622,39 +349,12 @@ fn corrupt_recovery_evidence_is_owner_only() {
 
     let temp = tempfile::tempdir().unwrap();
     let path = active_model_selection_v2_path(temp.path());
-    fs::write(&path, br#"{"schema_version":999,"checksum":"bad"}"#).unwrap();
+    fs::write(&path, br#"{"schema_version":2,"checksum":"bad"}"#).unwrap();
 
     let outcome = recover_corrupt_v2_detailed(temp.path()).unwrap();
-    let evidence_path = match outcome {
-        DefaultSelectionRecoveryOutcome::Committed { evidence_path, .. }
-        | DefaultSelectionRecoveryOutcome::ProjectionFailed { evidence_path, .. } => evidence_path,
-    };
+    let DefaultSelectionRecoveryOutcome::Committed { evidence_path, .. } = outcome;
     let mode = fs::metadata(evidence_path).unwrap().permissions().mode();
     assert_eq!(mode & 0o777, 0o600);
-}
-
-#[test]
-fn corrupt_recovery_reports_projection_failure_and_repair() {
-    let temp = tempfile::tempdir().unwrap();
-    let path = active_model_selection_v2_path(temp.path());
-    fs::write(&path, br#"{"schema_version":999,"checksum":"bad"}"#).unwrap();
-    fs::create_dir_all(config_path(temp.path())).unwrap();
-
-    let outcome = recover_corrupt_v2_detailed(temp.path()).unwrap();
-    assert!(matches!(
-        outcome,
-        DefaultSelectionRecoveryOutcome::ProjectionFailed { .. }
-    ));
-    assert_eq!(
-        resolve(temp.path(), None).unwrap(),
-        DefaultModelResolution::Unset
-    );
-
-    fs::remove_dir(config_path(temp.path())).unwrap();
-    assert_eq!(
-        repair_compat_projection(temp.path()).unwrap(),
-        DefaultSelectionCommitOutcome::V2Committed
-    );
 }
 
 #[test]
@@ -768,7 +468,7 @@ fn explicit_uninstall_only_clears_the_selected_pack() {
         persist(home, &a, QuantPreference::pinned("q8_0")).is_err(),
         "an earlier selection must not restore the uninstalled pack"
     );
-    assert!(!crate::default_pack_pointer_path(home).exists());
+    assert!(!home.join("default.json").exists());
 }
 
 #[test]
@@ -849,4 +549,47 @@ fn uninstall_does_not_prune_an_external_legacy_quant_directory() {
     })
     .unwrap();
     assert!(quant.is_dir());
+}
+
+#[test]
+fn startup_preserves_old_files_and_reports_reset_only_once() {
+    let home = tempfile::tempdir().unwrap();
+    let home = home.path();
+    let pack = write_installed_pack(home, "whisper-small", "q8_0", "q8");
+    write_config_default_model(home, "whisper-small");
+    let pointer = home.join("default.json");
+    fs::write(&pointer, b"old pointer").unwrap();
+    let config = fs::read(config_path(home)).unwrap();
+    assert_eq!(resolve(home, None).unwrap(), DefaultModelResolution::Unset);
+    assert_eq!(crate::prepare_user_data(home).unwrap().len(), 1);
+    let selection = fs::read(default_selection_v2_path(home)).unwrap();
+    assert!(crate::prepare_user_data(home).unwrap().is_empty());
+    assert_eq!(
+        fs::read(default_selection_v2_path(home)).unwrap(),
+        selection
+    );
+    persist(home, &pack, QuantPreference::Auto).unwrap();
+    clear(home).unwrap();
+    assert_eq!(fs::read(pointer).unwrap(), b"old pointer");
+    assert_eq!(fs::read(config_path(home)).unwrap(), config);
+}
+
+#[test]
+fn unknown_v2_version_is_not_a_corrupt_reset_candidate() {
+    let home = tempfile::tempdir().unwrap();
+    let path = default_selection_v2_path(home.path());
+    let original = br#"{"schema_version":99,"new_structure":true}"#;
+    fs::write(&path, original).unwrap();
+    assert!(matches!(
+        crate::prepare_user_data(home.path()),
+        Err(crate::UserDataError::Selection(
+            DefaultSelectionError::UnsupportedVersion { found: 99, .. }
+        ))
+    ));
+    assert!(matches!(
+        recover_corrupt_v2(home.path()),
+        Err(DefaultSelectionError::UnsupportedVersion { .. })
+    ));
+    assert!(clear(home.path()).is_err());
+    assert_eq!(fs::read(path).unwrap(), original);
 }

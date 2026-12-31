@@ -665,26 +665,14 @@ mod tests {
             openasr_core::default_selection::DefaultModelResolution::Unset
         );
 
-        openasr_core::save_config(
-            home.path(),
-            &OpenAsrConfig {
-                default_model: Some("moonshine-tiny".to_string()),
-                ..OpenAsrConfig::default()
-            },
+        std::fs::write(
+            home.path().join("config.json"),
+            br#"{"default_model":"moonshine-tiny"}"#,
         )
-        .expect("persist configured default fixture");
+        .unwrap();
         assert_eq!(
-            resolve_persisted_default(home.path()).expect("resolve missing default"),
-            openasr_core::default_selection::DefaultModelResolution::NotInstalled(
-                "moonshine-tiny".to_string()
-            )
-        );
-        assert_eq!(
-            openasr_core::load_config(home.path())
-                .expect("reload configured default fixture")
-                .default_model
-                .as_deref(),
-            Some("moonshine-tiny")
+            resolve_persisted_default(home.path()).unwrap(),
+            openasr_core::default_selection::DefaultModelResolution::Unset
         );
     }
 
@@ -721,17 +709,16 @@ mod tests {
             |_| {},
         )
         .expect("install and verify real OASR fixture");
-        openasr_core::save_default_model_selection(
+        openasr_core::save_config(home.path(), &openasr_core::OpenAsrConfig::default()).unwrap();
+        openasr_core::default_selection::persist(
             home.path(),
-            seeded.model_id.clone(),
-            QuantPreference::pinned(&seeded.quant),
+            &seeded,
+            openasr_core::QuantPreference::pinned(&seeded.quant),
         )
-        .expect("write explicit default config fixture");
-        openasr_core::persist_default_pack_pointer(home.path(), &seeded)
-            .expect("write valid default pointer fixture");
+        .unwrap();
         let config_before = std::fs::read(home.path().join("config.json"))
             .expect("read configured default before consent seam");
-        let pointer_before = std::fs::read(home.path().join("default.json"))
+        let pointer_before = std::fs::read(home.path().join("default-selection.json"))
             .expect("read default pointer before consent seam");
 
         let installed =
@@ -745,7 +732,7 @@ mod tests {
             "consent pull installation seam must not rewrite config default selection"
         );
         assert_eq!(
-            std::fs::read(home.path().join("default.json"))
+            std::fs::read(home.path().join("default-selection.json"))
                 .expect("read default pointer after consent seam"),
             pointer_before,
             "consent pull installation seam must not rewrite default pointer"

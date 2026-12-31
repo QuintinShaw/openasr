@@ -39,7 +39,7 @@ use std::{
 };
 
 use crate::{
-    DefaultPackPointer, InstalledPack, PullError,
+    InstalledPack, PullError,
     content_store::{self, STAGING_DIR_NAME, admit_staging_owner_pid},
 };
 
@@ -356,19 +356,18 @@ fn referenced_digests(home: &Path, root: &Path) -> Result<RootSet, PullError> {
         Err(_) => set.unreadable.push(refs_root.clone()),
     }
 
-    // The default pointer names a pack independently of the refs tree; treat it
-    // as a root so a store whose ref was removed out from under it still keeps
-    // the bytes the pointer advertises.
-    let pointer_path = crate::pull::default_pack_pointer_path(home);
-    match fs::read_to_string(&pointer_path) {
-        Ok(contents) => match serde_json::from_str::<DefaultPackPointer>(&contents) {
-            Ok(pointer) => {
-                set.digests.insert(pointer.sha256);
+    // The durable selection is a root even if a ref went missing.
+    match crate::default_selection::read_active_model_selection_v2(home) {
+        Ok(record) => {
+            if let Some(pack) = record.and_then(|record| record.expected_pack) {
+                set.digests.insert(pack.sha256);
             }
-            Err(_) => set.unreadable.push(pointer_path),
-        },
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(_) => set.unreadable.push(pointer_path),
+        }
+        Err(_) => set
+            .unreadable
+            .push(crate::default_selection::active_model_selection_v2_path(
+                home,
+            )),
     }
     Ok(set)
 }

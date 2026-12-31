@@ -245,6 +245,13 @@ fn migrate_model_store_once() {
     }
 }
 
+fn prepare_cli_user_data() -> Result<()> {
+    for warning in openasr_core::prepare_user_data(&openasr_home()?)? {
+        eprintln!("openasr: {warning}");
+    }
+    Ok(())
+}
+
 async fn run() -> Result<()> {
     if let Some(result) = openasr_core::backend_distribution::maybe_run_local_check_child(
         native_segment_cli::configure_native_cpu_inference_threads,
@@ -392,6 +399,19 @@ async fn run() -> Result<()> {
         }
         command => command,
     };
+    if command_needs_cli_store_migration(&command)
+        || matches!(
+            command,
+            Command::Config {
+                command: ConfigCommand::List
+                    | ConfigCommand::Get { .. }
+                    | ConfigCommand::Set { .. }
+                    | ConfigCommand::Unset { .. }
+            }
+        )
+    {
+        prepare_cli_user_data()?;
+    }
     let native_execution_services = Arc::new(
         NativeExecutionServices::for_local_process()
             .context("Could not initialize native execution services")?,
@@ -885,20 +905,6 @@ fn config_command(command: ConfigCommand) -> Result<()> {
                 "Recovered default selection to {:?} (generation {}).",
                 record.status, record.selection_generation
             ),
-            openasr_core::default_selection::DefaultSelectionRecoveryOutcome::ProjectionFailed {
-                record,
-                reason,
-                ..
-            } => {
-                eprintln!(
-                    "Warning: V2 default selection was recovered to {:?} (generation {}), but compatibility projection repair is pending: {reason}",
-                    record.status, record.selection_generation
-                );
-                println!(
-                    "Recovered default selection to {:?} (generation {}).",
-                    record.status, record.selection_generation
-                );
-            }
         }
         return Ok(());
     }

@@ -1813,7 +1813,7 @@ fn startup_migration_runs_before_serve_resolves_its_pack() {
 }
 
 #[test]
-fn serve_model_pack_migrates_legacy_default_and_listens() {
+fn serve_model_pack_retains_durable_selection_and_listens() {
     let temp = tempfile::tempdir().unwrap();
     install_default_fixture_pack(
         temp.path(),
@@ -1829,13 +1829,6 @@ fn serve_model_pack_migrates_legacy_default_and_listens() {
         .into_iter()
         .next()
         .expect("installed whisper fixture");
-    assert!(
-        openasr_core::default_selection::read_active_model_selection_v2(temp.path())
-            .unwrap()
-            .is_none(),
-        "fixture must start as a pre-V2 home"
-    );
-
     let pack_path = pack.path.display().to_string();
     let (mut child, _addr) = spawn_serve_with_extra_args_and_wait_until_listening(
         temp.path(),
@@ -1843,7 +1836,7 @@ fn serve_model_pack_migrates_legacy_default_and_listens() {
     );
     let record = openasr_core::default_selection::read_active_model_selection_v2(temp.path())
         .unwrap()
-        .expect("legacy default must migrate to V2 before --model-pack binds");
+        .expect("durable V2 must survive startup");
     assert_eq!(
         record.status,
         openasr_core::default_selection::ActiveModelSelectionStatus::Installed
@@ -1974,14 +1967,12 @@ fn install_default_fixture_pack(
         serde_json::to_vec(&pack).expect("serialize installed pack"),
     )
     .expect("write model reference");
-    openasr_core::save_config(
+    openasr_core::default_selection::persist(
         home,
-        &openasr_core::OpenAsrConfig {
-            default_model: Some(model_id.to_string()),
-            ..Default::default()
-        },
+        &pack,
+        openasr_core::QuantPreference::pinned(quant),
     )
-    .expect("persist installed default model");
+    .unwrap();
 }
 
 fn install_whisper_runtime_pack_with_v2(home: &Path) -> PathBuf {
@@ -2336,9 +2327,8 @@ fn serve_no_model_keeps_an_installed_default_unbound_in_health() {
     assert_eq!(installed.len(), 1);
     assert_eq!(installed[0].pull, "moonshine-tiny:q8");
     assert_eq!(
-        openasr_core::load_config(temp.path())
-            .expect("load fixture config")
-            .default_model
+        openasr_core::default_selection::current_default_model(temp.path())
+            .unwrap()
             .as_deref(),
         Some("moonshine-tiny")
     );
@@ -3643,19 +3633,18 @@ fn pull_preserves_existing_default_selection() {
         .into_iter()
         .next()
         .expect("local pull must install a pack");
-    openasr_core::save_default_model_selection(
+    openasr_core::save_config(home.path(), &openasr_core::OpenAsrConfig::default()).unwrap();
+    openasr_core::default_selection::persist(
         home.path(),
-        installed.model_id.clone(),
+        &installed,
         openasr_core::QuantPreference::pinned(&installed.quant),
     )
-    .expect("write explicit default config fixture");
-    openasr_core::persist_default_pack_pointer(home.path(), &installed)
-        .expect("write valid default pointer fixture");
+    .unwrap();
 
     let config_before = std::fs::read(home.path().join("config.json"))
         .expect("read configured default before pull");
-    let pointer_before =
-        std::fs::read(home.path().join("default.json")).expect("read default pointer before pull");
+    let pointer_before = std::fs::read(home.path().join("default-selection.json"))
+        .expect("read default pointer before pull");
 
     openasr_with_home(home.path()).args(args).assert().success();
 
@@ -3665,7 +3654,8 @@ fn pull_preserves_existing_default_selection() {
         "ordinary pull must not rewrite config default selection"
     );
     assert_eq!(
-        std::fs::read(home.path().join("default.json")).expect("read default pointer after pull"),
+        std::fs::read(home.path().join("default-selection.json"))
+            .expect("read default pointer after pull"),
         pointer_before,
         "ordinary pull must not rewrite default pointer"
     );

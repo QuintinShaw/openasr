@@ -1,0 +1,14 @@
+{
+  "model_id": "whisper-small",
+  "display_name": "Synthetic model",
+  "quant": "q8_0",
+  "suffix": "q8",
+  "pull": "whisper-small:q8",
+  "filename": "whisper-small-q8_0.oasr",
+  "path": "/synthetic/models/objects/sha256/df71aa90d199c0c6b2a47226991a7df273fbe0ac99d449d223ccc5bf3c1b33e6/content",
+  "url": "https://example.invalid/fixture.oasr",
+  "hf_revision": "fixture",
+  "sha256": "df71aa90d199c0c6b2a47226991a7df273fbe0ac99d449d223ccc5bf3c1b33e6",
+  "size_bytes": 21,
+  "installed_at_unix_seconds": 1
+}

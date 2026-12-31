@@ -1,0 +1,19 @@
+{
+  "schema_version": 2,
+  "selection_generation": 1,
+  "status": "installed",
+  "pull": "whisper-small:q8",
+  "model_id": "whisper-small",
+  "quant": "q8_0",
+  "architecture_id": null,
+  "expected_pack": {
+    "sha256": "df71aa90d199c0c6b2a47226991a7df273fbe0ac99d449d223ccc5bf3c1b33e6",
+    "size_bytes": 21
+  },
+  "quant_preference": {
+    "mode": "pinned",
+    "quant": "q8_0"
+  },
+  "execution_intent": "auto",
+  "checksum": "52aad16db8396bbfc6aa58adff0b76673ffbe658e3b95d6d13d7470cd2eb93c1"
+}

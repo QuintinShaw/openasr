@@ -59,9 +59,8 @@ pub use model_migration::{
     migrate_model_store_at_startup,
 };
 pub use model_store::{
-    DefaultPackPointer, default_pack_pointer_path, list_installed_packs,
-    open_installed_content_lease, persist_default_pack_pointer, read_default_pack_pointer,
-    remove_model_pack, remove_model_pack_with_execution_services, resolve_installed_pack_path,
+    list_installed_packs, open_installed_content_lease, remove_model_pack,
+    remove_model_pack_with_execution_services, resolve_installed_pack_path,
     resolve_installed_pack_reference, resolve_installed_pack_reference_with_catalog,
 };
 pub(crate) use model_store::{lock_installed_pack, remove_locked};

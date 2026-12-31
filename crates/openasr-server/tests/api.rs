@@ -1746,12 +1746,11 @@ async fn default_model_endpoint_marks_local_pack_and_clears_default_on_delete() 
     assert_eq!(parsed["default_pull"], "moonshine-tiny:q8");
     assert_eq!(parsed["pack"]["pull"], "moonshine-tiny:q8");
 
-    let config: Value =
-        serde_json::from_slice(&std::fs::read(home.join("config.json")).unwrap()).unwrap();
-    assert_eq!(config["default_model"], "moonshine-tiny");
-    let pointer: Value =
-        serde_json::from_slice(&std::fs::read(home.join("default.json")).unwrap()).unwrap();
-    assert_eq!(pointer["pull"], "moonshine-tiny:q8");
+    let selection = openasr_core::default_selection::read_active_model_selection_v2(&home)
+        .unwrap()
+        .unwrap();
+    assert_eq!(selection.pull.as_deref(), Some("moonshine-tiny:q8"));
+    assert!(!home.join("default.json").exists());
 
     let response = app
         .clone()

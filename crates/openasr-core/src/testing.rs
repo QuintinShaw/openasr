@@ -3448,6 +3448,30 @@ impl crate::arch::SkeletonFixtureKind {
     }
 }
 
+/// Seed a durable logical selection without installing a package.
+pub fn write_uninstalled_selection_fixture(home: &std::path::Path, model: &str) {
+    use crate::default_selection::{
+        ActiveModelSelectionStatus, ActiveModelSelectionV2, persist_v2_record,
+    };
+    persist_v2_record(
+        home,
+        ActiveModelSelectionV2 {
+            schema_version: 2,
+            selection_generation: 0,
+            status: ActiveModelSelectionStatus::NotInstalled,
+            pull: Some(model.into()),
+            model_id: Some(model.into()),
+            quant: None,
+            architecture_id: None,
+            expected_pack: None,
+            quant_preference: crate::QuantPreference::Auto,
+            execution_intent: "auto".into(),
+            checksum: String::new(),
+        },
+    )
+    .unwrap();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
