@@ -66,7 +66,6 @@
 //! require a local real pack and reference fixtures and remain outside
 //! weight-free CI. This importer test only checks tensor-level parity and makes
 //! no performance claim.
-#![allow(dead_code)]
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
