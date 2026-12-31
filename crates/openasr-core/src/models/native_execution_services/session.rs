@@ -1886,12 +1886,14 @@ mod pool {
                     break (generation, Some(item.1));
                 }
                 let entry = state.entries.get_mut(&key).unwrap();
-                // CPU classes can each grow to their own quota. Device and
-                // legacy callers retain the shared cap and offline policy.
+                // CPU classes can each grow to their own quota. An offline batch
+                // still adds at most one file owner, so its candidates do not
+                // load duplicate weights; live owners never count against it.
                 if available
                     && !entry.building
                     && match class {
-                        BorrowClass::CpuLive | BorrowClass::CpuFile => true,
+                        BorrowClass::CpuLive => true,
+                        BorrowClass::CpuFile => !offline || entry.file_cpu == 0,
                         BorrowClass::Shared => {
                             entry.instances < limit
                                 && (!offline || entry.instances == entry.live_cpu)
@@ -2475,18 +2477,21 @@ mod pool {
 
         #[test]
         fn offline_build_ignores_only_long_lived_cpu_owners() {
+            // A silent live stream never blocks an offline file on CPU, a second
+            // offline file still waits, and device lanes wait for the stream.
             for live_cpu in [true, false] {
+                let (stream_class, file_class) = if live_cpu {
+                    (BorrowClass::CpuLive, BorrowClass::CpuFile)
+                } else {
+                    (BorrowClass::Shared, BorrowClass::Shared)
+                };
                 let pool = TestPool::new("offline-with-stream", Limits::new(3, 128, 3));
-                let borrow = |live_cpu| {
+                let borrow = |class| {
                     pool.checkout_bounded(
                         "key",
                         None,
                         3,
-                        if live_cpu {
-                            BorrowClass::CpuLive
-                        } else {
-                            BorrowClass::Shared
-                        },
+                        class,
                         || Ok(()),
                         || Ok((32, ())),
                         |()| {
@@ -2498,11 +2503,11 @@ mod pool {
                         |error| error,
                     )
                 };
-                let stream = borrow(live_cpu).unwrap();
+                let stream = borrow(stream_class).unwrap();
                 let _batch = install_activation_reservation_context(Some(
                     ActivationReservationContext::mint(),
                 ));
-                let file = live_cpu.then(|| borrow(false).unwrap());
+                let file = live_cpu.then(|| borrow(file_class).unwrap());
                 if let Some(file) = &file {
                     assert_eq!(file.call_mut(|value| **value).unwrap(), 1);
                 }
@@ -2516,7 +2521,7 @@ mod pool {
                         ));
                         let _cancel = InheritedJobCancelGuard::arm(&flag_for_job);
                         NEXT_CHECKOUT_WAIT.set(Some(wait));
-                        borrow(false)
+                        borrow(file_class)
                     });
                     let queued = waiting.recv_timeout(Duration::from_secs(5));
                     flag.store(true, Ordering::Release);
