@@ -1,5 +1,4 @@
-#[cfg(test)]
-use crate::ggml_runtime::build_runtime_tensor_reader_from_preflight;
+use crate::ggml_runtime::{GgufRuntimeSourcePreflight, build_runtime_tensor_reader_from_preflight};
 #[cfg(test)]
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -15,7 +14,7 @@ use super::encoder_graph::{
     XasrEncoderChunkState, XasrEncoderFeatureInput, XasrEncoderGraphError,
     XasrZipformerEncoderGraph,
 };
-use super::encoder_weights::load_xasr_encoder_weights;
+use super::encoder_weights::{XasrEncoderWeights, load_xasr_encoder_weights};
 use super::frontend::{XASR_FINAL_FLUSH_TAIL_PAD_SAMPLES, XasrFbankFeatures, XasrFbankFrontend};
 #[cfg(test)]
 use super::graph_config::xasr_zipformer_encoder_graph_config;
@@ -63,6 +62,43 @@ enum XasrPreparedDecodeBackend {
 struct XasrHostDecodeBackend {
     decoder: XasrDecoder,
     joiner: XasrJoiner,
+}
+
+/// Immutable CPU data shared by all file and streaming sessions for a pack.
+pub(super) struct XasrCpuWeights {
+    metadata: Arc<XasrZipformerExecutionMetadata>,
+    tokenizer: Arc<XasrZipformerTokenizer>,
+    encoder: Arc<XasrEncoderWeights>,
+    head: Arc<XasrHostDecodeBackend>,
+    pub(super) retained_system_memory_bytes: u64,
+}
+
+impl XasrCpuWeights {
+    pub(super) fn load(proof: &GgufRuntimeSourcePreflight) -> Result<Self, String> {
+        let reader =
+            build_runtime_tensor_reader_from_preflight(proof).map_err(|error| error.to_string())?;
+        let metadata = parse_xasr_zipformer_execution_metadata(proof.metadata())
+            .map_err(|error| error.to_string())?;
+        let tokenizer = XasrZipformerTokenizer::from_metadata(proof.metadata(), metadata.blank_id)?;
+        let encoder =
+            load_xasr_encoder_weights(&reader, &metadata).map_err(|error| error.to_string())?;
+        let (head, head_bytes) = XasrHostDecodeBackend::load(&reader, &metadata)?;
+        let mut retained = crate::models::system_memory_owner::SystemMemoryCapacity::default();
+        retained.add(metadata.retained_system_memory_bytes()?, "xasr metadata")?;
+        retained.add(tokenizer.retained_system_memory_bytes()?, "xasr tokenizer")?;
+        retained.add(
+            encoder.retained_system_memory_bytes()?,
+            "xasr encoder weights",
+        )?;
+        retained.add(head_bytes, "xasr host head weights")?;
+        Ok(Self {
+            metadata: Arc::new(metadata),
+            tokenizer: Arc::new(tokenizer),
+            encoder: Arc::new(encoder),
+            head: Arc::new(head),
+            retained_system_memory_bytes: retained.finish(),
+        })
+    }
 }
 
 impl XasrHostDecodeBackend {
@@ -371,6 +407,43 @@ pub(super) fn xasr_runtime_system_memory_quote(
 }
 
 impl XasrZipformerPreparedRuntime {
+    pub(super) fn from_cpu_weights(
+        weights: &XasrCpuWeights,
+        proof: &GgufRuntimeSourcePreflight,
+        graph_config: crate::ggml_runtime::GgmlCpuGraphConfig,
+        head: XasrHeadPlan,
+    ) -> Result<Self, String> {
+        let encoder = XasrZipformerEncoderGraph::new_ggml_cpu_full_encoder(
+            Arc::clone(&weights.metadata),
+            Arc::clone(&weights.encoder),
+            graph_config,
+        )
+        .map_err(|error| error.to_string())?;
+        let decode_backend = match head {
+            XasrHeadPlan::Host => XasrPreparedDecodeBackend::Host(Arc::clone(&weights.head)),
+            XasrHeadPlan::Graph {
+                speculative_blank_batch,
+            } => {
+                let reader = build_runtime_tensor_reader_from_preflight(proof)
+                    .map_err(|error| error.to_string())?;
+                XasrPreparedDecodeBackend::Device(Box::new(XasrDeviceHead::new(
+                    &reader,
+                    &weights.metadata,
+                    graph_config.backend,
+                    speculative_blank_batch,
+                )?))
+            }
+        };
+        Ok(Self {
+            metadata: Arc::clone(&weights.metadata),
+            tokenizer: Arc::clone(&weights.tokenizer),
+            encoder,
+            decode_backend,
+            // The model owns the shared data; native allocations own their leases.
+            retained_system_memory_bytes: 0,
+        })
+    }
+
     pub(super) fn from_reader_metadata_with_graph_config(
         reader: &GgufTensorDataReader,
         gguf_metadata: &GgufMetadata,

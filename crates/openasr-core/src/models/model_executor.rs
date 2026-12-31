@@ -53,6 +53,23 @@ pub(crate) trait ModelStages: Send + Sync + 'static {
         0
     }
     fn load_model(proof: &GgufRuntimeSourcePreflight) -> Result<Self::ModelData, Self::Error>;
+    /// Models that differ by placement must not share an incompatible cache entry.
+    fn model_variant(&self) -> bool {
+        false
+    }
+    fn load_model_for_stage(
+        &self,
+        proof: &GgufRuntimeSourcePreflight,
+    ) -> Result<Self::ModelData, Self::Error> {
+        Self::load_model(proof)
+    }
+    fn build_encoder_with_model(
+        &self,
+        proof: &GgufRuntimeSourcePreflight,
+        _model: &Self::ModelData,
+    ) -> Result<Self::Encoder, Self::Error> {
+        self.build_encoder(proof)
+    }
     fn build_encoder(
         &self,
         proof: &GgufRuntimeSourcePreflight,
@@ -184,7 +201,7 @@ impl<S: ModelStages> Drop for ModelSession<S> {
 pub(crate) struct ModelExecutor<S: ModelStages> {
     resident: StagePool<S>,
     transient: StagePool<S>,
-    models: SealedModelCache<LoadedModel<S::ModelData>>,
+    models: SealedModelCache<LoadedModel<S::ModelData>, bool>,
     max_sessions: usize,
 }
 
@@ -238,7 +255,7 @@ where
         {
             return None;
         }
-        self.models.ready(source, ())
+        self.models.ready(source, false)
     }
 
     pub(crate) fn evict(&self, id: &str) {
@@ -375,7 +392,10 @@ where
         if source.current_strong_file_identity() != Some(source.strong_file_identity()) {
             return Err(ownership_error("pack generation changed since preflight"));
         }
-        let ticket = self.models.ticket(source, ()).map_err(ownership_error)?;
+        let ticket = self
+            .models
+            .ticket(source, stages.model_variant())
+            .map_err(ownership_error)?;
         let sealed = || {
             source.package_probe().format == GgmlPackageFormat::GgufCompatible
                 && is_sealed_store_source(source)
@@ -403,7 +423,7 @@ where
         let load = || -> Result<_, S::Error> {
             Ok(LoadedModel {
                 preflight: proof.clone(),
-                weights: S::load_model(proof)?,
+                weights: stages.load_model_for_stage(proof)?,
             })
         };
         let model = if let Some(ticket) = &ticket {
@@ -494,13 +514,14 @@ where
                 let (encoder, decoder) = if release_before_decode {
                     let encoder = allocate_session(
                         build_stages.encoder_quote(proof)?,
-                        || build_stages.build_encoder(proof),
+                        || build_stages.build_encoder_with_model(proof, &build_model.weights),
                         S::encoder_bytes,
                         S::Error::from,
                     )?;
                     (encoder, None)
                 } else {
-                    let encoder = build_stages.build_encoder(proof)?;
+                    let encoder =
+                        build_stages.build_encoder_with_model(proof, &build_model.weights)?;
                     let decoder = build_stages.build_decoder(proof)?;
                     (
                         SystemMemoryOwner::without_allocation(encoder),

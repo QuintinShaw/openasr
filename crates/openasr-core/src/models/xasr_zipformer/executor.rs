@@ -23,9 +23,12 @@ use crate::models::ggml_asr_executor::{
 use crate::models::ggml_streaming_session::GgmlAsrStreamingTranscriptSession;
 use crate::models::model_executor::{ModelExecutor, ModelSession, ModelStages, SourceBinding};
 use crate::models::native_execution_services::session::{
-    CpuSessionDemand, SessionError, SessionPoolLimits, SessionRequest,
+    CpuSessionDemand, LoadedModel, SessionError, SessionPoolLimits, SessionRequest,
 };
-use crate::models::system_memory_owner::SystemMemoryAllocationQuote;
+use crate::models::prepared_runtime_cache::{
+    HostNeutralPreparedRuntime, PreparedRuntimeQuoteContext, SystemMemoryMaterialization,
+};
+use crate::models::system_memory_owner::{SystemMemoryAllocationQuote, SystemMemoryOwnerError};
 use crate::{NativeAsrSession, TranscriptionControl};
 
 use super::frontend::{XASR_FINAL_FLUSH_TAIL_PAD_SAMPLES, XASR_SAMPLE_RATE_HZ};
@@ -33,7 +36,7 @@ use super::graph_config::{
     xasr_zipformer_encoder_graph_config, xasr_zipformer_speculative_blank_batch,
 };
 use super::runtime::{
-    XasrHeadPlan, XasrZipformerPreparedRuntime, xasr_runtime_system_memory_quote,
+    XasrCpuWeights, XasrHeadPlan, XasrZipformerPreparedRuntime, xasr_runtime_system_memory_quote,
 };
 use super::streaming_decoder::XasrIncrementalDecoder;
 
@@ -166,8 +169,66 @@ impl XasrStages {
     }
 }
 
+pub(super) struct XasrModel {
+    _binding: SourceBinding,
+    cpu: Option<XasrCpuWeights>,
+}
+
+impl HostNeutralPreparedRuntime for LoadedModel<XasrModel> {
+    const RETAINS_SOURCE_MAPPING: bool = true;
+
+    fn system_memory_quote(
+        context: PreparedRuntimeQuoteContext<'_>,
+        id: &str,
+    ) -> Result<SystemMemoryAllocationQuote, SystemMemoryOwnerError> {
+        let binding = Self::binding_bytes(context.metadata, context.tensor_index, id)
+            .map_err(|e| SystemMemoryOwnerError::capacity_failure("xasr binding", e))?;
+        let weights = if context.backend == GgmlCpuGraphBackend::Cpu {
+            Some(xasr_runtime_system_memory_quote(
+                context.metadata,
+                context.tensor_index,
+                id,
+                XasrHeadPlan::Host,
+            )?)
+        } else {
+            None
+        };
+        let add = |bytes: u64| {
+            binding.checked_add(bytes).ok_or_else(|| {
+                SystemMemoryOwnerError::capacity_failure(
+                    "xasr model",
+                    "model byte count overflowed",
+                )
+            })
+        };
+        SystemMemoryAllocationQuote::new(
+            format!("xasr-model:{id}"),
+            add(weights.as_ref().map_or(0, |w| w.peak_bytes))?,
+            add(weights.as_ref().map_or(0, |w| w.retained_bytes))?,
+        )
+    }
+}
+
+impl SystemMemoryMaterialization for LoadedModel<XasrModel> {
+    fn retained_system_memory_bytes(&self) -> Result<u64, String> {
+        let proof = &self.preflight;
+        Self::binding_bytes(
+            proof.metadata(),
+            proof.tensor_index(),
+            proof.runtime_source().content_id(),
+        )?
+        .checked_add(
+            self.weights
+                .cpu
+                .as_ref()
+                .map_or(0, |w| w.retained_system_memory_bytes),
+        )
+        .ok_or_else(|| "xasr model byte count overflowed".to_string())
+    }
+}
+
 impl ModelStages for XasrStages {
-    type ModelData = SourceBinding;
+    type ModelData = XasrModel;
     type Encoder = XasrZipformerPreparedRuntime;
     type Decoder = ();
     type Error = XasrError;
@@ -189,8 +250,43 @@ impl ModelStages for XasrStages {
         }
     }
 
-    fn load_model(proof: &GgufRuntimeSourcePreflight) -> Result<SourceBinding, XasrError> {
-        Ok(SourceBinding::load(proof, "xasr-model")?)
+    fn load_model(proof: &GgufRuntimeSourcePreflight) -> Result<XasrModel, XasrError> {
+        Ok(XasrModel {
+            _binding: SourceBinding::load(proof, "xasr-model")?,
+            cpu: None,
+        })
+    }
+
+    fn model_variant(&self) -> bool {
+        self.config.backend == GgmlCpuGraphBackend::Cpu
+    }
+
+    fn load_model_for_stage(
+        &self,
+        proof: &GgufRuntimeSourcePreflight,
+    ) -> Result<XasrModel, XasrError> {
+        let mut model = Self::load_model(proof)?;
+        if self.model_variant() {
+            model.cpu = Some(XasrCpuWeights::load(proof)?);
+        }
+        Ok(model)
+    }
+
+    fn build_encoder_with_model(
+        &self,
+        proof: &GgufRuntimeSourcePreflight,
+        model: &XasrModel,
+    ) -> Result<Self::Encoder, XasrError> {
+        if let Some(weights) = &model.cpu {
+            Ok(XasrZipformerPreparedRuntime::from_cpu_weights(
+                weights,
+                proof,
+                self.config,
+                self.head,
+            )?)
+        } else {
+            self.build_encoder(proof)
+        }
     }
 
     fn build_encoder(
@@ -213,6 +309,10 @@ impl ModelStages for XasrStages {
         &self,
         proof: &GgufRuntimeSourcePreflight,
     ) -> Result<SystemMemoryAllocationQuote, XasrError> {
+        if self.config.backend == GgmlCpuGraphBackend::Cpu {
+            return SystemMemoryAllocationQuote::new("xasr-shared-cpu-session", 0, 0)
+                .map_err(|e| XasrError::Runtime(e.to_string()));
+        }
         xasr_runtime_system_memory_quote(
             proof.metadata(),
             proof.tensor_index(),

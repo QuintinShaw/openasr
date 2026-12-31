@@ -187,7 +187,8 @@ fn file_cpu_admission_and_sealed_sessions_isolate_cancellation() {
                     .recv_timeout(Duration::from_secs(20))
                     .expect("synthetic inference reached decode");
                 assert!(
-                    crate::models::native_execution_services::session::test_active_cpu_file_sessions() > 0,
+                    crate::models::native_execution_services::session::test_active_cpu_file_sessions(
+                    ) > 0,
                     "a CPU file must hold a process budget permit on every platform"
                 );
                 let survivor = scope.spawn(move || {
@@ -238,6 +239,78 @@ fn file_cpu_admission_and_sealed_sessions_isolate_cancellation() {
             assert_eq!(broker.pack_weight_residency_live_count(), 1);
             GgmlAsrViewExecutor::unload_idle_state(&executor);
             assert_eq!(broker.pack_weight_residency_live_count(), 0);
+        },
+    );
+}
+
+#[test]
+fn cpu_stream_sessions_share_one_accounted_model() {
+    use super::runtime::{XasrHeadPlan, xasr_runtime_system_memory_quote};
+    use crate::device::execution_memory::MemoryDomainKey;
+    use crate::models::ggml_asr_executor::{
+        GgmlAsrStreamingExecutor, GgmlAsrStreamingSessionRequest,
+    };
+    use crate::models::native_execution_services::{
+        ActivationReservationContext, install_activation_reservation_context,
+    };
+
+    let temp = tempfile::tempdir().unwrap();
+    let loose = temp.path().join("model.oasr");
+    write_fixture(&loose);
+    let root = temp.path().join("store");
+    let installed = admit_file(&loose, &root, |_| Ok(())).unwrap();
+    let lease = open_declared_lease(&root, &installed.digest, installed.size_bytes).unwrap();
+    let pack = PackVerifier.verify_admission_lease(&lease).unwrap();
+    crate::test_process_env::with_test_process_env(
+        [("OPENASR_MODELS_DIR", Some(root.into_os_string()))],
+        || {
+            let services = test_native_execution_services();
+            let _services = install_native_execution_services(&services);
+            let _cohort =
+                install_activation_reservation_context(Some(ActivationReservationContext::mint()));
+            let resolved_runtime = ResolvedFamilyRuntimeInput::resolve(
+                Some(crate::ggml_runtime::RequestBackendPreference::CpuOnly),
+                AutoGpuPolicy::Never,
+            );
+            let request = GgmlAsrStreamingSessionRequest {
+                execution_services: Arc::clone(&services),
+                decoder_state: GgmlAsrDecoderState::NoPersistentState,
+                verified_pack: pack.clone(),
+                selected_family: builtin_adapter_descriptor(XASR_ZIPFORMER_GGML_ARCHITECTURE_ID),
+                request_options: Default::default(),
+                configured_diarize: false,
+                backend_preference: GgmlAsrBackendPreference::CpuOnly,
+                resolved_runtime,
+                execution_lane: current_execution_lane_key(resolved_runtime.backend()),
+                final_text_processor: None,
+                session_context: crate::NativeAsrSessionContext::new("shared-cpu-model"),
+                session_config: crate::NativeAsrStreamingSessionConfig::new().into(),
+            };
+            let executor = XasrZipformerGgmlExecutor::default();
+            let usage = || {
+                services
+                    .memory_broker()
+                    .usage(&MemoryDomainKey::SystemMemory)
+                    .committed_bytes
+            };
+            let first = executor.start_streaming_session(&request).unwrap();
+            let first_usage = usage();
+            let second = executor.start_streaming_session(&request).unwrap();
+            let increment = usage().saturating_sub(first_usage);
+            let proof = pack.preflight();
+            let model_quote = xasr_runtime_system_memory_quote(
+                proof.metadata(),
+                proof.tensor_index(),
+                proof.runtime_source().content_id(),
+                XasrHeadPlan::Host,
+            )
+            .unwrap();
+            assert!(
+                increment < model_quote.retained_bytes / 4,
+                "second CPU stream retained {increment} bytes, model quote {}",
+                model_quote.retained_bytes
+            );
+            drop((first, second));
         },
     );
 }
