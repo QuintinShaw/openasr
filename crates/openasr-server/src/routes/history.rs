@@ -86,32 +86,38 @@ pub(crate) async fn history_list(
     Extension(distribution): Extension<DistributionContext>,
     Query(query): Query<HistoryListQuery>,
 ) -> Result<Json<HistoryListResponse>, ApiError> {
-    let home = distribution.openasr_home()?;
-    let store = DaemonHistoryStore::open(&home);
-    prune_history_for_preferences(&distribution, &store)?;
-    let (store_query, limit, offset) = query.into_store_query()?;
-    let page = store.query(&store_query).map_err(ApiError::History)?;
-    Ok(Json(HistoryListResponse {
-        object: "list",
-        data: page.entries,
-        total: page.total,
-        limit,
-        offset,
-    }))
+    blocking_request(move || {
+        let home = distribution.openasr_home()?;
+        let store = DaemonHistoryStore::open(&home);
+        prune_history_for_preferences(&distribution, &store)?;
+        let (store_query, limit, offset) = query.into_store_query()?;
+        let page = store.query(&store_query).map_err(ApiError::History)?;
+        Ok(Json(HistoryListResponse {
+            object: "list",
+            data: page.entries,
+            total: page.total,
+            limit,
+            offset,
+        }))
+    })
+    .await
 }
 
 pub(crate) async fn history_get(
     AxumPath(id): AxumPath<String>,
     Extension(distribution): Extension<DistributionContext>,
 ) -> Result<Response, ApiError> {
-    let home = distribution.openasr_home()?;
-    let store = DaemonHistoryStore::open(&home);
-    prune_history_for_preferences(&distribution, &store)?;
-    let detail = store
-        .get(&id)
-        .map_err(ApiError::History)?
-        .ok_or_else(|| ApiError::NotFound(format!("History entry not found: {id}")))?;
-    Ok(Json(detail).into_response())
+    blocking_request(move || {
+        let home = distribution.openasr_home()?;
+        let store = DaemonHistoryStore::open(&home);
+        prune_history_for_preferences(&distribution, &store)?;
+        let detail = store
+            .get(&id)
+            .map_err(ApiError::History)?
+            .ok_or_else(|| ApiError::NotFound(format!("History entry not found: {id}")))?;
+        Ok(Json(detail).into_response())
+    })
+    .await
 }
 
 /// `POST /v1/history/{id}/transcript`: replace the stored dual-view transcript
@@ -132,26 +138,29 @@ pub(crate) async fn history_replace_transcript(
 > {
     let expected_revision = parse_required_quoted_if_match(&headers)?;
     validate_history_replace_body(&request.segments, &request.subtitle_cues)?;
-    let transcription = openasr_core::Transcription {
-        text: request.text,
-        segments: request.segments,
-        subtitle_cues: request.subtitle_cues,
-        timeline_quality: request.timeline_quality,
-        timeline_degraded_reason: request.timeline_degraded_reason,
-        language: request.language,
-        ..Default::default()
-    };
-    let home = distribution.openasr_home()?;
-    let detail = DaemonHistoryStore::open(&home)
-        .replace_transcript(&id, expected_revision, &transcription)
-        .map_err(history_assignment_error)?;
-    let mut response_headers = HeaderMap::new();
-    response_headers.insert(
-        header::ETAG,
-        HeaderValue::from_str(&format!("\"{}\"", detail.entry.revision))
-            .expect("history revision is a valid HTTP header"),
-    );
-    Ok((response_headers, Json(detail)))
+    blocking_request(move || {
+        let transcription = openasr_core::Transcription {
+            text: request.text,
+            segments: request.segments,
+            subtitle_cues: request.subtitle_cues,
+            timeline_quality: request.timeline_quality,
+            timeline_degraded_reason: request.timeline_degraded_reason,
+            language: request.language,
+            ..Default::default()
+        };
+        let home = distribution.openasr_home()?;
+        let detail = DaemonHistoryStore::open(&home)
+            .replace_transcript(&id, expected_revision, &transcription)
+            .map_err(history_assignment_error)?;
+        let mut response_headers = HeaderMap::new();
+        response_headers.insert(
+            header::ETAG,
+            HeaderValue::from_str(&format!("\"{}\"", detail.entry.revision))
+                .expect("history revision is a valid HTTP header"),
+        );
+        Ok((response_headers, Json(detail)))
+    })
+    .await
 }
 
 #[derive(Debug, Deserialize)]
@@ -182,53 +191,56 @@ pub(crate) async fn history_assign_speakers(
     ApiError,
 > {
     let expected_revision = parse_required_quoted_if_match(&headers)?;
-    let voice_store = super::voice_id::open_voice_id_store(&distribution)?;
-    let active_space = super::voice_id::active_space(&distribution)?;
-    let mut assignments = Vec::with_capacity(request.assignments.len());
-    for assignment in request.assignments {
-        let speaker_label = assignment.speaker_label.trim().to_string();
-        if speaker_label.is_empty() {
-            return Err(ApiError::BadRequest(
-                "speaker_label must not be empty".into(),
-            ));
-        }
-        let resolved = match assignment.person_id {
-            None => openasr_core::realtime::history::DaemonHistorySpeakerAssignment::anonymous(
-                speaker_label,
-            ),
-            Some(raw_id) => {
-                let person_id = openasr_core::diarize::voice_id::PersonId::parse(&raw_id)
-                    .map_err(|error| ApiError::BadRequest(error.to_string()))?;
-                let person = voice_store
-                    .get_person(&person_id, active_space.as_ref())
-                    .map_err(super::voice_id::voice_id_store_error)?;
-                if !person.status.allows_matching() {
-                    return Err(ApiError::BadRequest(format!(
-                        "Person '{}' is not active",
-                        person.person_id
-                    )));
-                }
-                openasr_core::realtime::history::DaemonHistorySpeakerAssignment {
-                    speaker_label,
-                    speaker: Some(person.display_name.clone()),
-                    person_id: Some(person.person_id),
-                    snapshot_label: Some(person.display_name),
-                }
+    blocking_request(move || {
+        let voice_store = super::voice_id::open_voice_id_store(&distribution)?;
+        let active_space = super::voice_id::active_space(&distribution)?;
+        let mut assignments = Vec::with_capacity(request.assignments.len());
+        for assignment in request.assignments {
+            let speaker_label = assignment.speaker_label.trim().to_string();
+            if speaker_label.is_empty() {
+                return Err(ApiError::BadRequest(
+                    "speaker_label must not be empty".into(),
+                ));
             }
-        };
-        assignments.push(resolved);
-    }
-    let home = distribution.openasr_home()?;
-    let detail = DaemonHistoryStore::open(&home)
-        .assign_speakers(&id, expected_revision, &assignments)
-        .map_err(history_assignment_error)?;
-    let mut response_headers = HeaderMap::new();
-    response_headers.insert(
-        header::ETAG,
-        HeaderValue::from_str(&format!("\"{}\"", detail.entry.revision))
-            .expect("history revision is a valid HTTP header"),
-    );
-    Ok((response_headers, Json(detail)))
+            let resolved = match assignment.person_id {
+                None => openasr_core::realtime::history::DaemonHistorySpeakerAssignment::anonymous(
+                    speaker_label,
+                ),
+                Some(raw_id) => {
+                    let person_id = openasr_core::diarize::voice_id::PersonId::parse(&raw_id)
+                        .map_err(|error| ApiError::BadRequest(error.to_string()))?;
+                    let person = voice_store
+                        .get_person(&person_id, active_space.as_ref())
+                        .map_err(super::voice_id::voice_id_store_error)?;
+                    if !person.status.allows_matching() {
+                        return Err(ApiError::BadRequest(format!(
+                            "Person '{}' is not active",
+                            person.person_id
+                        )));
+                    }
+                    openasr_core::realtime::history::DaemonHistorySpeakerAssignment {
+                        speaker_label,
+                        speaker: Some(person.display_name.clone()),
+                        person_id: Some(person.person_id),
+                        snapshot_label: Some(person.display_name),
+                    }
+                }
+            };
+            assignments.push(resolved);
+        }
+        let home = distribution.openasr_home()?;
+        let detail = DaemonHistoryStore::open(&home)
+            .assign_speakers(&id, expected_revision, &assignments)
+            .map_err(history_assignment_error)?;
+        let mut response_headers = HeaderMap::new();
+        response_headers.insert(
+            header::ETAG,
+            HeaderValue::from_str(&format!("\"{}\"", detail.entry.revision))
+                .expect("history revision is a valid HTTP header"),
+        );
+        Ok((response_headers, Json(detail)))
+    })
+    .await
 }
 
 fn parse_required_quoted_if_match(headers: &HeaderMap) -> Result<u64, ApiError> {
@@ -298,15 +310,18 @@ pub(crate) async fn history_delete(
     headers: HeaderMap,
 ) -> Result<Json<DeleteHistoryResponse>, ApiError> {
     let expected_revision = parse_required_quoted_if_match(&headers)?;
-    let home = distribution.openasr_home()?;
-    let store = DaemonHistoryStore::open(&home);
-    if !store
-        .delete_if_revision(&id, expected_revision)
-        .map_err(history_assignment_error)?
-    {
-        return Err(ApiError::NotFound(format!("History entry not found: {id}")));
-    }
-    Ok(Json(DeleteHistoryResponse { deleted: true, id }))
+    blocking_request(move || {
+        let home = distribution.openasr_home()?;
+        let store = DaemonHistoryStore::open(&home);
+        if !store
+            .delete_if_revision(&id, expected_revision)
+            .map_err(history_assignment_error)?
+        {
+            return Err(ApiError::NotFound(format!("History entry not found: {id}")));
+        }
+        Ok(Json(DeleteHistoryResponse { deleted: true, id }))
+    })
+    .await
 }
 
 pub(crate) fn prune_history_for_preferences(

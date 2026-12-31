@@ -3349,7 +3349,9 @@ async fn set_default_model_http_keeps_previous_selection_when_persist_fails() {
         },
     );
 
-    openasr_core::default_selection::set_persist_commit_failpoint_for_test(true);
+    runtime
+        .model_pack_path
+        .set_activation_failpoint_for_test(Some(ModelActivationFailpoint::V2StagingWrite));
     let response = app
         .oneshot(
             Request::builder()
@@ -3363,7 +3365,9 @@ async fn set_default_model_http_keeps_previous_selection_when_persist_fails() {
         )
         .await
         .unwrap();
-    openasr_core::default_selection::set_persist_commit_failpoint_for_test(false);
+    runtime
+        .model_pack_path
+        .set_activation_failpoint_for_test(None);
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     let bytes = to_bytes(response.into_body(), 1024 * 64).await.unwrap();
     let parsed: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
@@ -3371,7 +3375,7 @@ async fn set_default_model_http_keeps_previous_selection_when_persist_fails() {
         parsed["error"]["message"]
             .as_str()
             .unwrap()
-            .contains("injected persist failure"),
+            .contains("injected failure before V2 staging write"),
         "{parsed}"
     );
     assert_eq!(
@@ -5127,7 +5131,7 @@ async fn devices_endpoint_enumerates_this_daemons_runtime() {
     // point of moving enumeration server-side (a CPU-only desktop shell can no
     // longer under-report a GPU sidecar). It always offers at least Auto + CPU,
     // and the reported default matches Auto's effective target.
-    let response = devices().await.0;
+    let response = devices().await.unwrap().0;
     assert_eq!(response.object, "devices");
     let ids: Vec<_> = response.devices.iter().map(|d| d.id.as_str()).collect();
     assert!(ids.contains(&"auto"), "auto target missing: {ids:?}");
@@ -5672,6 +5676,30 @@ async fn spawn_ggml_backend_boot_log_joins_injected_probe_summary() {
 }
 
 #[test]
+fn devices_yields_while_the_blocking_worker_is_busy() {
+    use futures_util::FutureExt;
+    tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let (entered, wait_for_entry) = tokio::sync::oneshot::channel();
+            let (release, wait_for_release) = std::sync::mpsc::channel();
+            let worker = tokio::task::spawn_blocking(move || {
+                entered.send(()).unwrap();
+                let _ = wait_for_release.recv();
+            });
+            wait_for_entry.await.unwrap();
+            let mut response = std::pin::pin!(devices());
+            assert!(response.as_mut().now_or_never().is_none());
+            release.send(()).unwrap();
+            worker.await.unwrap();
+            assert_eq!(response.await.unwrap().object, "devices");
+        });
+}
+
+#[test]
 fn health_rechecks_changes_without_waiting_for_blocking_work() {
     tokio::runtime::Builder::new_current_thread()
         .max_blocking_threads(1)
@@ -5916,7 +5944,7 @@ async fn list_pull_jobs_returns_empty_list_when_no_jobs_exist() {
     let temp = tempfile::tempdir().unwrap();
     let distribution = distribution_context_for_test(temp.path());
 
-    let response = list_pull_jobs(Extension(distribution)).await;
+    let response = list_pull_jobs(Extension(distribution)).await.unwrap();
 
     assert!(response.0.jobs.is_empty());
 }
@@ -5955,7 +5983,9 @@ async fn list_pull_jobs_surfaces_persisted_nonterminal_jobs_after_restart_withou
     // construction time, before any request has been served.
     let distribution = distribution_context_for_test(temp.path());
 
-    let response = list_pull_jobs(Extension(distribution.clone())).await;
+    let response = list_pull_jobs(Extension(distribution.clone()))
+        .await
+        .unwrap();
     let jobs = response.0.jobs;
 
     assert_eq!(jobs.len(), 1, "only the non-terminal job should be listed");
@@ -6029,7 +6059,7 @@ async fn load_persisted_pull_jobs_finalizes_pending_control_requests_across_rest
     assert_eq!(paused.control_requested, None);
 
     // The terminal canceled job must no longer count as active work.
-    let jobs = list_pull_jobs(Extension(distribution)).await;
+    let jobs = list_pull_jobs(Extension(distribution)).await.unwrap();
     assert_eq!(jobs.0.jobs.len(), 1);
     assert_eq!(jobs.0.jobs[0].job_id, "pull-pausing");
 }

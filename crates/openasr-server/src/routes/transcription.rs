@@ -2,7 +2,6 @@
 //! Pure code-motion from `lib.rs`; shared crate-root items come via `use crate::*`.
 
 use std::{
-    io::Write,
     path::{Path, PathBuf},
     str::FromStr,
     sync::Arc,
@@ -153,8 +152,10 @@ pub(crate) async fn transcriptions(
     Extension(distribution): Extension<DistributionContext>,
     multipart: Result<Multipart, MultipartRejection>,
 ) -> Result<Response, ApiError> {
-    let remote_compute_client = is_remote_compute_client_request(&headers, &auth);
     if query.stream.unwrap_or(false) {
+        let remote_compute_client = auth
+            .read_pairing(&headers, ServerAuth::authorizes_remote_compute_client)
+            .await?;
         return crate::realtime::stream_transcription(
             runtime,
             distribution,
@@ -212,7 +213,9 @@ pub(crate) async fn precise_timeline(
         ));
     }
     let parsed = parse_precise_timeline_multipart(multipart).await?;
-    let remote_compute_client = is_remote_compute_client_request(&headers, &auth);
+    let remote_compute_client = auth
+        .read_pairing(&headers, ServerAuth::authorizes_remote_compute_client)
+        .await?;
     reject_device_token_return_speaker_embeddings(
         parsed.return_speaker_embeddings,
         remote_compute_client,
@@ -236,14 +239,15 @@ pub(crate) async fn precise_timeline(
         "precise-timeline",
         execution_context.request_id.as_deref(),
     )?;
-    let completion = AuxiliaryExecutionCompletion {
-        admission: Some(admission),
-        runtime: runtime.clone(),
-        distribution: distribution.clone(),
-    };
+    let worker_runtime = runtime.clone();
+    let worker_distribution = distribution.clone();
     let worker_context = execution_context.clone();
     let result = tokio::task::spawn_blocking(move || {
-        let _completion = completion;
+        let _completion = AuxiliaryExecutionCompletion {
+            admission: Some(admission),
+            runtime: worker_runtime,
+            distribution: worker_distribution,
+        };
         if worker_context.is_canceled() {
             return Err(ApiError::Backend(
                 openasr_core::BackendError::TranscriptionCanceled,
@@ -346,10 +350,7 @@ pub(crate) struct AuxiliaryExecutionCompletion {
 impl Drop for AuxiliaryExecutionCompletion {
     fn drop(&mut self) {
         drop(self.admission.take());
-        schedule_apply_pending_idle_switch_when_native_idle(
-            self.runtime.clone(),
-            self.distribution.clone(),
-        );
+        apply_or_schedule_idle_switch_blocking(self.runtime.clone(), self.distribution.clone());
     }
 }
 
@@ -642,8 +643,10 @@ pub(crate) async fn translations(
     Extension(distribution): Extension<DistributionContext>,
     multipart: Result<Multipart, MultipartRejection>,
 ) -> Result<Response, ApiError> {
-    let remote_compute_client = is_remote_compute_client_request(&headers, &auth);
     if query.stream.unwrap_or(false) {
+        let remote_compute_client = auth
+            .read_pairing(&headers, ServerAuth::authorizes_remote_compute_client)
+            .await?;
         return crate::realtime::stream_transcription(
             runtime,
             distribution,
@@ -790,7 +793,9 @@ pub(crate) async fn transcription_progress_by_id(
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
     let owner = distribution.transcription_owner(&id);
-    let caller = auth.pairing_device_id_for_headers(&headers);
+    let caller = auth
+        .read_pairing(&headers, ServerAuth::pairing_device_id_for_headers)
+        .await?;
     if !caller_may_control_transcription(
         owner.as_deref(),
         caller.as_deref(),
@@ -957,7 +962,7 @@ async fn wait_for_file_admission(
     }
 }
 
-fn record_file_operator_run(
+async fn record_file_operator_run(
     runtime: &ServerRuntime,
     distribution: &DistributionContext,
     auth: &ServerAuth,
@@ -966,9 +971,20 @@ fn record_file_operator_run(
     success: bool,
     error_type: Option<&str>,
 ) {
-    let device_name = auth
-        .pairing_device_id_for_headers(headers)
-        .unwrap_or_else(|| "operator".to_string());
+    let device_name = match auth
+        .read_pairing(headers, ServerAuth::pairing_device_id_for_headers)
+        .await
+    {
+        Ok(device_id) => device_id.unwrap_or_else(|| "operator".to_string()),
+        Err(error) => {
+            eprintln!("openasr-server: could not record file run: {error}");
+            schedule_apply_pending_idle_switch_when_native_idle(
+                runtime.clone(),
+                distribution.clone(),
+            );
+            return;
+        }
+    };
     let started_at = SystemTime::now()
         .checked_sub(started.elapsed())
         .unwrap_or_else(SystemTime::now);
@@ -1020,7 +1036,7 @@ pub(crate) fn caller_may_control_transcription(
     }
 }
 
-fn require_transcription_control(
+async fn require_transcription_control(
     distribution: &DistributionContext,
     auth: &crate::ServerAuth,
     headers: &HeaderMap,
@@ -1028,7 +1044,9 @@ fn require_transcription_control(
 ) -> Result<Arc<openasr_core::TranscriptionControl>, ApiError> {
     let control = active_transcription_control(distribution, id)?;
     let owner = distribution.transcription_owner(id);
-    let caller = auth.pairing_device_id_for_headers(headers);
+    let caller = auth
+        .read_pairing(headers, ServerAuth::pairing_device_id_for_headers)
+        .await?;
     if !caller_may_control_transcription(
         owner.as_deref(),
         caller.as_deref(),
@@ -1052,7 +1070,7 @@ pub(crate) async fn cancel_transcription_job(
     Extension(distribution): Extension<DistributionContext>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    let control = require_transcription_control(&distribution, &auth, &headers, &id)?;
+    let control = require_transcription_control(&distribution, &auth, &headers, &id).await?;
     control.request_cancel();
     if runtime.native_execution.remote_policy().is_file_queued(&id) {
         runtime.native_execution.remote_policy().cancel_file(&id);
@@ -1069,7 +1087,9 @@ pub(crate) async fn pause_transcription_job(
     Extension(distribution): Extension<DistributionContext>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    require_transcription_control(&distribution, &auth, &headers, &id)?.request_pause();
+    require_transcription_control(&distribution, &auth, &headers, &id)
+        .await?
+        .request_pause();
     control_body_response(id, "paused")
 }
 
@@ -1082,7 +1102,9 @@ pub(crate) async fn resume_transcription_job(
     Extension(distribution): Extension<DistributionContext>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    require_transcription_control(&distribution, &auth, &headers, &id)?.request_resume();
+    require_transcription_control(&distribution, &auth, &headers, &id)
+        .await?
+        .request_resume();
     control_body_response(id, "running")
 }
 
@@ -1120,7 +1142,9 @@ async fn admit_file_request(
             None,
         ));
     };
-    let owner = auth.pairing_device_id_for_headers(headers);
+    let owner = auth
+        .read_pairing(headers, ServerAuth::pairing_device_id_for_headers)
+        .await?;
     let control = register_active_transcription(distribution, id, owner.as_deref())?;
     let cleanup = ActiveTranscriptionCleanup::new(
         Some(runtime.clone()),
@@ -1174,7 +1198,8 @@ pub(crate) async fn transcribe_parsed_file(
                     run_started,
                     false,
                     Some("canceled"),
-                );
+                )
+                .await;
             }
             return Err(error);
         }
@@ -1209,7 +1234,8 @@ pub(crate) async fn transcribe_parsed_file(
                 run_started,
                 true,
                 None,
-            );
+            )
+            .await;
             transcription
         }
         Err(error) => {
@@ -1228,7 +1254,8 @@ pub(crate) async fn transcribe_parsed_file(
                     run_started,
                     false,
                     Some("canceled"),
-                );
+                )
+                .await;
                 return Err(ApiError::Backend(
                     openasr_core::BackendError::TranscriptionCanceled,
                 ));
@@ -1244,7 +1271,8 @@ pub(crate) async fn transcribe_parsed_file(
                 run_started,
                 false,
                 Some("error"),
-            );
+            )
+            .await;
             return Err(error);
         }
     };
@@ -1267,12 +1295,7 @@ async fn run_offline_transcription(
     task_override: Option<TranscriptionTask>,
     request_attempt_id: openasr_core::RequestAttemptId,
 ) -> Result<Response, ApiError> {
-    let home = distribution.openasr_home()?;
-    let catalog = if runtime.backend == BackendKind::Mock {
-        load_runtime_model_catalog(distribution.catalog_source(), &home)?
-    } else {
-        None
-    };
+    let (home, catalog) = http_upload_catalog(distribution.clone(), runtime.backend).await?;
     let upload_ingest_started = Instant::now();
     let parsed = parse_transcription_multipart(multipart, runtime.backend, catalog.as_ref()).await;
     let upload_ingest_duration = upload_ingest_started.elapsed();
@@ -1290,7 +1313,9 @@ async fn run_offline_transcription(
             upload_ingest_duration,
         );
     }
-    let remote_compute_client = is_remote_compute_client_request(&headers, &auth);
+    let remote_compute_client = auth
+        .read_pairing(&headers, ServerAuth::authorizes_remote_compute_client)
+        .await?;
     if remote_compute_client {
         apply_remote_compute_client_request_policy(&mut parsed.request);
     }
@@ -1303,10 +1328,9 @@ async fn run_offline_transcription(
             "The 'stream' form field is not supported. SSE streaming on this server is the OpenASR realtime protocol, enabled with the '?stream=true' query parameter, and does not emit OpenAI transcript.text.* events -- OpenAI SDK stream=True calls cannot parse it. Retry without 'stream' for a complete response, or POST to /v1/audio/transcriptions?stream=true and handle OpenASR realtime events.".to_string(),
         ));
     }
-    parsed.apply_transcription_preferences(
-        remote_compute_client,
-        load_transcription_preferences(&home).as_ref(),
-    )?;
+    let preferences =
+        blocking_request(move || Ok::<_, ApiError>(load_transcription_preferences(&home))).await?;
+    parsed.apply_transcription_preferences(remote_compute_client, preferences.as_ref())?;
     // The translations alias forces translate over the body/preferences.
     if let Some(task) = task_override {
         parsed.request.task = Some(task);
@@ -1333,17 +1357,26 @@ async fn run_offline_transcription(
     .await?;
     let rendered =
         render_transcription(&transcription, response_format).map_err(ApiError::Serialize)?;
+    let truncated = truncated_decodes_header_value(&transcription);
+    let truncated_sources = truncated_source_ranges_header_value(&transcription);
     // History is a best-effort audit side-write: a successful transcription must
     // not fail because the history store could not be written (e.g. a read-only
     // or misconfigured OPENASR_HOME). Log and continue; the realtime path already
     // treats history the same way.
-    let history_id = if !is_remote_compute_client_request(&headers, &auth) {
-        match record_file_transcription_history(
-            &distribution,
-            &history_request,
-            &transcription,
-            response_format,
-        ) {
+    let history_id = if !auth
+        .read_pairing(&headers, ServerAuth::authorizes_remote_compute_client)
+        .await?
+    {
+        match blocking_request(move || {
+            record_file_transcription_history(
+                &distribution,
+                &history_request,
+                &transcription,
+                response_format,
+            )
+        })
+        .await
+        {
             Ok(entry) => entry.map(|entry| entry.id),
             Err(error) => {
                 eprintln!(
@@ -1382,14 +1415,14 @@ async fn run_offline_transcription(
     // `vtt` and `markdown` have nowhere to put it, and a client cannot be asked
     // to guess. The header is set for every format so one check works
     // regardless of what the client asked for.
-    if let Some(value) = truncated_decodes_header_value(&transcription) {
+    if let Some(value) = truncated {
         response_headers.insert(
             "x-openasr-truncated",
             HeaderValue::from_str(&value)
                 .expect("truncation summary is ASCII and valid as a header"),
         );
     }
-    if let Some(value) = truncated_source_ranges_header_value(&transcription) {
+    if let Some(value) = truncated_sources {
         response_headers.insert(
             "x-openasr-truncated-source-ranges",
             HeaderValue::from_str(&value)
@@ -1600,6 +1633,7 @@ mod truncated_header_tests {
 
 // ── History / auth helpers ────────────────────────────────────────────────────
 
+#[cfg(test)]
 pub(crate) fn is_remote_compute_client_request(headers: &HeaderMap, auth: &ServerAuth) -> bool {
     // A paired device credential is the authority boundary. The transport
     // marker remains part of the client wire contract, but it cannot be a
@@ -2211,6 +2245,22 @@ pub(crate) async fn parse_transcription_multipart(
 }
 
 // ── Model catalog / resolution helpers ───────────────────────────────────────
+
+pub(crate) async fn http_upload_catalog(
+    distribution: DistributionContext,
+    backend: BackendKind,
+) -> Result<(PathBuf, Option<openasr_core::ModelCatalog>), ApiError> {
+    let home = distribution.openasr_home()?;
+    if backend == BackendKind::Mock && distribution.catalog_source().is_some() {
+        blocking_request(move || {
+            let catalog = load_runtime_model_catalog(distribution.catalog_source(), &home)?;
+            Ok((home, catalog))
+        })
+        .await
+    } else {
+        Ok((home, None))
+    }
+}
 
 pub(crate) fn load_runtime_model_catalog(
     catalog_source: Option<CatalogSource<'_>>,
@@ -3084,8 +3134,6 @@ async fn transcribe_with_runtime_and_catalog(
     match runtime.backend {
         BackendKind::Mock => {
             #[cfg(test)]
-            let _suppress = openasr_core::testing::SuppressMockTranscribeDelay::install();
-            #[cfg(test)]
             {
                 let deadline = Instant::now() + openasr_core::testing::take_mock_transcribe_delay();
                 while Instant::now() < deadline {
@@ -3107,27 +3155,32 @@ async fn transcribe_with_runtime_and_catalog(
                     openasr_core::BackendError::TranscriptionCanceled,
                 ));
             }
-            let input_path = request.input.file_path().ok_or_else(|| {
-                ApiError::BadRequest("transcription request has no audio file path".to_string())
-            })?;
-            let prepared =
-                prepare_audio_input(input_path, &AudioPreparationOptions::new(runtime.backend))
-                    .map_err(ApiError::AudioPreparation)?;
-            let mut request = request;
-            request.input = TranscriptionInput::file(prepared.path());
-            let word_timestamps = request.word_timestamps;
-            let mut transcription =
-                openasr_core::api::backend::transcribe_with_mock_backend(request)
-                    .map_err(ApiError::Backend)?;
-            if execution_context.is_canceled() {
-                return Err(ApiError::Backend(
-                    openasr_core::BackendError::TranscriptionCanceled,
-                ));
-            }
-            if word_timestamps {
-                add_segment_word_timestamps(&mut transcription);
-            }
-            Ok(transcription)
+            blocking_request(move || {
+                #[cfg(test)]
+                let _suppress = openasr_core::testing::SuppressMockTranscribeDelay::install();
+                let input_path = request.input.file_path().ok_or_else(|| {
+                    ApiError::BadRequest("transcription request has no audio file path".to_string())
+                })?;
+                let prepared =
+                    prepare_audio_input(input_path, &AudioPreparationOptions::new(runtime.backend))
+                        .map_err(ApiError::AudioPreparation)?;
+                let mut request = request;
+                request.input = TranscriptionInput::file(prepared.path());
+                let word_timestamps = request.word_timestamps;
+                let mut transcription =
+                    openasr_core::api::backend::transcribe_with_mock_backend(request)
+                        .map_err(ApiError::Backend)?;
+                if execution_context.is_canceled() {
+                    return Err(ApiError::Backend(
+                        openasr_core::BackendError::TranscriptionCanceled,
+                    ));
+                }
+                if word_timestamps {
+                    add_segment_word_timestamps(&mut transcription);
+                }
+                Ok(transcription)
+            })
+            .await
         }
         BackendKind::Native => {
             tokio::task::spawn_blocking(move || {
@@ -3375,6 +3428,7 @@ pub(crate) fn write_upload_temp_file(
     bytes: &[u8],
     suffix: &str,
 ) -> Result<tempfile::TempPath, ApiError> {
+    use std::io::Write;
     let mut file = tempfile::Builder::new()
         .prefix("openasr-upload-")
         .suffix(suffix)
@@ -3383,6 +3437,22 @@ pub(crate) fn write_upload_temp_file(
     file.write_all(bytes).map_err(ApiError::TempFile)?;
     file.flush().map_err(ApiError::TempFile)?;
     Ok(file.into_temp_path())
+}
+
+pub(crate) async fn create_upload_file(
+    prefix: &'static str,
+    suffix: String,
+) -> Result<(tokio::fs::File, tempfile::TempPath), ApiError> {
+    let (file, path) = blocking_request(move || {
+        tempfile::Builder::new()
+            .prefix(prefix)
+            .suffix(&suffix)
+            .tempfile()
+            .map(tempfile::NamedTempFile::into_parts)
+            .map_err(ApiError::TempFile)
+    })
+    .await?;
+    Ok((tokio::fs::File::from_std(file), path))
 }
 
 /// Streams a multipart `file` field straight to a temp file, one chunk at a
@@ -3395,28 +3465,26 @@ pub(crate) async fn write_upload_temp_file_streaming(
     mut field: Field<'_>,
     suffix: &str,
 ) -> Result<tempfile::TempPath, ApiError> {
-    let mut file = tempfile::Builder::new()
-        .prefix("openasr-upload-")
-        .suffix(suffix)
-        .tempfile()
-        .map_err(ApiError::TempFile)?;
-    let temp_dir = file.path().parent().map(Path::to_path_buf);
+    use tokio::io::AsyncWriteExt;
+    let (mut file, path) = create_upload_file("openasr-upload-", suffix.to_owned()).await?;
+    let temp_dir = path.parent().map(Path::to_path_buf);
 
-    // Preflight: fail closed before writing a single byte if the temp
-    // volume is already below the headroom floor.
-    check_temp_dir_headroom(temp_dir.as_deref())?;
+    // Fail closed before writing a single byte if headroom is already low.
+    let dir = temp_dir.clone();
+    blocking_request(move || check_temp_dir_headroom(dir.as_deref())).await?;
 
     let mut since_last_check: u64 = 0;
     while let Some(chunk) = field.chunk().await.map_err(ApiError::Multipart)? {
         since_last_check = since_last_check.saturating_add(chunk.len() as u64);
         if since_last_check >= DISK_SPACE_CHECK_INTERVAL_BYTES {
             since_last_check = 0;
-            check_temp_dir_headroom(temp_dir.as_deref())?;
+            let dir = temp_dir.clone();
+            blocking_request(move || check_temp_dir_headroom(dir.as_deref())).await?;
         }
-        file.write_all(&chunk).map_err(ApiError::TempFile)?;
+        file.write_all(&chunk).await.map_err(ApiError::TempFile)?;
     }
-    file.flush().map_err(ApiError::TempFile)?;
-    Ok(file.into_temp_path())
+    file.flush().await.map_err(ApiError::TempFile)?;
+    Ok(path)
 }
 
 /// Fails closed with a 507 if the temp directory's volume has dropped below

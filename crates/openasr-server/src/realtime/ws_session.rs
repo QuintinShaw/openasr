@@ -636,8 +636,11 @@ impl WsSession {
     async fn realtime_capabilities(&mut self) -> Result<RealtimeBackendCapabilities, ()> {
         let runtime = self.runtime.clone();
         let distribution = self.distribution.clone();
-        match tokio::task::spawn_blocking(move || {
-            realtime_capabilities_for_runtime_and_distribution(&runtime, &distribution)
+        match blocking_request(move || {
+            Ok::<_, ApiError>(realtime_capabilities_for_runtime_and_distribution(
+                &runtime,
+                &distribution,
+            ))
         })
         .await
         {
@@ -897,11 +900,13 @@ impl WsSession {
         );
     }
 
-    fn attach_anonymous_streaming_diarizer(&mut self) -> Result<(), String> {
-        match openasr_core::diarize::embed::PolicyResolvedSpeakerRuntime::load_with_inference_threads(
-            Arc::clone(self.runtime.native_execution.execution_services()),
-            self.inference_threads.and_then(std::num::NonZeroU16::new),
-        ) {
+    async fn attach_anonymous_streaming_diarizer(&mut self) -> Result<(), String> {
+        let services = Arc::clone(self.runtime.native_execution.execution_services());
+        let threads = self.inference_threads.and_then(std::num::NonZeroU16::new);
+        let loaded = blocking_request(move || Ok::<_, ApiError>(
+            openasr_core::diarize::embed::PolicyResolvedSpeakerRuntime::load_with_inference_threads(services, threads)
+        )).await.map_err(|error| error.to_string())?;
+        match loaded {
             Ok(Some(runtime)) => {
                 self.streaming_diarizer = Some(runtime.anonymous_diarizer(16_000));
                 self.native_speaker_change_detector = Some(runtime.speaker_change_detector(16_000));
@@ -1018,7 +1023,19 @@ impl WsSession {
             .await?;
             return Err(());
         };
-        let normalized_model = match resolve_model(&self.runtime, &self.distribution, &model) {
+        let normalized = if self.runtime.backend == openasr_core::BackendKind::Native {
+            resolve_model(&self.runtime, &self.distribution, &model)
+        } else {
+            let runtime = self.runtime.clone();
+            let distribution = self.distribution.clone();
+            blocking_request(move || {
+                Ok::<_, ApiError>(resolve_model(&runtime, &distribution, &model))
+            })
+            .await
+            .map_err(|error| error.to_string())
+            .flatten()
+        };
+        let normalized_model = match normalized {
             Ok(model) => model,
             Err(error) => {
                 self.emit_error(RealtimeErrorCode::StartupConfigError, &error, false)
@@ -1028,8 +1045,15 @@ impl WsSession {
         };
         let capabilities = self.realtime_capabilities().await?;
         if start_session_requests_phrase_bias(&session) && !capabilities.phrase_bias.supported {
-            let message =
-                realtime_phrase_bias_rejection_message(&self.runtime, capabilities.phrase_bias);
+            let runtime = self.runtime.clone();
+            let message = blocking_request(move || {
+                Ok::<_, ApiError>(realtime_phrase_bias_rejection_message(
+                    &runtime,
+                    capabilities.phrase_bias,
+                ))
+            })
+            .await
+            .unwrap_or_else(|error| error.to_string());
             self.emit_error(RealtimeErrorCode::StartupConfigError, &message, false)
                 .await?;
             return Err(());
@@ -1084,10 +1108,12 @@ impl WsSession {
             }
             (false, Some(target)) => Some(target),
             (_, _) => {
-                let default = match self.distribution.openasr_home() {
+                let distribution = self.distribution.clone();
+                let default = blocking_request(move || match distribution.openasr_home() {
                     Ok(home) => realtime_execution_target_preference(&home),
                     Err(_) => crate::resolve_serve_execution_target(None),
-                };
+                })
+                .await;
                 match default {
                     Ok(target) => Some(target),
                     Err(error) => {
@@ -1175,11 +1201,14 @@ impl WsSession {
         config.diarize = anonymous_diarize;
         config.vad = vad;
         config.buffer = buffer;
-        let mut controller = match RealtimeSessionController::new_with_execution(
-            config,
-            Arc::clone(self.runtime.native_execution.execution_services()),
-            execution_target.clone().unwrap_or_default(),
-        ) {
+        let services = Arc::clone(self.runtime.native_execution.execution_services());
+        let target = execution_target.clone().unwrap_or_default();
+        let mut controller = match blocking_request(move || {
+            RealtimeSessionController::new_with_execution(config, services, target)
+                .map_err(|error| ApiError::BadRequest(error.to_string()))
+        })
+        .await
+        {
             Ok(controller) => controller,
             Err(error) => {
                 self.emit_error(
@@ -1203,12 +1232,31 @@ impl WsSession {
         };
         self.inference_threads = match validate_realtime_inference_threads(client_inference_threads)
         {
-            Ok(inference_threads) => inference_threads.or_else(|| {
-                self.distribution
-                    .openasr_home()
-                    .ok()
-                    .and_then(|home| realtime_inference_threads_preference(&home))
-            }),
+            Ok(Some(threads)) => Some(threads),
+            Ok(None) => {
+                let distribution = self.distribution.clone();
+                match blocking_request(move || {
+                    Ok::<_, ApiError>(
+                        distribution
+                            .openasr_home()
+                            .ok()
+                            .and_then(|home| realtime_inference_threads_preference(&home)),
+                    )
+                })
+                .await
+                {
+                    Ok(threads) => threads,
+                    Err(error) => {
+                        self.emit_error(
+                            RealtimeErrorCode::StartupConfigError,
+                            &error.to_string(),
+                            false,
+                        )
+                        .await?;
+                        return Err(());
+                    }
+                }
+            }
             Err(message) => {
                 self.emit_error(RealtimeErrorCode::StartupConfigError, &message, false)
                     .await?;
@@ -1255,7 +1303,8 @@ impl WsSession {
         // The mock backend owns no model weights, arenas, or graph workspace;
         // constructing its bounded dispatch worker therefore completes its ASR
         // preparation contract synchronously.
-        if anonymous_diarize && let Err(message) = self.attach_anonymous_streaming_diarizer() {
+        if anonymous_diarize && let Err(message) = self.attach_anonymous_streaming_diarizer().await
+        {
             self.emit_error(RealtimeErrorCode::StartupConfigError, &message, false)
                 .await?;
             return Err(());
@@ -1319,7 +1368,8 @@ impl WsSession {
         // Boot attestation changes the active publication generation; capture
         // the served snapshot only after that transition, just like file ASR.
         super::wait_while_native_warmup_in_flight(&self.runtime).await;
-        let served = match self.runtime.resolve_served_native_pack() {
+        let runtime = self.runtime.clone();
+        let served = match blocking_request(move || runtime.resolve_served_native_pack()).await {
             Ok(Some(served)) => served,
             Ok(None) => {
                 self.emit_error(
@@ -1353,12 +1403,25 @@ impl WsSession {
             .await?;
             return Err(());
         }
-        let model_id = match crate::routes::transcription::resolve_verified_native_request_ref(
-            &adapter,
-            &model_id,
-            || crate::routes::transcription::load_native_alias_catalog(&self.distribution),
-        ) {
-            Ok(model_id) => model_id,
+        let distribution = self.distribution.clone();
+        let target = self.execution_target.clone();
+        let setup = blocking_request(move || {
+            use crate::routes::transcription::{
+                load_native_alias_catalog, native_model_session_key,
+                resolve_execution_route_for_target, resolve_verified_native_request_ref,
+            };
+            let model_id = resolve_verified_native_request_ref(&adapter, &model_id, || {
+                load_native_alias_catalog(&distribution)
+            })?;
+            let route = resolve_execution_route_for_target(target).map_err(|error| {
+                ApiError::BadRequest(format!("Could not resolve native execution route: {error}"))
+            })?;
+            let key = native_model_session_key(&adapter)?;
+            Ok::<_, ApiError>((adapter, model_id, route, key))
+        })
+        .await;
+        let (adapter, model_id, resolved_route, model_session_key) = match setup {
+            Ok(setup) => setup,
             Err(error) => {
                 self.emit_error(
                     RealtimeErrorCode::StartupConfigError,
@@ -1369,33 +1432,6 @@ impl WsSession {
                 return Err(());
             }
         };
-        let resolved_route = match crate::routes::transcription::resolve_execution_route_for_target(
-            self.execution_target.clone(),
-        ) {
-            Ok(route) => route,
-            Err(error) => {
-                self.emit_error(
-                    RealtimeErrorCode::StartupConfigError,
-                    &format!("Could not resolve native execution route: {error}"),
-                    false,
-                )
-                .await?;
-                return Err(());
-            }
-        };
-        let model_session_key =
-            match crate::routes::transcription::native_model_session_key(&adapter) {
-                Ok(identity) => identity,
-                Err(error) => {
-                    self.emit_error(
-                        RealtimeErrorCode::StartupConfigError,
-                        &error.to_string(),
-                        false,
-                    )
-                    .await?;
-                    return Err(());
-                }
-            };
         let admitted_execution = match self.runtime.acquire_native_execution_for_snapshot(
             &active_model,
             &model_session_key,
@@ -1430,7 +1466,7 @@ impl WsSession {
         };
         if anonymous_diarize
             && !nemotron_speakers
-            && let Err(message) = self.attach_anonymous_streaming_diarizer()
+            && let Err(message) = self.attach_anonymous_streaming_diarizer().await
         {
             drop(preparation);
             self.emit_error(RealtimeErrorCode::StartupConfigError, &message, false)
@@ -1472,52 +1508,55 @@ impl WsSession {
         ));
         let hardware_target =
             native_hardware_target_from_execution_target(self.execution_target.clone());
+        let pack_root = model_pack.root.clone();
         #[cfg(test)]
-        let session_result = match self.test_native_streaming_session_factory.as_ref() {
-            Some(factory) => factory(),
-            None => NativeAsrExecutor::start_streaming_session(
-                &executor,
-                &adapter,
-                &model_pack,
-                hardware_target,
-                context,
-                options,
-                session_config,
-            ),
-        };
-        #[cfg(not(test))]
-        let session_result = NativeAsrExecutor::start_streaming_session(
-            &executor,
-            &adapter,
-            &model_pack,
-            hardware_target,
-            context,
-            options,
-            session_config,
-        );
-        let mut session = match session_result {
-            Ok(session) => session,
-            Err(error) => {
-                drop(preparation);
-                self.emit_error(
-                    RealtimeErrorCode::StartupConfigError,
-                    &format!("Could not start native streaming session: {error}"),
-                    false,
+        let factory = self.test_native_streaming_session_factory.clone();
+        let prepared = blocking_request::<_, ApiError>(move || {
+            // A disconnected transport must not release the model permit or
+            // execution gate while the blocking constructor is still running.
+            let _preparation = preparation;
+            let start = || {
+                NativeAsrExecutor::start_streaming_session(
+                    &executor,
+                    &adapter,
+                    &model_pack,
+                    hardware_target,
+                    context,
+                    options,
+                    session_config,
                 )
-                .await?;
-                return Err(());
-            }
-        };
-        // Hold lifecycle events until warm-up has completed. In particular,
-        // `audio.input.started` must never race ahead of resident model/arena
-        // preparation and invite a client to send the first frame early.
-        let startup_events = match session.poll_events() {
-            Ok(events) => events,
+            };
+            #[cfg(test)]
+            let session_result = match factory {
+                Some(factory) => factory(),
+                None => start(),
+            };
+            #[cfg(not(test))]
+            let session_result = start();
+            let mut session = session_result.map_err(|error| {
+                ApiError::BadRequest(format!("Could not start native streaming session: {error}"))
+            })?;
+            // Do not invite the first audio frame before preparation completes.
+            let events = session.poll_events().map_err(|error| {
+                ApiError::BadRequest(format!(
+                    "Could not poll native streaming startup events: {error}"
+                ))
+            })?;
+            Ok((
+                session,
+                events,
+                model_session_permit,
+                _native_setup_activity,
+            ))
+        })
+        .await;
+        let (session, startup_events, model_session_permit, _native_setup_activity) = match prepared
+        {
+            Ok(prepared) => prepared,
             Err(error) => {
-                drop(preparation);
                 self.emit_error(
                     RealtimeErrorCode::StartupConfigError,
-                    &format!("Could not poll native streaming startup events: {error}"),
+                    &error.to_string(),
                     false,
                 )
                 .await?;
@@ -1527,11 +1566,10 @@ impl WsSession {
         // The session moves onto its own decode thread; the WS task queues audio
         // and drains outcomes separately so a slow partial decode never blocks
         // socket ingest for this session.
-        drop(preparation);
         if let Err(message) = self
             .attach_native_streaming_session_admitted(
                 NativeStreamingWorkerKey::with_route_and_residency(
-                    model_pack.root.clone(),
+                    pack_root,
                     active_model.residency_key().clone(),
                     hardware_target,
                     resolved_route.as_ref(),
@@ -2761,8 +2799,14 @@ impl WsSession {
         if utterance.reason == RealtimeUtteranceEndReason::Cancel {
             return Ok(());
         }
-        let temp_wav = match write_temp_utterance_wav(&utterance) {
-            Ok(temp_wav) => temp_wav,
+        let (temp_wav, utterance) = match blocking_request(move || {
+            let wav = write_temp_utterance_wav(&utterance)
+                .map_err(|error| ApiError::BadRequest(error.to_string()))?;
+            Ok::<_, ApiError>((wav, utterance))
+        })
+        .await
+        {
+            Ok(prepared) => prepared,
             Err(error) => {
                 self.emit_error(RealtimeErrorCode::BackendCrashed, &error.to_string(), false)
                     .await?;
@@ -3256,19 +3300,6 @@ impl WsSession {
                 return Err(());
             }
         };
-        // History persistence is governed solely by the saved-history scope
-        // (`history_retention`), matching the file-transcription path.
-        // `auto_save` controls transcript-file exports and must not gate
-        // history. "Off" retention is fail-fast: never write a transcript we
-        // would only prune away on the next sweep.
-        let document = openasr_core::config::load_config_document(&home).unwrap_or_default();
-        if !document
-            .preferences
-            .history_retention
-            .persists_new_entries()
-        {
-            return Ok(());
-        }
         let text = self.history_text.join("\n").trim().to_string();
         if text.is_empty() {
             return Ok(());
@@ -3277,8 +3308,7 @@ impl WsSession {
             return Ok(());
         };
         let model = controller.config().model_id.clone();
-        let store = DaemonHistoryStore::open(&home);
-        let entry = match store.record(DaemonHistoryRecord {
+        let record = DaemonHistoryRecord {
             kind: DaemonHistoryKind::Live,
             model,
             source_name: self
@@ -3300,8 +3330,28 @@ impl WsSession {
             timeline_quality: None,
             timeline_degraded_reason: None,
             text,
-        }) {
-            Ok(entry) => entry,
+        };
+        let write_home = home.clone();
+        let entry = match blocking_request(move || {
+            // Retention, not auto_save, controls history persistence.
+            let document =
+                openasr_core::config::load_config_document(&write_home).unwrap_or_default();
+            if !document
+                .preferences
+                .history_retention
+                .persists_new_entries()
+            {
+                return Ok(None);
+            }
+            DaemonHistoryStore::open(&write_home)
+                .record(record)
+                .map(Some)
+                .map_err(ApiError::History)
+        })
+        .await
+        {
+            Ok(Some(entry)) => entry,
+            Ok(None) => return Ok(()),
             Err(error) => {
                 self.emit_error(
                     RealtimeErrorCode::BackendCrashed,
@@ -3323,9 +3373,16 @@ impl WsSession {
         // Mirror the file-transcription path: best-effort prune after recording so live
         // history honors the retention policy on write, not only on the next
         // /v1/history read.
-        if let Ok(document) = openasr_core::config::load_config_document(&home)
-            && let Err(error) =
-                crate::prune_history_store(&store, document.preferences.history_retention)
+        if let Err(error) = blocking_request(move || {
+            if let Ok(document) = openasr_core::config::load_config_document(&home) {
+                crate::prune_history_store(
+                    &DaemonHistoryStore::open(&home),
+                    document.preferences.history_retention,
+                )?;
+            }
+            Ok::<_, ApiError>(())
+        })
+        .await
         {
             eprintln!("openasr-server: could not prune realtime history (continuing): {error}");
         }

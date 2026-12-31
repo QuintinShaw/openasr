@@ -239,6 +239,14 @@ pub(crate) enum PairingError {
     NotFound,
     Random,
     AdminRequired,
+    WorkerFailed,
+}
+
+impl From<tokio::task::JoinError> for PairingError {
+    fn from(error: tokio::task::JoinError) -> Self {
+        eprintln!("openasr-server: pairing task failed: {error}");
+        Self::WorkerFailed
+    }
 }
 
 impl IntoResponse for PairingError {
@@ -259,6 +267,7 @@ impl IntoResponse for PairingError {
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "Could not generate OpenASR pairing credentials.",
             ),
+            Self::WorkerFailed => (StatusCode::INTERNAL_SERVER_ERROR, "Pairing task failed."),
             Self::AdminRequired => (
                 StatusCode::UNAUTHORIZED,
                 "Missing or invalid OpenASR pairing administrator credentials.",
@@ -288,7 +297,14 @@ pub(crate) async fn require_server_auth(
     {
         return next.run(request).await;
     }
-    if auth.authorizes(request.headers()) {
+    let authorized = match auth
+        .read_pairing(request.headers(), ServerAuth::authorizes)
+        .await
+    {
+        Ok(authorized) => authorized,
+        Err(error) => return error.into_response(),
+    };
+    if authorized {
         // Operator-only routes (history / config / model management) require the
         // admin token in pairing mode; a paired remote-compute *device* token is
         // limited to /v1/audio/* (compute) + the informational reads, so it can
@@ -385,8 +401,11 @@ pub(crate) async fn create_pairing_request(
     Extension(auth): Extension<ServerAuth>,
     Json(request): Json<CreatePairingRequest>,
 ) -> Result<(StatusCode, Json<PairingRequestView>), PairingError> {
-    let request = auth.create_pairing_request(request.device_name)?;
-    Ok((StatusCode::ACCEPTED, Json(request)))
+    blocking_request(move || {
+        auth.create_pairing_request(request.device_name)
+            .map(|request| (StatusCode::ACCEPTED, Json(request)))
+    })
+    .await
 }
 
 pub(crate) async fn list_pairing_requests(
@@ -394,7 +413,7 @@ pub(crate) async fn list_pairing_requests(
     headers: axum::http::HeaderMap,
 ) -> Result<Json<Vec<PairingRequestView>>, PairingError> {
     require_pairing_admin(&auth, &headers)?;
-    Ok(Json(auth.pending_pairing_requests()?))
+    blocking_request(move || auth.pending_pairing_requests().map(Json)).await
 }
 
 pub(crate) async fn approve_pairing_request(
@@ -403,7 +422,7 @@ pub(crate) async fn approve_pairing_request(
     AxumPath(request_id): AxumPath<String>,
 ) -> Result<Json<PairingApprovalView>, PairingError> {
     require_pairing_admin(&auth, &headers)?;
-    Ok(Json(auth.approve_pairing_request(&request_id)?))
+    blocking_request(move || auth.approve_pairing_request(&request_id).map(Json)).await
 }
 
 pub(crate) async fn reject_pairing_request(
@@ -412,11 +431,14 @@ pub(crate) async fn reject_pairing_request(
     AxumPath(request_id): AxumPath<String>,
 ) -> Result<StatusCode, PairingError> {
     require_pairing_admin(&auth, &headers)?;
-    if auth.reject_pairing_request(&request_id)? {
-        Ok(StatusCode::NO_CONTENT)
-    } else {
-        Err(PairingError::NotFound)
-    }
+    blocking_request(move || {
+        if auth.reject_pairing_request(&request_id)? {
+            Ok(StatusCode::NO_CONTENT)
+        } else {
+            Err(PairingError::NotFound)
+        }
+    })
+    .await
 }
 
 pub(crate) async fn list_pairing_credentials(
@@ -424,21 +446,22 @@ pub(crate) async fn list_pairing_credentials(
     headers: axum::http::HeaderMap,
 ) -> Result<Json<Vec<PairingDeviceView>>, PairingError> {
     require_pairing_admin(&auth, &headers)?;
-    Ok(Json(auth.paired_devices()?))
+    blocking_request(move || auth.paired_devices().map(Json)).await
 }
 
 pub(crate) async fn get_pairing_credential(
     Extension(auth): Extension<ServerAuth>,
     AxumPath(request_id): AxumPath<String>,
 ) -> Result<Response, PairingError> {
-    match auth.pairing_credential(&request_id)? {
+    blocking_request(move || match auth.pairing_credential(&request_id)? {
         PairingCredentialState::Pending => Ok((
             StatusCode::ACCEPTED,
             Json(PairingPendingView { status: "pending" }),
         )
             .into_response()),
         PairingCredentialState::Ready(credential) => Ok(Json(credential).into_response()),
-    }
+    })
+    .await
 }
 
 pub(crate) async fn revoke_pairing_credential(
@@ -447,11 +470,14 @@ pub(crate) async fn revoke_pairing_credential(
     AxumPath(device_id): AxumPath<String>,
 ) -> Result<StatusCode, PairingError> {
     require_pairing_admin(&auth, &headers)?;
-    if auth.revoke_pairing_credential(&device_id)? {
-        Ok(StatusCode::NO_CONTENT)
-    } else {
-        Err(PairingError::NotFound)
-    }
+    blocking_request(move || {
+        if auth.revoke_pairing_credential(&device_id)? {
+            Ok(StatusCode::NO_CONTENT)
+        } else {
+            Err(PairingError::NotFound)
+        }
+    })
+    .await
 }
 
 pub(crate) fn require_pairing_admin(

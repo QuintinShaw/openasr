@@ -1381,7 +1381,7 @@ pub(crate) fn spawn_boot_native_warmup(
                 },
                 Arc::clone(runtime.native_execution.execution_services()),
             );
-            crate::schedule_apply_pending_idle_switch_when_native_idle(runtime, distribution);
+            crate::apply_or_schedule_idle_switch_blocking(runtime, distribution);
         }
     })
 }

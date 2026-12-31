@@ -1165,6 +1165,20 @@ impl ServerAuth {
                 && path.ends_with("/credential"))
     }
 
+    async fn read_pairing<T: Send + 'static>(
+        &self,
+        headers: &axum::http::HeaderMap,
+        read: impl FnOnce(&Self, &axum::http::HeaderMap) -> T + Send + 'static,
+    ) -> Result<T, ApiError> {
+        if !self.is_pairing_enabled() {
+            return Ok(read(self, headers));
+        }
+        // Device reads share the registry lock with credential persistence.
+        let auth = self.clone();
+        let headers = headers.clone();
+        blocking_request(move || Ok(read(&auth, &headers))).await
+    }
+
     fn authorizes(&self, headers: &axum::http::HeaderMap) -> bool {
         match &self.mode {
             ServerAuthMode::Disabled => true,
@@ -3016,13 +3030,17 @@ fn catalog_degraded_reason(distribution: &DistributionContext) -> Option<String>
     openasr_core::read_catalog_degraded_status(home).map(|status| status.reason)
 }
 
+async fn blocking_request<T: Send + 'static, E: From<tokio::task::JoinError> + Send + 'static>(
+    operation: impl FnOnce() -> Result<T, E> + Send + 'static,
+) -> Result<T, E> {
+    tokio::task::spawn_blocking(operation).await?
+}
+
 async fn models(
     State(runtime): State<ServerRuntime>,
     Extension(distribution): Extension<DistributionContext>,
 ) -> Result<Json<ModelsResponse>, ApiError> {
-    tokio::task::spawn_blocking(move || served_models(&runtime, &distribution))
-        .await
-        .map_err(ApiError::BackendJoin)?
+    blocking_request(move || served_models(&runtime, &distribution)).await
 }
 
 fn served_models(
@@ -3083,19 +3101,20 @@ fn bound_pack_display_pull(
 async fn catalog(
     Extension(distribution): Extension<DistributionContext>,
 ) -> Result<Json<openasr_core::ModelCatalog>, ApiError> {
-    let home = distribution.openasr_home()?;
-    let catalog = load_catalog_for_optional_source(distribution.catalog_source(), &home)
-        .map_err(ApiError::Catalog)?;
-    Ok(Json(catalog))
+    blocking_request(move || {
+        let home = distribution.openasr_home()?;
+        load_catalog_for_optional_source(distribution.catalog_source(), &home)
+            .map(Json)
+            .map_err(ApiError::Catalog)
+    })
+    .await
 }
 
 async fn capabilities(
     State(runtime): State<ServerRuntime>,
     Extension(distribution): Extension<DistributionContext>,
 ) -> Result<Json<CapabilitiesResponse>, ApiError> {
-    tokio::task::spawn_blocking(move || served_capabilities(&runtime, &distribution))
-        .await
-        .map_err(ApiError::BackendJoin)?
+    blocking_request(move || served_capabilities(&runtime, &distribution)).await
 }
 
 fn served_capabilities(
@@ -3125,15 +3144,18 @@ fn served_capabilities(
 /// desktop supervising a Vulkan sidecar on Windows) sees the backends inference
 /// actually runs on instead of its own. Pure hardware facts, no secrets; sits
 /// behind the same local auth layer as `/v1/capabilities`.
-async fn devices() -> Json<DevicesResponse> {
-    let runtime = openasr_core::GgmlRuntimeInfo::detect();
-    let devices = openasr_core::compute_devices_from_runtime(&runtime);
-    let default_execution_target = openasr_core::default_execution_target(&devices);
-    Json(DevicesResponse {
-        object: "devices",
-        default_execution_target,
-        devices,
+async fn devices() -> Result<Json<DevicesResponse>, ApiError> {
+    blocking_request(|| {
+        let runtime = openasr_core::GgmlRuntimeInfo::detect();
+        let devices = openasr_core::compute_devices_from_runtime(&runtime);
+        let default_execution_target = openasr_core::default_execution_target(&devices);
+        Ok(Json(DevicesResponse {
+            object: "devices",
+            default_execution_target,
+            devices,
+        }))
     })
+    .await
 }
 
 pub(crate) fn realtime_capabilities_for_runtime(
@@ -3543,6 +3565,12 @@ pub(crate) struct DefaultModelResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional))]
     idle_switch_pending: Option<String>,
+}
+
+impl From<tokio::task::JoinError> for ApiError {
+    fn from(error: tokio::task::JoinError) -> Self {
+        Self::BackendJoin(error)
+    }
 }
 
 #[derive(Debug)]

@@ -52,7 +52,7 @@ use tokio_stream::wrappers::ReceiverStream;
 
 use super::{
     ApiError, DistributionContext, ServerAuth, ServerRuntime,
-    apply_remote_compute_client_request_policy, is_remote_compute_client_request,
+    apply_remote_compute_client_request_policy, blocking_request,
     native_hardware_target_from_execution_target, parse_transcription_multipart,
     realtime_capabilities_for_runtime_and_distribution, record_file_transcription_history,
     transcribe_parsed_file, transcribe_with_runtime,
@@ -138,9 +138,19 @@ pub(crate) async fn websocket(
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Response {
-    let remote_compute_client = is_remote_compute_client_request(&headers, &auth);
+    let (remote_compute_client, pairing_device_id) = match auth
+        .read_pairing(&headers, |auth, headers| {
+            (
+                auth.authorizes_remote_compute_client(headers),
+                auth.pairing_device_id_for_headers(headers),
+            )
+        })
+        .await
+    {
+        Ok(identity) => identity,
+        Err(error) => return error.into_response(),
+    };
     let record_history = !remote_compute_client;
-    let pairing_device_id = auth.pairing_device_id_for_headers(&headers);
     let caller_is_operator = auth.authorizes_pairing_admin(&headers) || !remote_compute_client;
     ws.max_message_size(MAX_WS_MESSAGE_BYTES)
         .max_frame_size(MAX_WS_MESSAGE_BYTES)
@@ -168,12 +178,9 @@ pub(crate) async fn stream_transcription(
     remote_compute_client: bool,
     task_override: Option<openasr_core::TranscriptionTask>,
 ) -> Result<Response, ApiError> {
-    let home = distribution.openasr_home()?;
-    let catalog = if runtime.backend == openasr_core::BackendKind::Mock {
-        super::load_runtime_model_catalog(distribution.catalog_source(), &home)?
-    } else {
-        None
-    };
+    let (home, catalog) =
+        crate::routes::transcription::http_upload_catalog(distribution.clone(), runtime.backend)
+            .await?;
     let mut parsed =
         parse_transcription_multipart(multipart, runtime.backend, catalog.as_ref()).await?;
     if remote_compute_client {
@@ -186,10 +193,10 @@ pub(crate) async fn stream_transcription(
             "The 'stream' form field is not supported. SSE streaming on this server is the OpenASR realtime protocol, enabled with the '?stream=true' query parameter, and does not emit OpenAI transcript.text.* events -- OpenAI SDK stream=True calls cannot parse it. Retry without 'stream' for a complete response, or POST to /v1/audio/transcriptions?stream=true and handle OpenASR realtime events.".to_string(),
         ));
     }
-    parsed.apply_transcription_preferences(
-        remote_compute_client,
-        super::load_transcription_preferences(&home).as_ref(),
-    )?;
+    let preferences =
+        blocking_request(move || Ok::<_, ApiError>(super::load_transcription_preferences(&home)))
+            .await?;
+    parsed.apply_transcription_preferences(remote_compute_client, preferences.as_ref())?;
     if let Some(task) = task_override {
         parsed.request.task = Some(task);
     }
@@ -348,17 +355,22 @@ async fn emit_one_shot_file_stream_events(
                     protocol_event_seq += 1;
                 }
             }
-            if record_history
-                && let Err(error) = record_file_transcription_history(
-                    distribution,
-                    &outcome.history_request,
-                    &history_transcription,
-                    ResponseFormat::Text,
-                )
-            {
-                eprintln!(
-                    "openasr-server: could not record streaming transcription history (continuing): {error}"
-                );
+            if record_history {
+                let distribution = distribution.clone();
+                if let Err(error) = blocking_request(move || {
+                    record_file_transcription_history(
+                        &distribution,
+                        &outcome.history_request,
+                        &history_transcription,
+                        ResponseFormat::Text,
+                    )
+                })
+                .await
+                {
+                    eprintln!(
+                        "openasr-server: could not record streaming transcription history (continuing): {error}"
+                    );
+                }
             }
         }
         Err(error) => {
@@ -1072,7 +1084,7 @@ fn contains_backend_field(value: &serde_json::Value) -> bool {
 
 #[cfg(test)]
 fn should_record_history_for_headers(headers: &HeaderMap, auth: &ServerAuth) -> bool {
-    !is_remote_compute_client_request(headers, auth)
+    !super::is_remote_compute_client_request(headers, auth)
 }
 
 fn write_temp_utterance_wav(utterance: &BufferedUtterance) -> io::Result<tempfile::NamedTempFile> {
