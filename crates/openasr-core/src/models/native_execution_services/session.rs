@@ -482,11 +482,12 @@ impl CpuSessionPermit<'static> {
                 ..
             }
         );
-        let requested = request_inference_threads_override().unwrap_or_else(|| {
-            if !configured_threads
-                && super::super::graph_runtime_config::linux_x86_openmp()
-                && !super::super::graph_runtime_config::has_explicit_thread_override()
-            {
+        let request_threads = request_inference_threads_override();
+        let default_team = !configured_threads
+            && super::super::graph_runtime_config::linux_x86_openmp()
+            && !super::super::graph_runtime_config::has_explicit_thread_override();
+        let requested = request_threads.unwrap_or_else(|| {
+            if default_team {
                 budget
                     .default_team
                     .min(usize::from(crate::MAX_INFERENCE_THREADS))
@@ -500,7 +501,11 @@ impl CpuSessionPermit<'static> {
             }
         });
         if let Some(model) = model {
-            let limit = if matches!(scope, CpuPermitScope::File { .. }) {
+            // Default teams share physical cores; only explicit or graph-owned
+            // widths may use the remaining logical CPUs.
+            let limit = if matches!(scope, CpuPermitScope::File { .. })
+                && (request_threads.is_some() || !default_team)
+            {
                 budget.limit
             } else {
                 budget.default_team
@@ -857,6 +862,32 @@ mod tests {
         budget.preparing.store(1, Ordering::Relaxed);
         let solo = budget.acquire("model", 2, 8, || false).unwrap();
         assert_eq!(solo.threads.get(), 8);
+    }
+
+    #[test]
+    fn default_file_teams_share_physical_cores_but_explicit_widths_use_logical_cpus() {
+        use super::super::super::graph_runtime_config::{
+            has_explicit_thread_override, linux_x86_openmp,
+        };
+        let budget = ProcessCpuThreadBudget::process();
+        let limit = |model| {
+            let config = GgmlCpuGraphConfig::default();
+            let scope = CpuPermitScope::File {
+                cpu_lane: true,
+                configured_threads: false,
+            };
+            CpuSessionPermit::acquire(Some(model), 2, config, config, scope, || false)
+                .unwrap()
+                .limit
+        };
+        let expected = if linux_x86_openmp() && !has_explicit_thread_override() {
+            budget.default_team
+        } else {
+            budget.limit
+        };
+        assert_eq!(limit("default-width"), expected);
+        let _threads = install_request_inference_threads_override(Some(1));
+        assert_eq!(limit("explicit-width"), budget.limit);
     }
 
     #[test]
