@@ -40,8 +40,17 @@ fn attention_and_quantized_kv_boundaries_match_legacy() {
 #[test]
 fn resident_prefill_width_keeps_cpu_chunking() {
     assert_eq!(
-        resident_prefill_width(Backend::Cpu, true, CpuPrefill::Chunked, 65),
+        resident_prefill_width(Backend::Cpu, true, CpuPrefill::DEFAULT_CHUNKED, 65),
         32
+    );
+    assert_eq!(
+        resident_prefill_width(
+            Backend::Cpu,
+            true,
+            CpuPrefill::Chunked(std::num::NonZeroUsize::new(128).unwrap()),
+            200
+        ),
+        128
     );
     assert_eq!(
         resident_prefill_width(Backend::Cpu, true, CpuPrefill::SinglePrompt, 65),

@@ -297,6 +297,11 @@ impl LlmWholeDecoderGraphExecutor {
         self.stateless_prefill_graph(token_major_hidden, token_count, rope_theta)
     }
 
+    pub(crate) fn with_cpu_prefill_width(mut self, width: std::num::NonZeroUsize) -> Self {
+        self.cpu_prefill = CpuPrefill::Chunked(width);
+        self
+    }
+
     pub(super) fn with_single_prompt_prefill(mut self) -> Self {
         self.cpu_prefill = CpuPrefill::SinglePrompt;
         self

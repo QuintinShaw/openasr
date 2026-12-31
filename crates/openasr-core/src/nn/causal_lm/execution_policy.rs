@@ -62,7 +62,7 @@ pub(super) fn resident_prefill_width(
 ) -> usize {
     match (backend, serial_cpu, cpu_prefill) {
         (Backend::Metal, _, _) => 128,
-        (Backend::Cpu, true, CpuPrefill::Chunked) => 32,
+        (Backend::Cpu, true, CpuPrefill::Chunked(width)) => width.get(),
         (Backend::Cpu, true, CpuPrefill::SinglePrompt) => tokens.max(1),
         _ => 256,
     }

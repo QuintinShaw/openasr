@@ -61,7 +61,7 @@ pub(crate) use prompt::{
     build_qwen3_prompt_embeddings_with_audio_positions,
     build_qwen3_prompt_embeddings_with_audio_splice,
 };
-use std::fmt;
+use std::{fmt, num::NonZeroUsize};
 pub(crate) use tail::{
     QwenDecoderTail, QwenDecoderTailLoadError, load_qwen_decoder_tail_from_contract,
 };
@@ -341,8 +341,12 @@ pub(crate) struct LlmWholeDecoderGraphExecutor {
 // Changing those boundaries can change tokens even at the same KV precision.
 #[derive(Debug, Clone, Copy)]
 enum CpuPrefill {
-    Chunked,
+    Chunked(NonZeroUsize),
     SinglePrompt,
+}
+
+impl CpuPrefill {
+    const DEFAULT_CHUNKED: Self = Self::Chunked(NonZeroUsize::new(32).unwrap());
 }
 
 #[derive(Debug, Clone, Copy)]

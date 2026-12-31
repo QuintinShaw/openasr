@@ -868,7 +868,7 @@ impl LlmWholeDecoderGraphExecutor {
         let mut executor = Self {
             reuse: None,
             device_token_embedding,
-            cpu_prefill: CpuPrefill::Chunked,
+            cpu_prefill: CpuPrefill::DEFAULT_CHUNKED,
             loaded,
             runner,
             arena,

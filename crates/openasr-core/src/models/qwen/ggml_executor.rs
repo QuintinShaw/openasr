@@ -1,5 +1,6 @@
 //! Qwen encoder, ChatML prompt, causal decode strategy and text post-processing.
 
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 #[cfg(test)]
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -61,6 +62,19 @@ const QWEN3_EXECUTOR_ID: &str = crate::arch::QWEN3_ASR_EXECUTOR_COMPONENT_ID;
 const QWEN3_STREAMING_EXECUTOR_ID: &str = "qwen3-asr-ggml-snapshot-streaming-executor-v1";
 const QWEN3_RUNTIME_ACTOR_MAX_IDLE_ENTRIES: usize = 4;
 const QWEN3_RUNTIME_ACTOR_MAX_INSTANCES_PER_KEY: usize = 2;
+// Resident CPU prefill chunk widths. Chunk boundaries change reference-rounded
+// KV rows and can change tokens, so each family keeps its own locked width.
+const QWEN3_CPU_PREFILL_WIDTH: usize = 32;
+const RUMBLE_CPU_PREFILL_WIDTH: usize = 128;
+
+fn qwen_cpu_prefill_width(metadata: &Qwen3AsrExecutionMetadata) -> NonZeroUsize {
+    let width = if metadata.audio_start_token_id == crate::models::qwen::rumble::AUDIO_START {
+        RUMBLE_CPU_PREFILL_WIDTH
+    } else {
+        QWEN3_CPU_PREFILL_WIDTH
+    };
+    NonZeroUsize::new(width).expect("qwen prefill width is nonzero")
+}
 use crate::models::model_executor::{ModelExecutor, ModelStages};
 use crate::models::native_execution_services::current_execution_placement;
 use crate::models::native_execution_services::session::{
@@ -190,7 +204,8 @@ impl QwenDecoder {
             |error| Qwen3AsrGgmlExecutorError::RuntimeContractViolation {
                 reason: format!("qwen3-asr whole-decoder graph init failed: {error}"),
             },
-        )?;
+        )?
+        .with_cpu_prefill_width(qwen_cpu_prefill_width(&prepared_runtime.metadata));
         let backend = qwen_runtime_graph_config(resolved_runtime.backend()).backend;
         let logits_head_runtime = prepared_runtime
             .logits_head
@@ -381,7 +396,7 @@ impl Qwen3AsrGgmlExecutor {
                     preference.as_ref(),
                     placement,
                 );
-                let split_rumble = metadata.audio_start_token_id == super::rumble::AUDIO_START
+                let split_rumble = metadata.audio_start_token_id == crate::models::qwen::rumble::AUDIO_START
                     && matches!(backend, GgmlCpuGraphBackend::Cpu | GgmlCpuGraphBackend::Metal);
                 stages.qkv_mode = qwen_qkv_execution_mode(
                     exclusive_gpu || split_rumble || split_cpu,
@@ -486,8 +501,9 @@ impl Qwen3AsrGgmlExecutor {
                     let token_source_for_actor: &dyn crate::models::decode_policy_component_registry::BuiltinSeq2SeqDecodePolicyTokenSource = tokenizer
                         .map(|tokenizer| tokenizer as _)
                         .unwrap_or(&metadata);
-                    let chunk_override = if metadata.audio_start_token_id == super::rumble::AUDIO_START {
-                        (state.whole_decoder.graph_lane().0 != GgmlCpuGraphBackend::Gpu).then_some(128)
+                    let chunk_override = if metadata.audio_start_token_id == crate::models::qwen::rumble::AUDIO_START {
+                        (state.whole_decoder.graph_lane().0 != GgmlCpuGraphBackend::Gpu)
+                            .then_some(RUMBLE_CPU_PREFILL_WIDTH)
                     } else {
                         (split_cpu && qkv_execution_mode == QwenQkvExecutionMode::SplitLoaded).then_some(32)
                     };
@@ -1175,6 +1191,24 @@ mod tests {
             qwen_qkv_execution_mode(false, GgmlNativeGqaCapability::Validated),
             QwenQkvExecutionMode::FusedArena
         );
+    }
+
+    #[test]
+    fn cpu_prefill_width_keeps_rumble_wide_and_qwen_default() {
+        let qwen = parse_qwen3_execution_metadata(&qwen_metadata()).expect("qwen metadata");
+        assert_eq!(qwen_cpu_prefill_width(&qwen).get(), 32);
+
+        let mut rumble_raw = qwen_metadata();
+        rumble_raw.insert(
+            "qwen3-asr.audio_start_token_id".to_string(),
+            crate::models::qwen::rumble::AUDIO_START.to_string(),
+        );
+        let rumble = parse_qwen3_execution_metadata(&rumble_raw).expect("rumble metadata");
+        assert_eq!(
+            rumble.audio_start_token_id,
+            crate::models::qwen::rumble::AUDIO_START
+        );
+        assert_eq!(qwen_cpu_prefill_width(&rumble).get(), 128);
     }
 
     #[test]
