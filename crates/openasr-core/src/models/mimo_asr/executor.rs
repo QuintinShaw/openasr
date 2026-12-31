@@ -813,8 +813,10 @@ impl MimoAsrGgmlExecutor {
             .validate_measured_logical_positions(measured_positions)
             .map_err(|source| MimoAsrExecutorError::DecoderStateCapacity { source })?;
         let mut step_executor = decoder
-            .greedy_steps(prompt_input, kv_capacity, Arc::clone(&control))
-            .map_err(|reason| MimoAsrExecutorError::DecoderFailed { reason })?;
+            .serial_session(prompt_input, kv_capacity, &control)
+            .map_err(|error| MimoAsrExecutorError::DecoderFailed {
+                reason: error.to_string(),
+            })?;
         let config = BuiltinSeq2SeqDecodePolicyConfigInput {
             initial_prompt_tokens: decode_prompt.token_ids.clone(),
             eot_token_id: tokenizer.special.im_end_id,
