@@ -4,10 +4,6 @@ use std::time::Instant;
 use thiserror::Error;
 
 use super::audio_encoder::{Qwen3AsrAudioEncoderError, Qwen3AsrAudioEncoderRuntime};
-use super::batched_decode::{
-    Qwen3AsrServeBatchConfig, Qwen3AsrServeBatchEngineRegistry, Qwen3AsrServeBatchJob,
-    Qwen3AsrServeBatchPromptInput, shutdown_qwen_serve_batch_engines, submit_qwen_serve_batch_job,
-};
 #[cfg(test)]
 use super::decode_budget::QWEN3_DECODE_MIN_GENERATED_TOKENS;
 use super::decode_budget::qwen3_generated_token_budget as qwen3_budget_for_shape;
@@ -37,8 +33,7 @@ use crate::ggml_runtime::{
     RequestBackendPreference, ResolvedFamilyRuntimeInput, env_var_truthy, request_backend_override,
 };
 use crate::models::decode_policy_component_registry::{
-    BuiltinSeq2SeqDecodePolicyConfigInput, build_builtin_seq2seq_decode_policy_config,
-    resolve_builtin_decode_policy,
+    BuiltinSeq2SeqDecodePolicyConfigInput, resolve_builtin_decode_policy,
 };
 use crate::models::incremental_streaming_driver::{
     STREAMING_PARTIAL_TUNING_HEAVY_SEQ2SEQ, build_seq2seq_streaming_session,
@@ -52,14 +47,13 @@ use crate::models::native_execution_services::{
     ExecutionLaneKey, current_execution_lane_key, current_execution_placement,
 };
 use crate::models::prepared_runtime_cache::PreparedRuntimeHandle;
-use crate::models::runtime_cache_coordinator::{PackContentKey, canonical_runtime_cache_path};
+use crate::models::runtime_cache_coordinator::PackContentKey;
 use crate::models::runtime_prepared_registry::{
     BuiltinPreparedRuntime, BuiltinPreparedRuntimeCache, BuiltinPreparedRuntimeRegistryError,
     PreparedRuntimeLookup,
 };
 use crate::models::seq2seq_greedy_decode::{Seq2SeqGreedyDecodeError, Seq2SeqGreedyDecodeResult};
 use crate::models::seq2seq_word_timestamps::seq2seq_word_timestamps_from_generated_tokens;
-use crate::models::serve_batch_env::ServeBatchPolicy;
 use crate::models::system_memory_owner::{SystemMemoryAllocationQuote, SystemMemoryOwner};
 use crate::nn::causal_lm::{
     LlmKvCacheCapacity, LlmKvCacheCapacityError, LlmLogitsHead, LlmLogitsHeadRuntime,
@@ -134,21 +128,10 @@ impl std::fmt::Debug for Qwen3AsrDecoderRuntimeActorState {
 /// All ordinary Qwen native stages live and die on this one owner thread.
 /// GPU-class runners therefore resolve one thread-local raw backend and their
 /// pack-wide weight loads coalesce into one Rc binding. Each decoder command
-/// owns the resident KV exclusively until the entire sequence or batch ends.
-pub(super) struct Qwen3AsrRuntimeOwnerState {
+/// owns the resident KV exclusively until the sequence ends.
+struct Qwen3AsrRuntimeOwnerState {
     audio_encoder: Qwen3AsrAudioEncoderRuntime,
     decoder: Qwen3AsrDecoderRuntimeActorState,
-}
-
-impl Qwen3AsrRuntimeOwnerState {
-    pub(super) fn batch_decoder(
-        &mut self,
-    ) -> (&mut LlmWholeDecoderGraphExecutor, &mut LlmLogitsHeadRuntime) {
-        (
-            &mut self.decoder.whole_decoder,
-            &mut self.decoder.logits_head_runtime,
-        )
-    }
 }
 
 impl std::fmt::Debug for Qwen3AsrRuntimeOwnerState {
@@ -263,35 +246,6 @@ impl Qwen3AsrDecoderActorCheckout {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Qwen3AsrDecodeOwners {
-    Split,
-    Unified,
-    ServeBatch(Qwen3AsrServeBatchConfig),
-}
-
-fn qwen_decode_owners(
-    serve_batch_policy: ServeBatchPolicy,
-    skip_serve_batch: bool,
-    reuse_mode: GgmlDecodeReuseMode,
-    native_gqa: GgmlNativeGqaCapability,
-    unified_eligible: bool,
-) -> Qwen3AsrDecodeOwners {
-    // Batching selects the queue, not the GPU weight owner. Streaming and
-    // activation warmup bypass collection but use the same pinned worker.
-    if let Some(config) = Qwen3AsrServeBatchConfig::from_policy(serve_batch_policy).filter(|_| {
-        !skip_serve_batch
-            && reuse_mode == GgmlDecodeReuseMode::ReusableGraph
-            && native_gqa.is_validated()
-    }) {
-        Qwen3AsrDecodeOwners::ServeBatch(config)
-    } else if unified_eligible {
-        Qwen3AsrDecodeOwners::Unified
-    } else {
-        Qwen3AsrDecodeOwners::Split
-    }
-}
-
 fn qwen_unified_runtime_owner_enabled(
     resolved_runtime: ResolvedFamilyRuntimeInput,
     native_logits_runtime: bool,
@@ -328,7 +282,6 @@ pub(crate) fn qwen_serial_decoder_runtime(
     runtime: ResolvedFamilyRuntimeInput,
     family: &str,
     model_id: Option<&str>,
-    batch: ServeBatchPolicy,
     tensor_types: impl Iterator<Item = i32>,
 ) -> ResolvedFamilyRuntimeInput {
     let eligible = match family {
@@ -341,7 +294,7 @@ pub(crate) fn qwen_serial_decoder_runtime(
         }
         _ => false,
     };
-    if eligible && !batch.enabled() && runtime.native_gqa_capability().is_validated() {
+    if eligible && runtime.native_gqa_capability().is_validated() {
         runtime.for_serial_cpu_resident_kv()
     } else {
         runtime
@@ -485,11 +438,6 @@ enum Qwen3AsrGgmlExecutorError {
         sample_rate_hz: u32,
         channels: u16,
     },
-    /// Carries a transient serve-batch failure (queue full / owner gone / reply
-    /// timeout) through to the `execute` trait boundary so it can become a
-    /// retryable HTTP status instead of a generic 500.
-    #[error("{reason}")]
-    ServeBatchUnavailable { reason: String, retryable: bool },
 }
 
 #[derive(Debug, Clone)]
@@ -499,7 +447,6 @@ pub(crate) struct Qwen3AsrGgmlExecutor {
     decoder_runtimes: Arc<Qwen3AsrDecoderRuntimePool>,
     sessions: Arc<Qwen3AsrRuntimeOwnerPool>,
     gpu_sessions: Arc<SharedSessionPool<Qwen3AsrRuntimeOwnerCacheKey, Qwen3AsrRuntimeOwnerState>>,
-    serve_batch_engines: Qwen3AsrServeBatchEngineRegistry,
 }
 
 impl Default for Qwen3AsrGgmlExecutor {
@@ -526,7 +473,6 @@ impl Default for Qwen3AsrGgmlExecutor {
                     max_committed_requested_bytes,
                 ),
             )),
-            serve_batch_engines: Qwen3AsrServeBatchEngineRegistry::default(),
         }
     }
 }
@@ -737,7 +683,6 @@ impl Qwen3AsrGgmlExecutor {
     fn execute_inner(
         &self,
         request: &GgmlAsrExecutionViewRequest,
-        skip_serve_batch: bool,
     ) -> Result<GgmlAsrExecutionResult, Qwen3AsrGgmlExecutorError> {
         if request.selected_family.adapter_id != QWEN3_ASR_GGML_ADAPTER_ID {
             return Err(Qwen3AsrGgmlExecutorError::AdapterMismatch {
@@ -763,12 +708,7 @@ impl Qwen3AsrGgmlExecutor {
                 qwen_runtime_cache_slot_unavailable,
             )
             .and_then(|prepared_runtime_owner| {
-                self.execute_with_prepared_runtime(
-                    request,
-                    preflight,
-                    &prepared_runtime_owner,
-                    skip_serve_batch,
-                )
+                self.execute_with_prepared_runtime(request, preflight, &prepared_runtime_owner)
             });
         qwen_decode_profile_log_opt("prepared_runtime_and_execute", prepared_runtime_started_at);
         qwen_decode_profile_log_opt("execute_inner_total", profile_started_at);
@@ -780,7 +720,6 @@ impl Qwen3AsrGgmlExecutor {
         request: &GgmlAsrExecutionViewRequest,
         preflight: &GgufRuntimeSourcePreflight,
         prepared_runtime_owner: &PreparedRuntimeHandle<BuiltinPreparedRuntime>,
-        skip_serve_batch: bool,
     ) -> Result<GgmlAsrExecutionResult, Qwen3AsrGgmlExecutorError> {
         let prepared_runtime = prepared_runtime_owner
             .as_ref()
@@ -817,16 +756,13 @@ impl Qwen3AsrGgmlExecutor {
         } else {
             preflight
         };
-        let runtime_source = &preflight.runtime_source;
         // Resolved once by whoever built this request, carried as an
-        // explicit field: every cache key / job field below reads this same
+        // explicit field: every owner below reads this same
         // local instead of each independently re-deriving it from a
         // thread-local override + env.
         let backend_preference = request_backend_override();
         let placement = current_execution_placement();
         let native_gqa = request.resolved_runtime.native_gqa_capability();
-        // Batch collection must not mix distinct runtime paths.
-        let runtime_cache_path = canonical_runtime_cache_path(runtime_source.path());
         let native_logits_runtime = prepared_runtime.logits_head.supports_native_runtime();
         let unified_gpu = qwen_unified_runtime_owner_enabled(
             request.resolved_runtime,
@@ -834,14 +770,7 @@ impl Qwen3AsrGgmlExecutor {
             backend_preference.as_ref(),
             placement,
         );
-        let owners = qwen_decode_owners(
-            request.request_options.serve_batch,
-            skip_serve_batch,
-            request.resolved_runtime.reuse_mode(),
-            native_gqa,
-            cpu_session || unified_gpu,
-        );
-        let unified_runtime_enabled = unified_gpu || owners == Qwen3AsrDecodeOwners::Unified;
+        let unified_runtime_enabled = cpu_session || unified_gpu;
         // Rumble can bind Q/K/V from its decoder's existing pack on CPU and
         // Metal without materializing another full set of projection weights.
         let split_rumble = metadata.audio_start_token_id == super::rumble::AUDIO_START
@@ -948,10 +877,6 @@ impl Qwen3AsrGgmlExecutor {
             vocab_size: metadata.vocab_size,
             max_generated_tokens,
         };
-        let token_source: &dyn crate::models::decode_policy_component_registry::BuiltinSeq2SeqDecodePolicyTokenSource =
-            tokenizer
-                .map(|tokenizer| tokenizer as _)
-                .unwrap_or(&metadata);
         let validate_stacks_started_at = qwen_decode_profile_start();
         self.validate_materialized_block_stacks(
             metadata,
@@ -962,69 +887,6 @@ impl Qwen3AsrGgmlExecutor {
             "validate_materialized_block_stacks",
             validate_stacks_started_at,
         );
-        if let Qwen3AsrDecodeOwners::ServeBatch(serve_batch_config) = owners {
-            let serve_batch_started_at = qwen_decode_profile_start();
-            let decode_policy = resolve_builtin_decode_policy(crate::QWEN3_ASR_DECODE_POLICY_ID)
-                .map_err(|error| Qwen3AsrGgmlExecutorError::GreedyDecodeFailed {
-                    reason: error.to_string(),
-                })?;
-            let seq2seq_decode_config = build_builtin_seq2seq_decode_policy_config(
-                decode_policy,
-                &decode_config,
-                token_source,
-                request.request_options.phrase_bias.as_ref(),
-            )
-            .map_err(|error| Qwen3AsrGgmlExecutorError::GreedyDecodeFailed {
-                reason: error.to_string(),
-            })?;
-            let result = submit_qwen_serve_batch_job(
-                &self.serve_batch_engines,
-                serve_batch_config,
-                Qwen3AsrServeBatchJob {
-                    gpu_owner: match unified_runtime {
-                        Some(Qwen3AsrRuntimeOwnerActor::Gpu(owner)) => Some(owner),
-                        _ => None,
-                    },
-                    runtime_cache_path,
-                    runtime_source_preflight: preflight.clone(),
-                    build_identity:
-                        crate::models::ggml_asr_executor::serve_batch_build_identity_for_request(
-                            &request.request_options,
-                            "qwen",
-                            backend,
-                            runtime_source,
-                        ),
-                    resolved_runtime: request.resolved_runtime,
-                    native_gqa,
-                    metadata,
-                    prepared_assets:
-                        super::batched_decode::Qwen3AsrServeBatchPreparedAssets::Admitted(
-                            Arc::clone(prepared_runtime_owner),
-                        ),
-                    prompt_input: Qwen3AsrServeBatchPromptInput::TokenIds(prompt_token_input),
-                    kv_capacity,
-                    decode_config: seq2seq_decode_config,
-                    text_postprocess_kind: decode_policy.seq2seq_text_postprocess_kind,
-                    word_timestamps: request.request_options.word_timestamps,
-                    audio_duration_seconds: audio_duration_seconds(&request.prepared_audio),
-                    // Owner-thread prefill cannot see this thread's binding;
-                    // carry the same explicit `Arc` so chunk-boundary polls
-                    // observe cancel regardless of which thread runs them.
-                    execution_context: Arc::clone(&request.execution_context),
-                },
-            )
-            .map_err(|error| match error.unavailable_retryable() {
-                Some(retryable) => Qwen3AsrGgmlExecutorError::ServeBatchUnavailable {
-                    reason: error.to_string(),
-                    retryable,
-                },
-                None => Qwen3AsrGgmlExecutorError::GreedyDecodeFailed {
-                    reason: error.to_string(),
-                },
-            });
-            qwen_decode_profile_log_opt("serve_batch_submit", serve_batch_started_at);
-            return result;
-        }
         let whole_decoder_started_at = qwen_decode_profile_start();
         let decoder_actor = match unified_runtime {
             Some(actor) => Qwen3AsrDecoderActorCheckout::Unified(actor),
@@ -1282,7 +1144,6 @@ impl Qwen3AsrGgmlExecutor {
         self.gpu_sessions
             .evict_where(|key| key.content.pack_content_id == pack_content_id);
         self.runtime_cache_by_path.evict_content_id(pack_content_id);
-        shutdown_qwen_serve_batch_engines(&self.serve_batch_engines);
     }
 
     #[cfg(test)]
@@ -1518,46 +1379,20 @@ impl GgmlAsrViewExecutor for Qwen3AsrGgmlExecutor {
         &self,
         request: &GgmlAsrExecutionViewRequest,
     ) -> Result<GgmlAsrExecutionResult, GgmlAsrExecutionError> {
-        // Offline decode: no token observer, batch worker allowed.
-        self.execute_inner(request, false)
-            .map_err(|error| qwen_execute_error_to_ggml(error, request.selected_family.adapter_id))
+        self.execute_inner(request)
+            .map_err(|error| GgmlAsrExecutionError::ExecutorFailed {
+                executor_id: QWEN3_EXECUTOR_ID,
+                adapter_id: request.selected_family.adapter_id,
+                reason: error.to_string(),
+            })
     }
 
     fn unload_idle_state(&self) {
-        shutdown_qwen_serve_batch_engines(&self.serve_batch_engines);
         self.audio_encoder_runtimes.clear();
         self.decoder_runtimes.clear();
         self.sessions.clear();
         self.gpu_sessions.clear();
         self.runtime_cache_by_path.clear();
-    }
-}
-
-impl Qwen3AsrGgmlExecutor {
-    /// Streaming decode bypasses the batch worker so live sessions stay on the
-    /// direct greedy loop. The FINAL transcript remains byte-identical to `execute`.
-    pub(crate) fn execute_streaming(
-        &self,
-        request: &GgmlAsrExecutionViewRequest,
-    ) -> Result<GgmlAsrExecutionResult, GgmlAsrExecutionError> {
-        self.execute_inner(request, true)
-            .map_err(|error| qwen_execute_error_to_ggml(error, request.selected_family.adapter_id))
-    }
-}
-
-fn qwen_execute_error_to_ggml(
-    error: Qwen3AsrGgmlExecutorError,
-    adapter_id: &'static str,
-) -> GgmlAsrExecutionError {
-    match error {
-        Qwen3AsrGgmlExecutorError::ServeBatchUnavailable { reason, retryable } => {
-            GgmlAsrExecutionError::ServeBatchUnavailable { reason, retryable }
-        }
-        error => GgmlAsrExecutionError::ExecutorFailed {
-            executor_id: QWEN3_EXECUTOR_ID,
-            adapter_id,
-            reason: error.to_string(),
-        },
     }
 }
 
@@ -1577,7 +1412,7 @@ impl GgmlAsrStreamingExecutor for Qwen3AsrGgmlExecutor {
             "qwen3-asr",
             request,
             STREAMING_PARTIAL_TUNING_HEAVY_SEQ2SEQ,
-            Qwen3AsrGgmlExecutor::execute_streaming,
+            Qwen3AsrGgmlExecutor::execute_view,
         )
     }
 
@@ -1923,69 +1758,6 @@ mod tests {
     }
 
     #[test]
-    fn qwen_streaming_bypasses_serve_batch_without_splitting_eligible_gpu_owner() {
-        let batch = ServeBatchPolicy {
-            max_native_sessions: 2,
-        };
-        for policy in [ServeBatchPolicy::serial(), batch] {
-            for native_gqa in [
-                GgmlNativeGqaCapability::Validated,
-                GgmlNativeGqaCapability::Unsupported,
-            ] {
-                assert_eq!(
-                    qwen_decode_owners(
-                        policy,
-                        true,
-                        GgmlDecodeReuseMode::ReusableGraph,
-                        native_gqa,
-                        true,
-                    ),
-                    Qwen3AsrDecodeOwners::Unified,
-                );
-            }
-        }
-        assert!(matches!(
-            qwen_decode_owners(
-                batch,
-                false,
-                GgmlDecodeReuseMode::ReusableGraph,
-                GgmlNativeGqaCapability::Validated,
-                true,
-            ),
-            Qwen3AsrDecodeOwners::ServeBatch(_),
-        ));
-    }
-
-    #[test]
-    fn qwen_decode_owners_keep_lane_guards() {
-        let batch = ServeBatchPolicy {
-            max_native_sessions: 2,
-        };
-        for skip_serve_batch in [false, true] {
-            assert_eq!(
-                qwen_decode_owners(
-                    batch,
-                    skip_serve_batch,
-                    GgmlDecodeReuseMode::FreshGraph,
-                    GgmlNativeGqaCapability::Validated,
-                    false,
-                ),
-                Qwen3AsrDecodeOwners::Split,
-            );
-            assert_eq!(
-                qwen_decode_owners(
-                    batch,
-                    skip_serve_batch,
-                    GgmlDecodeReuseMode::ReusableGraph,
-                    GgmlNativeGqaCapability::Unsupported,
-                    false,
-                ),
-                Qwen3AsrDecodeOwners::Split,
-            );
-        }
-    }
-
-    #[test]
     fn qkv_execution_mode_partitions_unified_runtime_cache_identity() {
         let content = PackContentKey::new("sha256:qwen-qkv-mode-fixture");
         let lane = current_execution_lane_key(GgmlCpuGraphBackend::Cpu);
@@ -2115,14 +1887,8 @@ mod tests {
             crate::ggml_runtime::AutoGpuPolicy::AllBackends,
         );
         let small = Some("qwen3-asr-0.6b");
-        let serial = ServeBatchPolicy::serial();
-        let plan = qwen_serial_decoder_runtime(
-            cpu,
-            QWEN3_ASR_GGML_ADAPTER_ID,
-            small,
-            serial,
-            std::iter::empty(),
-        );
+        let plan =
+            qwen_serial_decoder_runtime(cpu, QWEN3_ASR_GGML_ADAPTER_ID, small, std::iter::empty());
         assert_eq!(plan.reuse_mode(), GgmlDecodeReuseMode::ReusableGraph);
         assert!(crate::nn::causal_lm::qwen_llm_uses_resident_kv_graph(plan));
         assert_eq!(plan.output_plan(), GgmlDecodeOutputPlan::FullLogits);
@@ -2134,7 +1900,6 @@ mod tests {
                     cpu,
                     nano,
                     Some("funasr-nano"),
-                    serial,
                     [GGML_TYPE_F32, weight].into_iter()
                 ),
                 plan
@@ -2145,40 +1910,21 @@ mod tests {
                 cpu,
                 nano,
                 Some("funasr-nano"),
-                serial,
                 [GGML_TYPE_Q8_0, GGML_TYPE_Q4_K].into_iter()
             ),
             cpu
         );
-        let batch = ServeBatchPolicy {
-            max_native_sessions: 2,
-        };
-        for (family, policy) in [(nano, batch), ("unrelated", serial)] {
-            assert_eq!(
-                qwen_serial_decoder_runtime(
-                    cpu,
-                    family,
-                    Some("funasr-nano"),
-                    policy,
-                    [GGML_TYPE_F16].into_iter()
-                ),
-                cpu
-            );
-        }
-        for (id, batch) in [
-            (None, serial),
-            (Some("qwen3-forced-aligner-0.6b"), serial),
-            (Some("qwen3-asr-1.7b"), serial),
-            (small, batch),
+        assert_eq!(
+            qwen_serial_decoder_runtime(cpu, "unrelated", small, [GGML_TYPE_F16].into_iter()),
+            cpu
+        );
+        for id in [
+            None,
+            Some("qwen3-forced-aligner-0.6b"),
+            Some("qwen3-asr-1.7b"),
         ] {
             assert_eq!(
-                qwen_serial_decoder_runtime(
-                    cpu,
-                    QWEN3_ASR_GGML_ADAPTER_ID,
-                    id,
-                    batch,
-                    std::iter::empty()
-                ),
+                qwen_serial_decoder_runtime(cpu, QWEN3_ASR_GGML_ADAPTER_ID, id, std::iter::empty()),
                 cpu
             );
         }
@@ -2197,7 +1943,6 @@ mod tests {
             request.resolved_runtime,
             QWEN3_ASR_GGML_ADAPTER_ID,
             Some("qwen3-asr-0.6b"),
-            ServeBatchPolicy::serial(),
             std::iter::empty(),
         );
         plan_qwen_request_decoder_state(&mut request);
@@ -2527,7 +2272,7 @@ mod tests {
 
     #[test]
     #[ignore = "requires one CUDA GPU and OPENASR_QWEN_CUDA_OWNER_PACK (Qwen3-ASR 1.7B FP16)"]
-    fn qwen_cuda_streaming_and_serve_batch_keep_one_weight_copy_under_8_6_gib() {
+    fn qwen_cuda_streaming_and_file_decode_keep_one_weight_copy_under_8_6_gib() {
         use crate::device::execution_memory::{DeviceMemoryBrokerSet, DeviceMemoryPolicy};
         use crate::device::execution_policy::DefaultExecutionPolicyResolver;
         use crate::runtime_receipts::{
@@ -2587,9 +2332,6 @@ mod tests {
         let buffer = receipts
             .owner_descriptor("native-memory-owner", None, Some("context-buffer"), None)
             .unwrap();
-        let queue = receipts
-            .owner_descriptor("serve-batch.qwen.serialized-actor", None, None, None)
-            .unwrap();
         let pack_sized = |descriptor: &RuntimeResourceDescriptor, metric| {
             matches!(metric, RuntimeReceiptMetric::Known(bytes) if bytes >= payload)
                 && descriptor.native.as_ref().is_some_and(|native| {
@@ -2626,11 +2368,14 @@ mod tests {
             .with_punctuation(false)
             .with_prepared_samples(Some(samples));
         let mut first_copy = None;
-        // Stage zero checks the already-finished stream; the serial/batch/serial
-        // requests below force compact -> full logits -> compact on the same owner.
+        // A phrase-biased file switches the same owner from compact to full
+        // logits; the next file can use compact output again.
         for stage in 0..4 {
             if stage != 0 {
-                let batch = (stage == 2).then_some(2);
+                let bias = (stage == 2).then(|| {
+                    crate::PhraseBiasConfig::from_phrases([("unrelated phrase", 1.0)]).unwrap()
+                });
+                let full_logits = bias.is_some();
                 let receipt = NativeExecutionReceiptCollector::new();
                 let context = RequestExecutionContext::uncancellable("Qwen CUDA owner regression")
                     .with_native_execution_receipt(receipt.clone());
@@ -2639,7 +2384,7 @@ mod tests {
                         request
                             .clone()
                             .with_execution_context(Arc::new(context))
-                            .with_serve_batch_max_native_sessions(batch),
+                            .with_phrase_bias(bias),
                     )
                     .unwrap();
                 assert_eq!(result.text, reference.text);
@@ -2652,7 +2397,7 @@ mod tests {
                 );
                 assert_eq!(facts.scheduler_enabled, Some(false));
                 assert_eq!(facts.placement, ExecutionPlacement::FullDevice);
-                let expected = if batch.is_some() {
+                let expected = if full_logits {
                     GgmlDecodeOutputPlan::FullLogits
                 } else {
                     GgmlDecodeOutputPlan::NativeFirstMaxToken
@@ -2683,14 +2428,6 @@ mod tests {
                 *first_copy.get_or_insert(copy),
                 copy,
                 "replaced CUDA pack buffer"
-            );
-            assert_eq!(
-                snapshot
-                    .live_owners
-                    .iter()
-                    .filter(|owner| owner.descriptor.component == queue.component)
-                    .count(),
-                usize::from(stage >= 2)
             );
             assert_eq!(
                 snapshot

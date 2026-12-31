@@ -1423,11 +1423,7 @@ fn serve_batch_publication_requires_candidate_attempt() {
 
 fn migrated_owner_shapes_cannot_reintroduce_unpriced_live_resources() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/models");
-    for relative in [
-        "seq2seq_serve_batch.rs",
-        "qwen/batched_decode.rs",
-        "qwen/forced_aligner_runtime.rs",
-    ] {
+    for relative in ["seq2seq_serve_batch.rs", "qwen/forced_aligner_runtime.rs"] {
         let source = std::fs::read_to_string(root.join(relative))
             .expect("read owner source")
             .replace("\r\n", "\n");

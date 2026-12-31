@@ -4564,9 +4564,10 @@ fn reusable_compact_is_isolated_to_serial_qwen_cuda_and_metal() {
         candidate.placement = ExecutionPlacement::Hybrid;
         assert!(!reusable_compact_for_request(qwen, candidate, &options));
         candidate.placement = ExecutionPlacement::FullDevice;
-        options.serve_batch.max_native_sessions = 2;
+        options.phrase_bias =
+            Some(crate::PhraseBiasConfig::from_phrases([("hello", 1.0)]).unwrap());
         assert!(!reusable_compact_for_request(qwen, candidate, &options));
-        options.serve_batch.max_native_sessions = 1;
+        options.phrase_bias = None;
     }
     let receipt = crate::NativeExecutionReceiptCollector::new();
     receipt.enable_full_graph_trace();

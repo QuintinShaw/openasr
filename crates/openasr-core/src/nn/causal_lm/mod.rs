@@ -6,7 +6,6 @@ mod contract;
 mod execution_policy;
 pub(crate) use execution_policy::LlmSerialPrefill;
 mod kv;
-mod kv_seed;
 mod logits;
 mod plan;
 mod prefill;
@@ -19,7 +18,6 @@ pub(crate) use session::{SerialDecodeOptions, SerialDecodeSession};
 #[cfg(test)]
 pub(crate) use session::{ensure_prefill_chunk_not_canceled, map_graph_error};
 use single_slot::FreshSlotKv;
-pub(crate) use single_slot::SlotId;
 #[cfg(test)]
 pub(crate) mod test_support;
 
@@ -49,9 +47,7 @@ pub(crate) use contract::{
     QwenDecoderContract, QwenDecoderContractGeometry, QwenDecoderTailTensorNames,
     QwenDecoderVariant, QwenFamilyDecoderProfile, QwenFamilyLlmLayerTensorNames,
 };
-pub(crate) use kv::{
-    LlmHostKvCacheOwner, LlmKvCacheCapacity, LlmKvCacheCapacityError, LlmLayerKvCacheState,
-};
+pub(crate) use kv::{LlmKvCacheCapacity, LlmKvCacheCapacityError};
 pub(crate) use logits::{
     DEFAULT_RMS_NORM_EPSILON, LlmLogitsHead, LlmLogitsHeadError, LlmLogitsHeadRuntime,
     load_llm_logits_head_from_reader_with_tensor_names,
@@ -301,7 +297,6 @@ pub(crate) struct LlmWholeStepOutput {
     /// fused lm-head is resident. `None` means the caller must run the separate
     /// logits-head graph.
     pub fused_logits: Option<Vec<f32>>,
-    pub layer_kv: Vec<(Vec<f32>, Vec<f32>)>,
     /// Microseconds spent building the graph (start_graph + appending all layer
     /// ops + KV uploads) vs the single compute/dispatch — for decode profiling.
     pub build_micros: u128,
@@ -396,10 +391,6 @@ impl LlmWholeDecoderGraphExecutor {
             });
         }
         Ok(())
-    }
-
-    pub(crate) fn layer_count(&self) -> usize {
-        self.layers.len()
     }
 
     /// Set the host/resident KV element-type policy for this decoder.

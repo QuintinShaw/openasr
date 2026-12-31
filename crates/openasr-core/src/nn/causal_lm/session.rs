@@ -2,7 +2,7 @@
 
 use super::{
     FreshSlotKv, LlmKvCacheCapacity, LlmLogitsHead, LlmLogitsHeadRuntime, LlmPromptTokenInput,
-    LlmSerialPrefill, LlmWholeDecoderGraphExecutor, SlotId,
+    LlmSerialPrefill, LlmWholeDecoderGraphExecutor,
     build_qwen3_prompt_embeddings_with_audio_positions,
 };
 use crate::api::backend::TranscriptionControl;
@@ -49,7 +49,7 @@ impl<'a> SerialDecodeSession<'a> {
     ) -> Result<Self, Seq2SeqGreedyDecodeError> {
         // Fixed-span graphs retain their own single buffer across requests.
         let fresh_kv = (options.prefill != LlmSerialPrefill::Resident)
-            .then(|| decoder.new_fresh_slot_kv(SlotId::SINGLE, capacity.logical_positions()))
+            .then(|| decoder.new_fresh_slot_kv(capacity.logical_positions()))
             .transpose()
             .map_err(map_graph_error)?;
         Ok(Self {
@@ -119,7 +119,7 @@ impl<'a> SerialDecodeSession<'a> {
             let hidden = &embedded.token_major_values[rows.start * d_model..rows.end * d_model];
             let step = self
                 .decoder
-                .run_fresh_slot(slot, SlotId::SINGLE, rows.start, hidden, false, theta)
+                .run_fresh_slot(slot, rows.start, hidden, false, theta)
                 .map_err(map_graph_error)?;
             if let Some((label, start)) = start {
                 eprintln!(
@@ -155,14 +155,9 @@ impl<'a> SerialDecodeSession<'a> {
         } else {
             let hidden = self.embedding.gather_rows(&[token]).map_err(step_error)?;
             match self.fresh_kv.as_mut() {
-                Some(slot) => self.decoder.run_fresh_slot(
-                    slot,
-                    SlotId::SINGLE,
-                    position,
-                    &hidden,
-                    true,
-                    theta,
-                ),
+                Some(slot) => self
+                    .decoder
+                    .run_fresh_slot(slot, position, &hidden, true, theta),
                 None => self
                     .decoder
                     .run_single_slot_hidden_reused(&hidden, position, theta, span),

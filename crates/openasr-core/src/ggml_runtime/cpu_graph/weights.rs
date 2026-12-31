@@ -1340,34 +1340,6 @@ impl GgmlStaticTensorArena {
         )
     }
 
-    pub(crate) fn set_f16_bits_slice_with_offset(
-        &mut self,
-        tensor: GgmlStaticTensor,
-        offset_elements: usize,
-        values: &[u16],
-        tensor_name: &'static str,
-    ) -> Result<(), GgmlCpuGraphError> {
-        self.ensure_backend_buffer()?;
-        let offset_bytes = offset_elements.checked_mul(F16_WIDTH_BYTES).ok_or(
-            GgmlCpuGraphError::UnsupportedInputs {
-                reason: "tensor byte offset overflow",
-            },
-        )?;
-        let expected = values.len().checked_mul(F16_WIDTH_BYTES).ok_or(
-            GgmlCpuGraphError::UnsupportedInputs {
-                reason: "tensor byte width overflow",
-            },
-        )?;
-        self.write_tensor_bytes_checked(
-            tensor,
-            values.as_ptr().cast::<c_void>(),
-            offset_bytes,
-            expected,
-            tensor_name,
-            true,
-        )
-    }
-
     pub(crate) fn set_bytes_slice_with_offset(
         &mut self,
         tensor: GgmlStaticTensor,

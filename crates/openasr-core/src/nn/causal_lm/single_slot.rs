@@ -1,69 +1,23 @@
 //! Request-local KV for a Qwen-shaped fresh graph. The graph owns weights and
 //! temporary tensors; the slot owns the one authoritative backend KV buffer.
-#[cfg(test)]
-use super::QwenReusableDecodeInputKind;
 use super::{
     LlmWholeDecoderGraphExecutor, LlmWholeStepOutput, qwen_llm_layer_weights, qwen_llm_stack_config,
 };
 use crate::ggml_runtime::{GgmlCpuGraphError, GgmlRopeExtParams};
-#[cfg(test)]
-use crate::nn::decoder::LlmReusableDecodeGraph;
 use crate::nn::decoder::{
     LlmDecoderStackInputs, LlmKvCacheSpec, LlmResidentKvArena,
     allocate_zeroed_llm_resident_kv_arena, compose_llm_decoder_layer_stack, last_token_hidden_view,
 };
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct SlotId(pub(crate) u32);
-
-impl SlotId {
-    pub(crate) const SINGLE: Self = Self(0);
-}
-
 pub(crate) struct FreshSlotKv {
-    id: SlotId,
     spec: LlmKvCacheSpec,
     limit: usize,
     written: usize,
-    state: Option<SlotGraph>,
-}
-
-enum SlotGraph {
-    Fresh(Box<LlmResidentKvArena>),
-    #[cfg(test)]
-    Reusable(Box<LlmReusableDecodeGraph>),
-}
-
-impl SlotGraph {
-    fn into_fresh(self) -> Box<LlmResidentKvArena> {
-        #[cfg(not(test))]
-        let Self::Fresh(arena) = self;
-        #[cfg(test)]
-        let arena = match self {
-            Self::Fresh(arena) => arena,
-            Self::Reusable(graph) => Box::new(graph.into_resident_kv_arena()),
-        };
-        arena
-    }
-}
-
-impl FreshSlotKv {
-    #[cfg(test)]
-    pub(crate) fn backend_bytes(&mut self) -> Option<u64> {
-        let arena = match self.state.as_mut()? {
-            SlotGraph::Fresh(arena) => arena.as_mut(),
-            SlotGraph::Reusable(graph) => graph.resident_kv_arena_mut(),
-        };
-        arena.arena.backend_buffer_capacity_bytes()
-    }
+    state: Option<LlmResidentKvArena>,
 }
 
 impl LlmWholeDecoderGraphExecutor {
-    pub(crate) fn new_fresh_slot_kv(
-        &self,
-        id: SlotId,
-        limit: usize,
-    ) -> Result<FreshSlotKv, GgmlCpuGraphError> {
+    pub(crate) fn new_fresh_slot_kv(&self, limit: usize) -> Result<FreshSlotKv, GgmlCpuGraphError> {
         // Preserve the old fresh route's attention input precision. On the
         // ordinary CPU lane it is Q8, not a function of the pack's weight tier.
         let spec = LlmKvCacheSpec {
@@ -82,18 +36,16 @@ impl LlmWholeDecoderGraphExecutor {
             spec,
         )?;
         Ok(FreshSlotKv {
-            id,
             spec,
             limit,
             written: 0,
-            state: Some(SlotGraph::Fresh(Box::new(arena))),
+            state: Some(arena),
         })
     }
 
     pub(crate) fn run_fresh_slot(
         &mut self,
         slot: &mut FreshSlotKv,
-        id: SlotId,
         start: usize,
         hidden: &[f32],
         project_logits: bool,
@@ -101,12 +53,9 @@ impl LlmWholeDecoderGraphExecutor {
     ) -> Result<LlmWholeStepOutput, GgmlCpuGraphError> {
         let dims = self.dims;
         let invalid = || GgmlCpuGraphError::UnsupportedInputs {
-            reason: "fresh KV append must match the slot and its written prefix",
+            reason: "fresh KV append must match its written prefix",
         };
-        if slot.id != id
-            || start != slot.written
-            || !hidden.len().is_multiple_of(dims.d_model)
-            || hidden.is_empty()
+        if start != slot.written || !hidden.len().is_multiple_of(dims.d_model) || hidden.is_empty()
         {
             return Err(invalid());
         }
@@ -126,8 +75,7 @@ impl LlmWholeDecoderGraphExecutor {
         let mut arena = slot
             .state
             .take()
-            .ok_or(GgmlCpuGraphError::GraphSessionPoisoned)?
-            .into_fresh();
+            .ok_or(GgmlCpuGraphError::GraphSessionPoisoned)?;
         let reference = arena.needs_reference_q8();
         let head = self.fused_logits_head.as_ref().filter(|_| project_logits);
         let mut graph = self.runner.start_graph();
@@ -205,7 +153,7 @@ impl LlmWholeDecoderGraphExecutor {
         drop(graph);
         self.last_fused_compute_evidence = head.and(evidence);
         slot.written = end;
-        slot.state = Some(SlotGraph::Fresh(arena));
+        slot.state = Some(arena);
         let (hidden, fused_logits) = if head.is_some() {
             (Vec::new(), Some(values))
         } else {
@@ -214,55 +162,8 @@ impl LlmWholeDecoderGraphExecutor {
         Ok(LlmWholeStepOutput {
             hidden,
             fused_logits,
-            layer_kv: Vec::new(),
             build_micros: 0,
             compute_micros: 0,
         })
-    }
-
-    /// Bind the existing prefix to the fixed-shape decode graph. The slot owns
-    /// the graph (and therefore the arena) between steps, not the weight actor.
-    #[cfg(test)]
-    pub(crate) fn run_reusable_slot_step(
-        &mut self,
-        slot: &mut FreshSlotKv,
-        id: SlotId,
-        position: usize,
-        hidden: &[f32],
-        rope_theta: f32,
-    ) -> Result<LlmWholeStepOutput, GgmlCpuGraphError> {
-        if id != slot.id
-            || position != slot.written
-            || position >= slot.limit
-            || hidden.len() != self.dims.d_model
-            || slot.spec.resident != self.kv_cache_spec.resident
-            || self.reuse.is_some()
-        {
-            return Err(GgmlCpuGraphError::UnsupportedInputs {
-                reason: "reusable graph cannot bind this single-slot prefix",
-            });
-        }
-        let state = slot
-            .state
-            .take()
-            .ok_or(GgmlCpuGraphError::GraphSessionPoisoned)?;
-        match state {
-            SlotGraph::Fresh(arena) => self.install_reused_graph(
-                1,
-                slot.limit,
-                GgmlRopeExtParams::qwen_neox(self.dims.head_dim, slot.limit, rope_theta)?,
-                QwenReusableDecodeInputKind::Hidden,
-                *arena,
-            )?,
-            SlotGraph::Reusable(graph) => self.reuse = Some(*graph),
-        }
-        let result = self.run_step_reused_batched(hidden, &[position], rope_theta, slot.limit);
-        let graph = self.reuse.take();
-        let output = result?;
-        slot.state = Some(SlotGraph::Reusable(Box::new(
-            graph.ok_or(GgmlCpuGraphError::GraphSessionPoisoned)?,
-        )));
-        slot.written += 1;
-        Ok(output)
     }
 }

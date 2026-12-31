@@ -1,6 +1,6 @@
 use super::{
-    CpuPrefill, LlmDecodeDims, LlmLayerKvCacheState, LlmWholeDecoderGraphExecutor,
-    LlmWholeStepOutput, QwenReusableDecodeInputKind, qwen_llm_layer_weights, qwen_llm_stack_config,
+    CpuPrefill, LlmWholeDecoderGraphExecutor, LlmWholeStepOutput, QwenReusableDecodeInputKind,
+    qwen_llm_layer_weights, qwen_llm_stack_config,
 };
 use crate::ggml_runtime::{
     GgmlCpuGraphBackend, GgmlCpuGraphError, GgmlCpuTensor, GgmlKvElementType, GgmlRopeExtParams,
@@ -171,9 +171,8 @@ impl LlmWholeDecoderGraphExecutor {
     }
 
     /// Materialize canonical token rows and sparse audio replacements on the
-    /// selected GPU without touching the host token table. This compatibility
-    /// bridge is used by the multi-request serve-batch prefill and stateless
-    /// consumers that still accept a hidden-row buffer; their transformer
+    /// selected GPU without touching the host token table. Stateless consumers
+    /// still accept a hidden-row buffer; their transformer
     /// compute remains unchanged while the embedding lookup itself is no
     /// longer Rust/CPU model math.
     pub(crate) fn materialize_token_prompt_on_device(
@@ -285,27 +284,6 @@ impl LlmWholeDecoderGraphExecutor {
         graph.compute_output_f32(output, output_len).map(Some)
     }
 
-    /// Run an entire prompt prefix as one causal multi-query LLM graph. This is
-    /// the prefill counterpart to `run_step`: K/V for all prompt rows are written
-    /// by one `set_rows` call per layer, guarded by a `[kv, query, 1, 1]` causal
-    /// mask, then returned to the caller for the host cache that seeds the
-    /// resident batched decode graph.
-    pub(crate) fn run_prefill(
-        &mut self,
-        token_major_hidden: &[f32],
-        token_count: usize,
-        rope_theta: f32,
-    ) -> Result<LlmWholeStepOutput, GgmlCpuGraphError> {
-        self.run_prefill_with_history(
-            token_major_hidden,
-            token_count,
-            0,
-            token_count,
-            &[],
-            rope_theta,
-        )
-    }
-
     /// Run a complete prompt as one causal forward pass without materializing
     /// the per-layer K/V tensors for a later autoregressive decode.
     ///
@@ -320,57 +298,7 @@ impl LlmWholeDecoderGraphExecutor {
         token_count: usize,
         rope_theta: f32,
     ) -> Result<LlmWholeStepOutput, GgmlCpuGraphError> {
-        self.run_prefill_with_batched_history(
-            token_major_hidden,
-            token_count,
-            1,
-            0,
-            token_count,
-            &[&[]],
-            rope_theta,
-            false,
-        )
-    }
-
-    pub(crate) fn run_prefill_chunk(
-        &mut self,
-        token_major_hidden: &[f32],
-        token_count: usize,
-        position_offset: usize,
-        total_token_count: usize,
-        layer_caches: &[LlmLayerKvCacheState],
-        rope_theta: f32,
-    ) -> Result<LlmWholeStepOutput, GgmlCpuGraphError> {
-        self.run_prefill_with_history(
-            token_major_hidden,
-            token_count,
-            position_offset,
-            total_token_count,
-            layer_caches,
-            rope_theta,
-        )
-    }
-
-    pub(crate) fn run_prefill_batched_chunk(
-        &mut self,
-        sequence_major_hidden: &[f32],
-        token_count: usize,
-        n_seq: usize,
-        position_offset: usize,
-        total_token_count: usize,
-        layer_caches_by_sequence: &[&[LlmLayerKvCacheState]],
-        rope_theta: f32,
-    ) -> Result<LlmWholeStepOutput, GgmlCpuGraphError> {
-        self.run_prefill_with_batched_history(
-            sequence_major_hidden,
-            token_count,
-            n_seq,
-            position_offset,
-            total_token_count,
-            layer_caches_by_sequence,
-            rope_theta,
-            true,
-        )
+        self.stateless_prefill_graph(token_major_hidden, token_count, rope_theta)
     }
 
     pub(super) fn sequence_major_prefill_chunk(
@@ -594,21 +522,13 @@ impl LlmWholeDecoderGraphExecutor {
         n_seq: usize,
         position_offset: usize,
         kv_span: usize,
-        host_history: Option<&[&[LlmLayerKvCacheState]]>,
         hidden_len: Option<usize>,
     ) -> Result<(usize, usize), GgmlCpuGraphError> {
         self.require_native_gqa_for_multi_sequence(n_seq)?;
         macro_rules! invalid {
             ($detail:literal) => {
-                invalid!($detail, $detail)
-            };
-            ($host:literal, $resident:literal) => {
                 GgmlCpuGraphError::UnsupportedInputs {
-                    reason: if host_history.is_some() {
-                        concat!("whole-decoder prefill ", $host)
-                    } else {
-                        concat!("whole-decoder resident prefill ", $resident)
-                    },
+                    reason: concat!("whole-decoder prefill ", $detail),
                 }
             };
         }
@@ -620,27 +540,9 @@ impl LlmWholeDecoderGraphExecutor {
         }
         let chunk_end = position_offset
             .checked_add(token_count)
-            .ok_or(invalid!("token span overflow", "position span overflow"))?;
+            .ok_or(invalid!("position span overflow"))?;
         if kv_span < chunk_end {
-            return Err(invalid!(
-                "total span smaller than query span",
-                "max-position span is too small"
-            ));
-        }
-        if let Some(history) = host_history.filter(|_| position_offset > 0) {
-            if history.len() != n_seq {
-                return Err(GgmlCpuGraphError::UnsupportedInputs {
-                    reason: "whole-decoder prefill history sequence count mismatch",
-                });
-            }
-            if history
-                .iter()
-                .any(|layers| layers.len() != self.layers.len())
-            {
-                return Err(GgmlCpuGraphError::UnsupportedInputs {
-                    reason: "whole-decoder prefill history layer/cache count mismatch",
-                });
-            }
+            return Err(invalid!("max-position span is too small"));
         }
         let output_tokens = token_count
             .checked_mul(n_seq)
@@ -746,7 +648,6 @@ impl LlmWholeDecoderGraphExecutor {
             n_seq,
             position_offset,
             max_positions,
-            None,
             hidden_len,
         )?;
         // Prefill writes the arena through its own graph. Prepare the decode
@@ -808,14 +709,15 @@ impl LlmWholeDecoderGraphExecutor {
         {
             self.reuse = None;
         }
-        let reseed = position_offset == 0 && self.reuse.is_some() && n_seq == 1;
+        let reset = position_offset == 0 && self.reuse.is_some() && n_seq == 1;
         if !self.reused_graph_matches_input(n_seq, max_positions, input_kind) {
-            self.rebuild_reused_batched_graph(n_seq, max_positions, rope_theta, None, input_kind)?;
+            self.rebuild_reused_batched_graph(n_seq, max_positions, rope_theta, input_kind)?;
         }
-        if reseed {
+        if reset {
             // A shorter follow-up request must not inherit even masked values
             // (e.g. non-finite V rows) from a previous or canceled prompt.
-            if let Err(error) = self.zero_reused_batched_slot(0, max_positions) {
+            let reuse = self.reuse.as_mut().expect("reuse graph built above");
+            if let Err(error) = reuse.resident_kv_arena_mut().clear_sequence() {
                 self.reuse = None;
                 return Err(error);
             }
@@ -1020,7 +922,6 @@ impl LlmWholeDecoderGraphExecutor {
             Ok(LlmWholeStepOutput {
                 hidden: hidden_out,
                 fused_logits: None,
-                layer_kv: Vec::new(),
                 build_micros,
                 compute_micros,
             })
@@ -1039,70 +940,28 @@ impl LlmWholeDecoderGraphExecutor {
         }
     }
 
-    fn run_prefill_with_history(
+    fn stateless_prefill_graph(
         &mut self,
-        token_major_hidden: &[f32],
+        hidden: &[f32],
         token_count: usize,
-        position_offset: usize,
-        total_token_count: usize,
-        layer_caches: &[LlmLayerKvCacheState],
         rope_theta: f32,
-    ) -> Result<LlmWholeStepOutput, GgmlCpuGraphError> {
-        let layer_caches_by_sequence = [layer_caches];
-        self.run_prefill_with_batched_history(
-            token_major_hidden,
-            token_count,
-            1,
-            position_offset,
-            total_token_count,
-            &layer_caches_by_sequence,
-            rope_theta,
-            true,
-        )
-    }
-
-    fn run_prefill_with_batched_history(
-        &mut self,
-        sequence_major_hidden: &[f32],
-        token_count: usize,
-        n_seq: usize,
-        position_offset: usize,
-        total_token_count: usize,
-        layer_caches_by_sequence: &[&[LlmLayerKvCacheState]],
-        rope_theta: f32,
-        materialize_layer_kv: bool,
     ) -> Result<LlmWholeStepOutput, GgmlCpuGraphError> {
         let dims = self.dims;
-        let kv_cache_spec = self.kv_cache_spec;
-        let (output_tokens, expected_hidden) = self.validate_prefill_inputs(
-            token_count,
-            n_seq,
-            position_offset,
-            total_token_count,
-            Some(layer_caches_by_sequence),
-            Some(sequence_major_hidden.len()),
-        )?;
-        let (positions, mask_rows) =
-            Self::prefill_positions(token_count, n_seq, position_offset, false)?;
-        let rope = GgmlRopeExtParams::qwen_neox(dims.head_dim, total_token_count, rope_theta)?;
-        let use_flash_attention =
-            self.llm_prefill_uses_flash_attention(token_count, total_token_count);
-        let build_started_at = std::time::Instant::now();
-        let plan_before_upload = !materialize_layer_kv
-            || (!self.runner.uses_scheduler()
-                && self.runner.backend_kind() == GgmlCpuGraphBackend::Metal);
+        let (_, expected_hidden) =
+            self.validate_prefill_inputs(token_count, 1, 0, token_count, Some(hidden.len()))?;
+        let (positions, mask_rows) = Self::prefill_positions(token_count, 1, 0, false)?;
+        let rope = GgmlRopeExtParams::qwen_neox(dims.head_dim, token_count, rope_theta)?;
+        let use_flash = self.llm_prefill_uses_flash_attention(token_count, token_count);
         let mut graph = self.runner.start_graph();
-        let hidden_tensor =
-            graph.new_tensor_2d_f32(dims.d_model, output_tokens, "qwen_llm_prefill_hidden")?;
-        let shape = [token_count, n_seq, total_token_count];
+        let input =
+            graph.new_tensor_2d_f32(dims.d_model, token_count, "qwen_llm_prefill_hidden")?;
+        let shape = [token_count, 1, token_count];
         let position_inputs =
             Self::prefill_position_inputs(&mut graph, shape, Self::HOST_PREFILL_NAMES)?;
-        let [row_indices_tensor, positions_tensor, attention_mask] = position_inputs;
-        graph.set_input(hidden_tensor)?;
-        graph.set_input(row_indices_tensor)?;
-        graph.set_input(positions_tensor)?;
-        graph.set_input(attention_mask)?;
-
+        let [row_indices, rope_positions, attention_mask] = position_inputs;
+        for tensor in [input, row_indices, rope_positions, attention_mask] {
+            graph.set_input(tensor)?;
+        }
         let stack = compose_llm_decoder_layer_stack(
             &mut graph,
             self.layers.len(),
@@ -1112,68 +971,34 @@ impl LlmWholeDecoderGraphExecutor {
                 self.use_native_gqa,
                 self.rms_norm_epsilon,
                 token_count,
-                n_seq,
-                use_flash_attention,
+                1,
+                use_flash,
                 self.flash_attention_precision,
-                kv_cache_spec,
-                materialize_layer_kv,
+                self.kv_cache_spec,
+                false,
             ),
             LlmDecoderStackInputs {
-                state: hidden_tensor,
-                row_indices: row_indices_tensor,
-                positions: positions_tensor,
+                state: input,
+                row_indices,
+                positions: rope_positions,
                 attention_mask: Some(attention_mask),
-                kv_span: total_token_count,
+                kv_span: token_count,
                 key_history_name: "qwen_llm_prefill_key_history",
                 value_history_name: "qwen_llm_prefill_value_history",
             },
             None,
-            |layer_index| qwen_llm_layer_weights(&self.layers[layer_index], &self.arena),
-            |_step, source| source,
+            |i| qwen_llm_layer_weights(&self.layers[i], &self.arena),
+            |_, source| source,
         )?;
-        let state = stack.state;
-        let kv_inputs = stack.kv_inputs;
-        let kv_outputs = stack.kv_outputs;
-        graph.set_output(state)?;
-
-        let mut requested: Vec<(GgmlCpuTensor, usize)> =
-            Vec::with_capacity(1 + usize::from(materialize_layer_kv) * 2 * self.layers.len());
-        requested.push((state, expected_hidden));
-        let layer_kv_width = dims.k_width.checked_mul(output_tokens).ok_or(
-            GgmlCpuGraphError::UnsupportedInputs {
-                reason: "whole-decoder prefill KV output width overflow",
-            },
-        )?;
-        if materialize_layer_kv {
-            for (k, v) in &kv_outputs {
-                requested.push((*k, layer_kv_width));
-                requested.push((*v, layer_kv_width));
-            }
-        }
-        let requested_tensors = requested
-            .iter()
-            .map(|(tensor, _)| *tensor)
-            .collect::<Vec<_>>();
-        // A first upload without a plan reserves every temporary in the
-        // declaration. Direct Metal can reuse this storage because
-        // all history inputs and materialized K/V outputs are pinned above.
-        // Stateful scheduler paths must upload first to keep fixed-span
-        // history alive through the prefill/decode boundary.
-        if plan_before_upload {
-            graph.prepare_one_shot_outputs_for_upload(&requested_tensors)?;
-        }
+        graph.set_output(stack.state)?;
+        graph.prepare_one_shot_outputs_for_upload(&[stack.state])?;
         if env_var_truthy(QWEN3_LLM_PREFILL_ALLOCATION_PROFILE_ENV) {
             eprintln!(
-                "openasr-qwen-prefill-allocation token_count={token_count} materialize_layer_kv={materialize_layer_kv} direct_graph_bytes={:?}",
+                "openasr-qwen-prefill-allocation token_count={token_count} materialize_layer_kv=false direct_graph_bytes={:?}",
                 graph.prepared_direct_graph_allocation_bytes()
             );
         }
-
-        graph.set_f32_slice(
-            hidden_tensor,
-            sequence_major_hidden,
-            "qwen_llm_prefill_hidden",
-        )?;
+        graph.set_f32_slice(input, hidden, "qwen_llm_prefill_hidden")?;
         Self::upload_prefill_positions(
             &mut graph,
             position_inputs,
@@ -1182,249 +1007,44 @@ impl LlmWholeDecoderGraphExecutor {
             &mask_rows,
             shape,
         )?;
-        // The first prefill has no host KV prefix. F32 history tensors get an
-        // explicit zero-filled staging vector in `qwen_prefill_history_inputs_for_layer`.
-        // Q8_0 must do the same rather than requiring a cache that only exists
-        // after the prefill output has been written. A zero q8_0 block (scale
-        // and quantized payload both zero) is the exact empty-history value.
-        let q8_empty_history = if matches!(kv_cache_spec.host, GgmlKvElementType::Q8_0)
-            && position_offset == 0
-        {
-            let row_nbytes = GgmlKvElementType::Q8_0
-                .row_nbytes(dims.head_dim)
-                .map_err(|_| GgmlCpuGraphError::UnsupportedInputs {
-                    reason: "q8_0 host prefill empty history row size invalid",
-                })?;
-            let history_nbytes = row_nbytes
-                .checked_mul(dims.kv_heads)
-                .and_then(|bytes| bytes.checked_mul(total_token_count))
-                .and_then(|bytes| bytes.checked_mul(n_seq))
-                .ok_or(GgmlCpuGraphError::UnsupportedInputs {
-                    reason: "q8_0 host prefill empty history size overflow",
-                })?;
-            Some(vec![0_u8; history_nbytes])
-        } else {
-            None
+        // This graph starts with no history and publishes only hidden states.
+        // Its temporary KV tensors are not a decoder cache or a seed.
+        let slots = dims.kv_heads.checked_mul(token_count);
+        let invalid = || GgmlCpuGraphError::UnsupportedInputs {
+            reason: "stateless prefill history size overflow",
         };
-        for (layer_index, (key_history, value_history)) in kv_inputs.into_iter().enumerate() {
-            match kv_cache_spec.host {
-                GgmlKvElementType::F32 => {
-                    let (key_values, value_values) = qwen_prefill_history_inputs_for_layer(
-                        dims,
-                        total_token_count,
-                        n_seq,
-                        layer_index,
-                        position_offset,
-                        layer_caches_by_sequence,
-                    )?;
-                    graph.set_f32_slice(
-                        key_history,
-                        &key_values,
-                        "qwen_llm_prefill_key_history",
-                    )?;
-                    graph.set_f32_slice(
-                        value_history,
-                        &value_values,
-                        "qwen_llm_prefill_value_history",
-                    )?;
-                }
-                GgmlKvElementType::Q8_0 => {
-                    // Host q8_0 stores packed rows; upload them directly into the
-                    // matching q8_0 history tensors without a full f32 staging buffer.
-                    if n_seq != 1 || layer_caches_by_sequence.len() != 1 {
-                        return Err(GgmlCpuGraphError::UnsupportedInputs {
-                            reason: "q8_0 host prefill history upload currently supports n_seq=1",
-                        });
-                    }
-                    if position_offset == 0 {
-                        let empty_history = q8_empty_history.as_deref().ok_or(
-                            GgmlCpuGraphError::UnsupportedInputs {
-                                reason: "q8_0 host prefill empty history was not initialized",
-                            },
-                        )?;
-                        graph.set_bytes_slice(
-                            key_history,
-                            empty_history,
-                            "qwen_llm_prefill_key_history",
-                        )?;
-                        graph.set_bytes_slice(
-                            value_history,
-                            empty_history,
-                            "qwen_llm_prefill_value_history",
-                        )?;
-                    } else {
-                        let cache = layer_caches_by_sequence[0].get(layer_index).ok_or(
-                            GgmlCpuGraphError::UnsupportedInputs {
-                                reason: "q8_0 host prefill history layer/cache count mismatch",
-                            },
-                        )?;
-                        cache.upload_history_prefix_to_fixed_span_graph(
-                            &mut graph,
-                            key_history,
-                            value_history,
-                            position_offset,
-                            total_token_count,
-                            "qwen_llm_prefill_key_history",
-                            "qwen_llm_prefill_value_history",
-                        )?;
-                    }
-                }
-                GgmlKvElementType::F16 => {
-                    return Err(GgmlCpuGraphError::UnsupportedInputs {
-                        reason: "host prefill history upload rejects f16 storage",
-                    });
+        let slots = slots.ok_or_else(invalid)?;
+        match self.kv_cache_spec.host {
+            GgmlKvElementType::F32 => {
+                let zeros = vec![0.0; dims.head_dim.checked_mul(slots).ok_or_else(invalid)?];
+                for (k, v) in stack.kv_inputs {
+                    graph.set_f32_slice(k, &zeros, "qwen_llm_prefill_key_history")?;
+                    graph.set_f32_slice(v, &zeros, "qwen_llm_prefill_value_history")?;
                 }
             }
-        }
-
-        let build_micros = build_started_at.elapsed().as_micros();
-        let compute_started_at = std::time::Instant::now();
-        let mut outputs = graph.compute_outputs_f32(&requested)?;
-        let compute_micros = compute_started_at.elapsed().as_micros();
-        let hidden_out = outputs.remove(0);
-        let mut layer_kv = Vec::with_capacity(if materialize_layer_kv {
-            self.layers.len()
-        } else {
-            0
-        });
-        if materialize_layer_kv {
-            for _ in 0..self.layers.len() {
-                let k = outputs.remove(0);
-                let v = outputs.remove(0);
-                layer_kv.push((k, v));
+            GgmlKvElementType::Q8_0 => {
+                let row = GgmlKvElementType::Q8_0
+                    .row_nbytes(dims.head_dim)
+                    .map_err(|_| invalid())?;
+                let zeros = vec![0_u8; row.checked_mul(slots).ok_or_else(invalid)?];
+                for (k, v) in stack.kv_inputs {
+                    graph.set_bytes_slice(k, &zeros, "qwen_llm_prefill_key_history")?;
+                    graph.set_bytes_slice(v, &zeros, "qwen_llm_prefill_value_history")?;
+                }
+            }
+            GgmlKvElementType::F16 => {
+                return Err(GgmlCpuGraphError::UnsupportedInputs {
+                    reason: "stateless prefill history rejects f16 storage",
+                });
             }
         }
         Ok(LlmWholeStepOutput {
-            hidden: hidden_out,
+            hidden: graph.compute_output_f32(stack.state, expected_hidden)?,
             fused_logits: None,
-            layer_kv,
-            build_micros,
-            compute_micros,
+            build_micros: 0,
+            compute_micros: 0,
         })
     }
-}
-
-fn qwen_prefill_history_inputs_for_layer(
-    dims: LlmDecodeDims,
-    kv_span: usize,
-    n_seq: usize,
-    layer_index: usize,
-    prefix_tokens: usize,
-    layer_caches_by_sequence: &[&[LlmLayerKvCacheState]],
-) -> Result<(Vec<f32>, Vec<f32>), GgmlCpuGraphError> {
-    let plane_elems =
-        dims.k_width
-            .checked_mul(kv_span)
-            .ok_or(GgmlCpuGraphError::UnsupportedInputs {
-                reason: "whole-decoder prefill history plane size overflow",
-            })?;
-    let total_elems =
-        plane_elems
-            .checked_mul(n_seq)
-            .ok_or(GgmlCpuGraphError::UnsupportedInputs {
-                reason: "whole-decoder prefill history tensor size overflow",
-            })?;
-    let mut key_values = vec![0.0_f32; total_elems];
-    let mut value_values = vec![0.0_f32; total_elems];
-    if prefix_tokens == 0 {
-        return Ok((key_values, value_values));
-    }
-    if layer_caches_by_sequence.len() != n_seq {
-        return Err(GgmlCpuGraphError::UnsupportedInputs {
-            reason: "whole-decoder prefill history sequence count mismatch",
-        });
-    }
-    let prefix_per_head =
-        prefix_tokens
-            .checked_mul(dims.head_dim)
-            .ok_or(GgmlCpuGraphError::UnsupportedInputs {
-                reason: "whole-decoder prefill history prefix size overflow",
-            })?;
-    let target_head_stride =
-        kv_span
-            .checked_mul(dims.head_dim)
-            .ok_or(GgmlCpuGraphError::UnsupportedInputs {
-                reason: "whole-decoder prefill history stride overflow",
-            })?;
-    for (sequence_index, sequence_layers) in layer_caches_by_sequence.iter().enumerate() {
-        let cache =
-            sequence_layers
-                .get(layer_index)
-                .ok_or(GgmlCpuGraphError::UnsupportedInputs {
-                    reason: "whole-decoder prefill history layer/cache count mismatch",
-                })?;
-        if !matches!(cache.element_type(), GgmlKvElementType::F32) {
-            return Err(GgmlCpuGraphError::UnsupportedInputs {
-                reason: "whole-decoder f32 prefill history helper requires host f32 KV",
-            });
-        }
-        let history =
-            cache
-                .full_history_storage()
-                .map_err(|_| GgmlCpuGraphError::UnsupportedInputs {
-                    reason: "whole-decoder prefill history host cache storage invalid",
-                })?;
-        if history.head_dim != dims.head_dim || history.kv_heads != dims.kv_heads {
-            return Err(GgmlCpuGraphError::UnsupportedInputs {
-                reason: "whole-decoder prefill history host cache shape mismatch",
-            });
-        }
-        if history.written_positions < prefix_tokens {
-            return Err(GgmlCpuGraphError::UnsupportedInputs {
-                reason: "whole-decoder prefill history requested unwritten prefix",
-            });
-        }
-        let keys = history
-            .keys_f32
-            .ok_or(GgmlCpuGraphError::UnsupportedInputs {
-                reason: "whole-decoder prefill history missing f32 keys",
-            })?;
-        let values = history
-            .values_f32
-            .ok_or(GgmlCpuGraphError::UnsupportedInputs {
-                reason: "whole-decoder prefill history missing f32 values",
-            })?;
-        let source_head_stride = history.max_positions.checked_mul(dims.head_dim).ok_or(
-            GgmlCpuGraphError::UnsupportedInputs {
-                reason: "whole-decoder prefill history source stride overflow",
-            },
-        )?;
-        let sequence_plane = sequence_index.checked_mul(plane_elems).ok_or(
-            GgmlCpuGraphError::UnsupportedInputs {
-                reason: "whole-decoder prefill history sequence offset overflow",
-            },
-        )?;
-        for kv_head in 0..dims.kv_heads {
-            let source_start = kv_head.checked_mul(source_head_stride).ok_or(
-                GgmlCpuGraphError::UnsupportedInputs {
-                    reason: "whole-decoder prefill history source offset overflow",
-                },
-            )?;
-            let source_end = source_start.checked_add(prefix_per_head).ok_or(
-                GgmlCpuGraphError::UnsupportedInputs {
-                    reason: "whole-decoder prefill history source end overflow",
-                },
-            )?;
-            let target_start = sequence_plane
-                .checked_add(kv_head.checked_mul(target_head_stride).ok_or(
-                    GgmlCpuGraphError::UnsupportedInputs {
-                        reason: "whole-decoder prefill history target offset overflow",
-                    },
-                )?)
-                .ok_or(GgmlCpuGraphError::UnsupportedInputs {
-                    reason: "whole-decoder prefill history target offset overflow",
-                })?;
-            let target_end = target_start.checked_add(prefix_per_head).ok_or(
-                GgmlCpuGraphError::UnsupportedInputs {
-                    reason: "whole-decoder prefill history target end overflow",
-                },
-            )?;
-            key_values[target_start..target_end].copy_from_slice(&keys[source_start..source_end]);
-            value_values[target_start..target_end]
-                .copy_from_slice(&values[source_start..source_end]);
-        }
-    }
-    Ok((key_values, value_values))
 }
 
 /// Flash everywhere it is numerically trusted: single/double-query steps

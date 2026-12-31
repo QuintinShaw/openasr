@@ -746,25 +746,6 @@ impl LlmWholeDecoderGraphExecutor {
         )
     }
 
-    pub(crate) fn new_from_plan_with_preflight_and_token_embedding_for_qwen(
-        plan: &QwenWholeDecoderPlan,
-        preflight: &crate::ggml_runtime::GgufRuntimeSourcePreflight,
-        token_embedding: MappedTokenEmbeddingDeviceSpec<'_>,
-        resolved_runtime: ResolvedFamilyRuntimeInput,
-        qkv_execution_mode: QwenQkvExecutionMode,
-    ) -> Result<Self, GgmlCpuGraphError> {
-        Self::compile_from_plan(
-            plan,
-            DEFAULT_RMS_NORM_EPSILON,
-            None,
-            Some(token_embedding),
-            preflight,
-            qwen_decoder_graph_config(resolved_runtime.backend()),
-            resolved_runtime,
-            qkv_execution_mode,
-        )
-    }
-
     #[allow(clippy::too_many_arguments)]
     fn compile_from_plan(
         plan: &QwenWholeDecoderPlan,

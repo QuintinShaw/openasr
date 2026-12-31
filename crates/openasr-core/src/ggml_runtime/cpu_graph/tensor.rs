@@ -108,33 +108,6 @@ impl<'a> GgmlCpuGraphBuilder<'a> {
         )
     }
 
-    pub(crate) fn set_f32_slice_with_offset(
-        &mut self,
-        tensor: GgmlCpuTensor<'a>,
-        offset_elements: usize,
-        values: &[f32],
-        tensor_name: &'static str,
-    ) -> Result<(), GgmlCpuGraphError> {
-        self.ensure_backend_buffer()?;
-        let offset_bytes = offset_elements.checked_mul(F32_WIDTH_BYTES).ok_or(
-            GgmlCpuGraphError::UnsupportedInputs {
-                reason: "tensor byte offset overflow",
-            },
-        )?;
-        let expected = values.len().checked_mul(F32_WIDTH_BYTES).ok_or(
-            GgmlCpuGraphError::UnsupportedInputs {
-                reason: "tensor byte width overflow",
-            },
-        )?;
-        self.write_tensor_bytes_checked(
-            tensor,
-            values.as_ptr().cast::<c_void>(),
-            offset_bytes,
-            expected,
-            tensor_name,
-        )
-    }
-
     pub(crate) fn set_f16_bits_slice(
         &mut self,
         tensor: GgmlCpuTensor<'a>,
@@ -167,23 +140,6 @@ impl<'a> GgmlCpuGraphBuilder<'a> {
             tensor,
             values.as_ptr().cast::<c_void>(),
             0,
-            values.len(),
-            tensor_name,
-        )
-    }
-
-    pub(crate) fn set_bytes_slice_with_offset(
-        &mut self,
-        tensor: GgmlCpuTensor<'a>,
-        offset_bytes: usize,
-        values: &[u8],
-        tensor_name: &'static str,
-    ) -> Result<(), GgmlCpuGraphError> {
-        self.ensure_backend_buffer()?;
-        self.write_tensor_bytes_checked(
-            tensor,
-            values.as_ptr().cast::<c_void>(),
-            offset_bytes,
             values.len(),
             tensor_name,
         )

@@ -4,10 +4,6 @@ use super::compile::{
     qwen_llm_weight_arena_context_bytes, upload_fused_logits_head_weights,
 };
 use super::config::qwen_llm_resolve_use_native_gqa;
-use super::kv_seed::{
-    qwen_batched_seed_written_prefix_lengths, seed_qwen_batched_resident_kv_arena,
-    seed_qwen_batched_resident_kv_slot,
-};
 use super::logits::LlmFusedLogitsHeadSpec;
 use super::prefill::{
     qwen_llm_prefill_uses_flash_attention_for_backend,
@@ -16,13 +12,12 @@ use super::prefill::{
 use super::step::{build_fused_logits_top1, validate_fused_top1_token_id};
 use super::{
     CpuPrefill, DEFAULT_RMS_NORM_EPSILON, DenseProjectionLayout, LlmDecodeDims,
-    LlmLayerKvCacheState, LlmLayerWeightHandles, LlmTransformerError, LlmWeightHandle,
-    LlmWholeDecoderGraphExecutor, LlmWholeStepOutput, QWEN3_LLM_WHOLE_DECODE_GRAPH_SIZE,
-    QkvStorageMode, QwenDecoderContract, QwenDecoderContractGeometry,
-    QwenFamilyLlmLayerTensorNames, QwenPreparedDecoderGraphCompileRequest, QwenQkvExecutionMode,
-    QwenQkvWeightHandles, QwenWholeDecoderPlan,
-    compile_qwen_whole_decoder_graph_from_prepared_plan, even_prefill_chunk_len,
-    quoted_qwen_decoder_system_memory_bytes, qwen_decoder_graph_config,
+    LlmLayerWeightHandles, LlmTransformerError, LlmWeightHandle, LlmWholeDecoderGraphExecutor,
+    LlmWholeStepOutput, QWEN3_LLM_WHOLE_DECODE_GRAPH_SIZE, QkvStorageMode, QwenDecoderContract,
+    QwenDecoderContractGeometry, QwenFamilyLlmLayerTensorNames,
+    QwenPreparedDecoderGraphCompileRequest, QwenQkvExecutionMode, QwenQkvWeightHandles,
+    QwenWholeDecoderPlan, compile_qwen_whole_decoder_graph_from_prepared_plan,
+    even_prefill_chunk_len, quoted_qwen_decoder_system_memory_bytes, qwen_decoder_graph_config,
     qwen_llm_graph_context_bytes, qwen_llm_stack_config, qwen_llm_uses_resident_kv_graph,
     resolve_qwen_family_production_kv_cache_policy,
 };
@@ -33,11 +28,7 @@ use crate::ggml_runtime::{
     GgufTensorDataReadError, GgufTensorDataReader, ResolvedFamilyRuntimeInput,
 };
 use crate::models::tensor_binding::render_shape;
-use crate::nn::decoder::{
-    LlmKvCacheSpec, LlmReusableDecodeGraph, allocate_zeroed_llm_resident_kv_arena,
-    build_fixed_kv_attention_mask_bits_for_query_rows,
-};
-use crate::nn::half::f32_slice_to_f16_bits;
+use crate::nn::decoder::{LlmKvCacheSpec, build_fixed_kv_attention_mask_bits_for_query_rows};
 
 #[derive(Debug, Clone)]
 struct DenseProjectionWeight {
@@ -848,10 +839,6 @@ impl LlmWholeDecoderGraphExecutor {
         executor.set_kv_cache_policy(policy)?;
         Ok(executor)
     }
-
-    pub(crate) fn reused_batch_width_for_test(&self) -> Option<usize> {
-        self.reuse.as_ref().map(|reuse| reuse.n_seq)
-    }
 }
 
 fn new_projection_tensor_in_arena(
@@ -1505,11 +1492,9 @@ pub(crate) fn check_cancel_and_recovery(source: &GgmlRuntimeSource, plan: QwenWh
     };
     assert_eq!(decoder.resident_prefill_width(65), 32);
     let first = prefill(&mut decoder, 2, &control).unwrap();
-    assert!(first.layer_kv.is_empty());
-    let step = decoder
-        .run_step_reused_batched(&hidden[32..48], &[2], 1_000_000.0, 32)
+    decoder
+        .run_single_slot_hidden_reused(&hidden[32..48], 2, 1_000_000.0, 32)
         .unwrap();
-    assert!(step.layer_kv.is_empty());
     decoder.release_session_scoped_buffers();
     assert!(decoder.reuse.is_some());
     prefill(&mut decoder, 4, &control).unwrap();
@@ -1525,7 +1510,7 @@ pub(crate) fn check_cancel_and_recovery(source: &GgmlRuntimeSource, plan: QwenWh
     );
     let flag = canceled.cancel_flag();
     let previous = crate::ggml_runtime::arm_thread_job_cancel_flag(Some(flag.clone()));
-    let aborted = decoder.run_step_reused_batched(&hidden[32..48], &[2], 1_000_000.0, 32);
+    let aborted = decoder.run_single_slot_hidden_reused(&hidden[32..48], 2, 1_000_000.0, 32);
     assert!(crate::ggml_runtime::disarm_thread_job_cancel_flag_if_current(&flag, previous));
     assert!(matches!(aborted, Err(GgmlCpuGraphError::Aborted)));
     assert!(decoder.reuse.as_ref().unwrap().is_poisoned());
@@ -1647,27 +1632,12 @@ pub(crate) fn check_split_qkv_parity(
     let token_count = 7;
     let hidden = deterministic_prefill_hidden(width, token_count);
     let fused = fused
-        .run_prefill(&hidden, token_count, 1_000_000.0)
+        .run_stateless_prefill(&hidden, token_count, 1_000_000.0)
         .expect("fused prefill");
     let split = split
-        .run_prefill(&hidden, token_count, 1_000_000.0)
+        .run_stateless_prefill(&hidden, token_count, 1_000_000.0)
         .expect("split-loaded prefill");
     assert_qwen2_scheduler_vectors_close("split-loaded hidden", &split.hidden, &fused.hidden);
-    assert_eq!(split.layer_kv.len(), fused.layer_kv.len());
-    for (layer_index, ((split_k, split_v), (fused_k, fused_v))) in
-        split.layer_kv.iter().zip(&fused.layer_kv).enumerate()
-    {
-        assert_qwen2_scheduler_vectors_close(
-            &format!("split-loaded layer {layer_index} key"),
-            split_k,
-            fused_k,
-        );
-        assert_qwen2_scheduler_vectors_close(
-            &format!("split-loaded layer {layer_index} value"),
-            split_v,
-            fused_v,
-        );
-    }
 }
 
 pub(crate) fn check_prepared_compile(
@@ -1717,9 +1687,6 @@ pub(crate) fn deterministic_prefill_hidden(d_model: usize, token_count: usize) -
 }
 
 impl LlmWholeDecoderGraphExecutor {
-    pub(crate) fn reuse_for_test(&self) -> Option<&LlmReusableDecodeGraph> {
-        self.reuse.as_ref()
-    }
     pub(crate) fn clear_reuse_for_test(&mut self) {
         self.reuse = None;
     }

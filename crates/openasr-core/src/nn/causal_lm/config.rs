@@ -20,7 +20,7 @@ use crate::models::graph_runtime_config::{
 /// 1.7b @ q8_0 config had Metal 1.71x *slower*; that slowdown was an
 /// artifact of the pre-rework decode path and no longer reproduces after the
 /// decode changes (persistent reused decode graph, resident KV arena,
-/// batched resident prefill seeding). Do not re-gate Metal off that stale
+/// resident prefill). Do not re-gate Metal off that stale
 /// number. Should a future platform regression appear, the `AutoGpuPolicy`
 /// gate machinery already exists (see
 /// `xasr_zipformer::graph_config::encoder_gpu_enabled` for the pattern).
@@ -65,7 +65,7 @@ pub(super) fn qwen_llm_resolve_use_native_gqa(backend: GgmlCpuGraphBackend) -> b
 }
 
 /// Production KV-cache policy for every Qwen-shaped whole-decoder constructor
-/// (qwen / mimo / firered2 / moss / serve-batch).
+/// (for example Qwen, MiMo, FireRed LLM and MOSS).
 ///
 /// Applies the shared phase-1 Q8 rules: CPU/Metal + native-GQA + flash geometry
 /// selects `Q8_0`; discrete GPU and incomplete geometry stay on Default.

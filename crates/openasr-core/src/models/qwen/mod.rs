@@ -4,11 +4,8 @@ mod decoder_test_support;
 #[cfg(test)]
 mod decoder_tests;
 #[cfg(test)]
-pub(crate) use decoder_test_support::{
-    load_qwen3_llm_attention_projections_from_reader, load_qwen3_llm_logits_head_from_reader,
-};
+use decoder_test_support::load_qwen3_llm_logits_head_from_reader;
 mod audio_encoder;
-mod batched_decode;
 pub(crate) mod capacity;
 mod decode_budget;
 mod decode_prompt;
@@ -52,8 +49,6 @@ pub use package_import::{
 pub(crate) use prepared_runtime::{
     Qwen3AsrPreparedRuntime, Qwen3AsrPreparedRuntimeError, build_qwen_prepared_runtime,
 };
-#[cfg(test)]
-pub(crate) use token_embedding::load_qwen3_token_embedding_table_from_reader;
 pub(crate) use tokenizer::Qwen3AsrTokenizer;
 
 pub const QWEN3_ASR_MODEL_FAMILY: &str = "qwen3-asr";

@@ -1295,7 +1295,6 @@ pub(crate) struct LlmResidentKvArena {
     pub arena: GgmlStaticTensorArena,
     pub layers: Vec<LlmResidentKvLayer>,
     plane_bytes: usize,
-    n_seq: usize,
     serial_cpu: bool,
     reference_q8: bool,
     kv_heads: usize,
@@ -1375,14 +1374,8 @@ impl LlmResidentKvArena {
         Ok((out.swap_remove(0), evidence))
     }
 
-    /// Clear both histories, including masked rows, before reassigning a slot.
-    /// Use the geometry validated at allocation, not the next request's shape.
-    pub(crate) fn clear_slot(&mut self, slot: usize) -> Result<(), GgmlCpuGraphError> {
-        if slot >= self.n_seq {
-            return Err(GgmlCpuGraphError::UnsupportedInputs {
-                reason: "resident KV slot index out of range",
-            });
-        }
+    /// Reset resident KV before appending a new single-sequence prompt.
+    pub(crate) fn clear_sequence(&mut self) -> Result<(), GgmlCpuGraphError> {
         if self.serial_cpu {
             // Bounded, cancellable transfers without a plane-sized scratch Vec.
             for layer in &self.layers {
@@ -1390,20 +1383,14 @@ impl LlmResidentKvArena {
                 self.arena
                     .zero_tensor_bytes(layer.value, "resident_kv_value")?;
             }
-            return Ok(());
-        }
-        // The checked plane_bytes * n_seq at allocation bounds every offset.
-        let offset = slot * self.plane_bytes;
-        let zeros = vec![0_u8; self.plane_bytes];
-        for layer in &self.layers {
-            self.arena
-                .set_bytes_slice_with_offset(layer.key, offset, &zeros, "resident_kv_key")?;
-            self.arena.set_bytes_slice_with_offset(
-                layer.value,
-                offset,
-                &zeros,
-                "resident_kv_value",
-            )?;
+        } else {
+            let zeros = vec![0_u8; self.plane_bytes];
+            for layer in &self.layers {
+                self.arena
+                    .set_bytes_slice(layer.key, &zeros, "resident_kv_key")?;
+                self.arena
+                    .set_bytes_slice(layer.value, &zeros, "resident_kv_value")?;
+            }
         }
         Ok(())
     }
@@ -2422,7 +2409,6 @@ pub(crate) fn allocate_zeroed_llm_resident_kv_arena(
         arena,
         layers,
         plane_bytes: plane_nbytes,
-        n_seq,
         serial_cpu,
         reference_q8: serial_cpu && kv_cache_spec.resident == GgmlKvElementType::Q8_0,
         head_dim,
@@ -4407,7 +4393,7 @@ mod tests {
             .collect();
         assert_eq!(outputs[0], expected);
         assert_eq!(outputs[1], expected.iter().map(|v| -v).collect::<Vec<_>>());
-        kv.clear_slot(0).unwrap();
+        kv.clear_sequence().unwrap();
         assert_eq!(read(&mut runner, &kv), vec![vec![0.; 256]; 2]);
     }
 

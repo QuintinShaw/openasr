@@ -118,15 +118,11 @@ fn metal_decode_graphs_and_pack_owners_survive_warm_requests() {
         .with_punctuation(false);
     for pass in 0..2 {
         if qwen && pass == 1 {
-            // The collector must not force a serial path here. Both batch
-            // callers submit to the same owner used by the streaming session.
-            let batch = request
-                .clone()
-                .with_serve_batch_max_native_sessions(Some(2));
+            // Concurrent file requests share weights, not decoder history.
             std::thread::scope(|scope| {
-                let peer = scope.spawn(|| backend.transcribe(batch.clone()).unwrap());
+                let peer = scope.spawn(|| backend.transcribe(request.clone()).unwrap());
                 for result in [
-                    backend.transcribe(batch.clone()).unwrap(),
+                    backend.transcribe(request.clone()).unwrap(),
                     peer.join().unwrap(),
                 ] {
                     assert!(result.truncated_decodes.is_empty());

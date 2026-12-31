@@ -254,8 +254,7 @@ fn capture_request_execution_facts(
     Ok(execution_lane)
 }
 
-// Only the serial Qwen graph has a qualified reusable scalar output. A batch
-// needs complete rows even when it happens to drain a single slot.
+// Only the Qwen graph has a qualified reusable scalar output.
 pub(super) fn reusable_compact_for_request(
     adapter_id: &str,
     candidate: &ExecutionCandidate,
@@ -263,7 +262,6 @@ pub(super) fn reusable_compact_for_request(
 ) -> bool {
     adapter_id == crate::QWEN3_ASR_GGML_ADAPTER_ID
         && candidate.placement == ExecutionPlacement::FullDevice
-        && !options.serve_batch.enabled()
         && options.phrase_bias.is_none()
         && match candidate.device.route.provider {
             ExecutionProvider::Cuda => {
@@ -321,7 +319,6 @@ pub(super) fn run_dispatch_once(
             resolved_runtime,
             selected_family.adapter_id,
             runtime_preflight.metadata.get_string("openasr.model.id"),
-            request_options.serve_batch,
             runtime_preflight
                 .tensor_index
                 .tensors()
