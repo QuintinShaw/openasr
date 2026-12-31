@@ -165,6 +165,13 @@ pub fn diagnostics() -> &'static Diagnostics {
     })
 }
 
+/// Optional destination for content-bearing seq2seq diagnostics, read once.
+pub(crate) fn seq2seq_trace_file() -> Option<&'static std::path::Path> {
+    static PATH: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
+    PATH.get_or_init(|| std::env::var_os("OPENASR_SEQ2SEQ_TRACE_FILE").map(Into::into))
+        .as_deref()
+}
+
 /// Whether the finer-grained timing tier is enabled.
 pub fn detail_enabled() -> bool {
     diagnostics().timing

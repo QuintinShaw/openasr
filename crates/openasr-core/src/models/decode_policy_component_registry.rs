@@ -48,7 +48,6 @@ pub(crate) enum BuiltinDecodePolicySeq2SeqTextPostprocessKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BuiltinDecodePolicySeq2SeqTraceKind {
     None,
-    WhisperEnvV0,
     RuntimeJsonlV1,
 }
 
@@ -466,16 +465,51 @@ pub(crate) fn run_builtin_seq2seq_decode_policy(
             let normalize_text = |text: String| {
                 apply_seq2seq_text_postprocess(descriptor.seq2seq_text_postprocess_kind, &text)
             };
+            let trace_path = if crate::stage_timing::diagnostics().tokens
+                && descriptor.seq2seq_trace_kind
+                    == BuiltinDecodePolicySeq2SeqTraceKind::RuntimeJsonlV1
+            {
+                crate::stage_timing::seq2seq_trace_file()
+            } else {
+                None
+            };
+            let trace_enabled = trace_path.is_some();
+            let existing_sink = if trace_enabled {
+                crate::models::native_execution_services::current_execution_observation_sink()
+            } else {
+                None
+            };
+            let sink = existing_sink.clone().or_else(|| {
+                trace_enabled
+                    .then(crate::models::native_execution_services::ExecutionObservationSink::new)
+            });
+            let _sink_guard = if existing_sink.is_none() {
+                sink.clone().map(
+                    crate::models::native_execution_services::install_execution_observation_sink,
+                )
+            } else {
+                None
+            };
             let mut trace_token = |step_index: usize, token_id: u32, is_eot: bool| {
-                emit_seq2seq_token_trace(
-                    descriptor.seq2seq_trace_kind,
-                    step_index,
-                    token_id,
-                    is_eot,
-                );
+                if trace_enabled {
+                    emit_seq2seq_token_trace(
+                        trace_path.unwrap(),
+                        sink.as_ref().unwrap(),
+                        step_index,
+                        token_id,
+                        is_eot,
+                    );
+                }
             };
             let mut on_topk = |step_index: usize, logits: &[f32]| {
-                emit_seq2seq_topk_trace(descriptor.seq2seq_trace_kind, step_index, logits);
+                if trace_enabled {
+                    emit_seq2seq_topk_trace(
+                        trace_path.unwrap(),
+                        sink.as_ref().unwrap(),
+                        step_index,
+                        logits,
+                    );
+                }
             };
             run_seq2seq_greedy_decode_loop_with_adapter_v0(
                 &config,
@@ -798,79 +832,28 @@ fn record_ctc_collapsed_token_receipt(
 }
 
 fn emit_seq2seq_token_trace(
-    kind: BuiltinDecodePolicySeq2SeqTraceKind,
+    path: &std::path::Path,
+    sink: &crate::models::native_execution_services::ExecutionObservationSink,
     step_index: usize,
     token_id: u32,
     is_eot: bool,
 ) {
-    if kind == BuiltinDecodePolicySeq2SeqTraceKind::RuntimeJsonlV1 {
-        let Some(path) = std::env::var_os("OPENASR_SEQ2SEQ_TRACE_FILE") else {
-            return;
-        };
-        append_seq2seq_debug_jsonl_trace(
-            path,
-            &format!(
-                "{{\"schema\":\"{SEQ2SEQ_DEBUG_TRACE_SCHEMA}\",\"event\":\"token\",\"step_index\":{step_index},\"token_id\":{token_id},\"is_eot\":{}}}",
-                usize::from(is_eot)
-            ),
-        );
-        return;
-    }
-    if kind != BuiltinDecodePolicySeq2SeqTraceKind::WhisperEnvV0
-        || std::env::var_os("OPENASR_WHISPER_GGML_TRACE").is_none()
-    {
-        return;
-    }
-    eprintln!(
-        "openasr_whisper_ggml_trace stage=greedy_decode event=token status=ok step_index={step_index} token_id={token_id} is_eot={}",
-        usize::from(is_eot)
+    append_seq2seq_debug_jsonl_trace(
+        path,
+        sink,
+        &format!(
+            "{{\"schema\":\"{SEQ2SEQ_DEBUG_TRACE_SCHEMA}\",\"event\":\"token\",\"step_index\":{step_index},\"token_id\":{token_id},\"is_eot\":{}}}",
+            usize::from(is_eot)
+        ),
     );
 }
 
 fn emit_seq2seq_topk_trace(
-    kind: BuiltinDecodePolicySeq2SeqTraceKind,
+    path: &std::path::Path,
+    sink: &crate::models::native_execution_services::ExecutionObservationSink,
     step_index: usize,
     logits: &[f32],
 ) {
-    if kind == BuiltinDecodePolicySeq2SeqTraceKind::RuntimeJsonlV1 {
-        let Some(path) = std::env::var_os("OPENASR_SEQ2SEQ_TRACE_FILE") else {
-            return;
-        };
-        let mut top = Vec::<(usize, f32)>::new();
-        for (token_id, logit) in logits.iter().copied().enumerate() {
-            if !logit.is_finite() {
-                continue;
-            }
-            let insert_at = top
-                .iter()
-                .position(|(_, existing)| logit.total_cmp(existing).is_gt());
-            if let Some(insert_at) = insert_at {
-                top.insert(insert_at, (token_id, logit));
-            } else if top.len() < 8 {
-                top.push((token_id, logit));
-            }
-            if top.len() > 8 {
-                top.truncate(8);
-            }
-        }
-        let items = top
-            .iter()
-            .map(|(token_id, logit)| format!("{{\"token_id\":{token_id},\"value\":{logit:.6}}}"))
-            .collect::<Vec<_>>()
-            .join(",");
-        append_seq2seq_debug_jsonl_trace(
-            path,
-            &format!(
-                "{{\"schema\":\"{SEQ2SEQ_DEBUG_TRACE_SCHEMA}\",\"event\":\"top_k\",\"step_index\":{step_index},\"items\":[{items}]}}"
-            ),
-        );
-        return;
-    }
-    if kind != BuiltinDecodePolicySeq2SeqTraceKind::WhisperEnvV0
-        || std::env::var_os("OPENASR_WHISPER_GGML_TRACE_TOPK").is_none()
-    {
-        return;
-    }
     let mut top = Vec::<(usize, f32)>::new();
     for (token_id, logit) in logits.iter().copied().enumerate() {
         if !logit.is_finite() {
@@ -890,19 +873,27 @@ fn emit_seq2seq_topk_trace(
     }
     let items = top
         .iter()
-        .map(|(token_id, logit)| format!("{token_id}:{logit:.6}"))
+        .map(|(token_id, logit)| format!("{{\"token_id\":{token_id},\"value\":{logit:.6}}}"))
         .collect::<Vec<_>>()
         .join(",");
-    eprintln!(
-        "openasr_whisper_ggml_trace stage=greedy_decode event=topk status=ok step_index={step_index} topk={items}"
+    append_seq2seq_debug_jsonl_trace(
+        path,
+        sink,
+        &format!(
+            "{{\"schema\":\"{SEQ2SEQ_DEBUG_TRACE_SCHEMA}\",\"event\":\"top_k\",\"step_index\":{step_index},\"items\":[{items}]}}"
+        ),
     );
 }
 
-fn append_seq2seq_debug_jsonl_trace(path: std::ffi::OsString, line: &str) {
+fn append_seq2seq_debug_jsonl_trace(
+    path: &std::path::Path,
+    sink: &crate::models::native_execution_services::ExecutionObservationSink,
+    line: &str,
+) {
     let Ok(mut file) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(&path)
+        .open(path)
     else {
         return;
     };
@@ -911,19 +902,17 @@ fn append_seq2seq_debug_jsonl_trace(path: std::ffi::OsString, line: &str) {
         .map(|metadata| metadata.len() == 0)
         .unwrap_or(false)
     {
-        let (Some(mode), Some(provider), Some(device)) = (
-            std::env::var_os("OPENASR_SEQ2SEQ_TRACE_MODE"),
-            std::env::var_os("OPENASR_SEQ2SEQ_TRACE_PROVIDER"),
-            std::env::var_os("OPENASR_SEQ2SEQ_TRACE_DEVICE"),
-        ) else {
+        let Some(observation) = sink.observations().into_iter().last() else {
             return;
         };
-        let header = format!(
-            "{{\"schema\":\"{SEQ2SEQ_DEBUG_TRACE_SCHEMA}\",\"event\":\"header\",\"mode\":\"{}\",\"provider\":\"{}\",\"device\":\"{}\"}}",
-            mode.to_string_lossy(),
-            provider.to_string_lossy(),
-            device.to_string_lossy()
-        );
+        let header = serde_json::json!({
+            "schema": SEQ2SEQ_DEBUG_TRACE_SCHEMA,
+            "event": "header",
+            "mode": "unknown",
+            "provider": observation.actual_provider.as_str(),
+            "device": observation.actual_stable_id,
+        })
+        .to_string();
         let _ = writeln!(file, "{header}");
     }
     let _ = writeln!(file, "{line}");
@@ -1759,36 +1748,132 @@ mod tests {
     }
 
     #[test]
-    fn qwen_env_trace_is_namespaced_as_non_authoritative_debug_jsonl() {
-        let trace = tempfile::NamedTempFile::new().expect("trace file");
-        let path = trace.path().to_string_lossy().into_owned();
-        unsafe {
-            std::env::set_var("OPENASR_SEQ2SEQ_TRACE_FILE", &path);
-            std::env::set_var("OPENASR_SEQ2SEQ_TRACE_MODE", "cold");
-            std::env::set_var("OPENASR_SEQ2SEQ_TRACE_PROVIDER", "cuda");
-            std::env::set_var("OPENASR_SEQ2SEQ_TRACE_DEVICE", "cuda0");
+    fn debug_trace_respects_tokens_opt_in() {
+        const CHILD: &str = "OPENASR_TRACE_TEST_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            use crate::device::execution_route::ExecutionProvider;
+            use crate::ggml_runtime::GgmlCpuGraphBackend;
+            use crate::models::native_execution_services as services;
+            struct ObservedExecutor(SyntheticStepExecutor);
+            impl Seq2SeqGreedyDecodeStepExecutor for ObservedExecutor {
+                fn decode_step_logits(
+                    &mut self,
+                    input: Seq2SeqGreedyDecodeStepInput<'_>,
+                ) -> Result<Seq2SeqGreedyDecodeStepLogitsOutput, Seq2SeqGreedyDecodeError>
+                {
+                    services::record_current_execution_backend_observation(
+                        1,
+                        GgmlCpuGraphBackend::Cpu,
+                        "CPU",
+                        ExecutionProvider::Cpu,
+                        "CPU",
+                        &crate::GgmlActualDeviceFacts {
+                            device_type: "cpu".into(),
+                            name: "CPU".into(),
+                            description: "test".into(),
+                            provider_device_id: None,
+                            pci_vendor_id: None,
+                        },
+                        false,
+                    );
+                    self.0.decode_step_logits(input)
+                }
+            }
+            let lane = services::current_execution_lane_key(GgmlCpuGraphBackend::Cpu);
+            let _lane = services::install_resolved_execution_lane(lane);
+            let mut executor = ObservedExecutor(SyntheticStepExecutor {
+                vocab_size: 16,
+                sequence: vec![1, 7],
+            });
+            let config = BuiltinSeq2SeqDecodePolicyConfigInput {
+                initial_prompt_tokens: vec![2],
+                eot_token_id: 7,
+                vocab_size: 16,
+                max_generated_tokens: 2,
+            };
+            run_builtin_seq2seq_decode_policy(
+                crate::COHERE_TRANSCRIBE_DECODE_POLICY_ID,
+                &config,
+                &(),
+                None,
+                &mut executor,
+                &|_| Ok(String::new()),
+                &std::sync::Arc::new(crate::api::backend::TranscriptionControl::new()),
+                None,
+                None,
+            )
+            .unwrap();
+            return;
         }
-        emit_seq2seq_token_trace(
-            BuiltinDecodePolicySeq2SeqTraceKind::RuntimeJsonlV1,
-            0,
-            7,
+        let dir = tempfile::tempdir().unwrap();
+        for category in ["timing", "tokens"] {
+            let path = dir.path().join(format!("{category}.jsonl"));
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "models::decode_policy_component_registry::tests::debug_trace_respects_tokens_opt_in", "--nocapture"])
+                .env(CHILD, "1").env("OPENASR_DIAGNOSTICS", category)
+                .env("OPENASR_SEQ2SEQ_TRACE_FILE", &path).output().unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            if category == "timing" {
+                assert!(!path.exists());
+            } else {
+                let text = std::fs::read_to_string(&path).unwrap();
+                let lines: Vec<serde_json::Value> = text
+                    .lines()
+                    .map(|line| serde_json::from_str(line).unwrap())
+                    .collect();
+                assert_eq!(lines[0]["provider"], "cpu");
+                assert_eq!(lines[0]["device"], "CPU");
+                assert_eq!(lines.iter().filter(|v| v["event"] == "token").count(), 2);
+                assert_eq!(lines.iter().filter(|v| v["event"] == "top_k").count(), 2);
+            }
+        }
+    }
+
+    #[test]
+    fn debug_trace_requires_actual_backend_observation() {
+        use crate::device::execution_route::ExecutionProvider;
+        use crate::ggml_runtime::GgmlCpuGraphBackend;
+        use crate::models::native_execution_services as services;
+        let trace = tempfile::NamedTempFile::new().expect("trace file");
+        let sink = services::ExecutionObservationSink::new();
+        emit_seq2seq_token_trace(trace.path(), &sink, 0, 7, false);
+        assert_eq!(std::fs::read_to_string(trace.path()).unwrap(), "");
+        let lane = services::current_execution_lane_key(GgmlCpuGraphBackend::Cpu);
+        let _lane = services::install_resolved_execution_lane(lane);
+        let _sink = services::install_execution_observation_sink(sink.clone());
+        services::record_current_execution_backend_observation(
+            1,
+            GgmlCpuGraphBackend::Cpu,
+            "CPU",
+            ExecutionProvider::Cpu,
+            "CPU",
+            &crate::GgmlActualDeviceFacts {
+                device_type: "cpu".into(),
+                name: "CPU".into(),
+                description: "test".into(),
+                provider_device_id: None,
+                pci_vendor_id: None,
+            },
             false,
         );
-        emit_seq2seq_topk_trace(
-            BuiltinDecodePolicySeq2SeqTraceKind::RuntimeJsonlV1,
-            0,
-            &[1.0, 0.5],
-        );
-        let text = std::fs::read_to_string(&path).expect("read trace");
-        assert!(text.contains("\"schema\":\"openasr.seq2seq-debug-trace.v1\""));
-        assert!(!text.contains("\"schema\":\"openasr.gpu-correctness-trace.v1\""));
-        assert!(text.contains("\"event\":\"token\""));
-        assert!(text.contains("\"event\":\"top_k\""));
-        unsafe {
-            std::env::remove_var("OPENASR_SEQ2SEQ_TRACE_FILE");
-            std::env::remove_var("OPENASR_SEQ2SEQ_TRACE_MODE");
-            std::env::remove_var("OPENASR_SEQ2SEQ_TRACE_PROVIDER");
-            std::env::remove_var("OPENASR_SEQ2SEQ_TRACE_DEVICE");
-        }
+        emit_seq2seq_topk_trace(trace.path(), &sink, 0, &[1.0, 0.5]);
+        emit_seq2seq_token_trace(trace.path(), &sink, 0, 7, false);
+        let text = std::fs::read_to_string(trace.path()).unwrap();
+        let lines: Vec<serde_json::Value> = text
+            .lines()
+            .map(|s| serde_json::from_str(s).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0]["schema"], "openasr.seq2seq-debug-trace.v1");
+        assert_eq!(lines[0]["provider"], "cpu");
+        assert_eq!(lines[0]["device"], "CPU");
+        assert_eq!(lines[1]["event"], "top_k");
+        assert_eq!(lines[1]["items"][0]["value"], 1.0);
+        assert_eq!(lines[2]["event"], "token");
+        assert_eq!(lines[2]["token_id"], 7);
     }
 }

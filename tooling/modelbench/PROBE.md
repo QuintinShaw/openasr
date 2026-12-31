@@ -36,7 +36,12 @@ produce their legacy detailed timings through this switch.
 
 The probe strips inherited seq2seq and Whisper traces even with `--profile`:
 these can expose tokens or tensor values. It does not enable the independent
-`tokens` or `tensors` diagnostic categories. For existing sanitized logs, offline
+`tokens` or `tensors` diagnostic categories. Outside the probe, opt in to a
+seq2seq JSONL trace with `OPENASR_DIAGNOSTICS=tokens` and
+`OPENASR_SEQ2SEQ_TRACE_FILE=/path/to/new.jsonl`. The header reports observed
+backend provider and device, and `mode` is `unknown` (cold/reuse is not inferred).
+The file may contain transcription content; protect it accordingly. The trace
+is diagnostic, not release correctness evidence. For existing sanitized logs, offline
 `bench.py profile` accepts only Whisper `encoder_graph` and `decoder_graph`
 `event=detail status=ok` timings. `total_ms` includes `graph_build_ms`,
 `upload_ms` and `compute_ms`. Samples count graph observations, not tokens.

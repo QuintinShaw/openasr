@@ -182,36 +182,11 @@ pub(crate) fn whisper_mel_features_from_samples(
         }
     }
     normalize_log_mel_in_place(&mut mel_values);
-    emit_mel_probe_trace(&mel_values, plan.n_mels, frame_count);
     Ok(WhisperMelFeatures {
         n_mels: plan.n_mels,
         n_frames: frame_count,
         data: mel_values,
     })
-}
-
-fn emit_mel_probe_trace(values: &[f32], n_mels: usize, n_frames: usize) {
-    if std::env::var_os("OPENASR_WHISPER_MEL_TRACE").is_none() {
-        return;
-    }
-    let items = values
-        .iter()
-        .take(12)
-        .map(|value| format!("{value:.6}"))
-        .collect::<Vec<_>>()
-        .join(",");
-    let (min, max, sum_abs) = values.iter().copied().fold(
-        (f32::INFINITY, f32::NEG_INFINITY, 0.0_f32),
-        |(min, max, sum_abs), value| (min.min(value), max.max(value), sum_abs + value.abs()),
-    );
-    let mean_abs = if values.is_empty() {
-        0.0
-    } else {
-        sum_abs / values.len() as f32
-    };
-    eprintln!(
-        "openasr_whisper_mel_trace n_mels={n_mels} n_frames={n_frames} first_mel_major={items} min={min:.6} max={max:.6} mean_abs={mean_abs:.6}"
-    );
 }
 
 fn pad_or_trim_audio(samples: &[f32], target_audio_samples: usize) -> Vec<f32> {

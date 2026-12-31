@@ -47,8 +47,8 @@ pub(crate) fn decode_logits_consumers_for_request(
     phrase_bias_active: bool,
     word_timestamps: bool,
 ) -> GgmlDecodeLogitsConsumers {
-    let debug_logits = adapter_id == crate::arch::COHERE_TRANSCRIBE_GGML_ADAPTER_ID
-        && std::env::var_os("OPENASR_COHERE_DEBUG_TOKENS").is_some();
+    let debug_logits = crate::stage_timing::diagnostics().tokens
+        && crate::stage_timing::seq2seq_trace_file().is_some();
     let descriptor =
         crate::arch::OpenAsrArchitectureRegistry::with_builtins().find_by_adapter_id(adapter_id);
     let prompt_only = descriptor.is_some_and(|descriptor| {
