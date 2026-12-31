@@ -60,18 +60,18 @@ pub(crate) enum FamilyIntegrationAuditError {
     },
     #[error("native family '{model_family}' external pack-import tooling path is empty")]
     PackImportToolingPathEmpty { model_family: String },
+    #[cfg(test)]
     #[error(
         "native family '{model_family}' external pack-import tooling '{relative_path}' is missing"
     )]
-    #[cfg_attr(not(test), allow(dead_code))]
     PackImportToolingMissing {
         model_family: String,
         relative_path: String,
     },
     #[error("native family '{model_family}' reference dumper path is empty")]
     ReferenceDumperPathEmpty { model_family: String },
+    #[cfg(test)]
     #[error("native family '{model_family}' reference dumper '{relative_path}' is missing")]
-    #[cfg_attr(not(test), allow(dead_code))]
     ReferenceDumperMissing {
         model_family: String,
         relative_path: String,

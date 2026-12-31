@@ -272,7 +272,6 @@ impl PreparedRuntimeQuoteBuilder {
     /// Adds retained capacity whose construction has no same-sized source
     /// buffer (for example zero-initialized stable KV). It must not become the
     /// builder's duplicate-allocation transient.
-    #[allow(dead_code)] // Used by aggregate candidate quotes outside prepared-runtime caches.
     pub(crate) fn add_stable_owned_bytes(
         &mut self,
         logical_bytes: u64,
@@ -293,7 +292,6 @@ impl PreparedRuntimeQuoteBuilder {
     /// Records a construction-only allocation without adding it to retained
     /// capacity. Materializers that stream one tensor at a time use this for
     /// their largest possible fallback/transposition buffer.
-    #[allow(dead_code)] // Used by aggregate candidate quotes outside prepared-runtime caches.
     pub(crate) fn observe_transient_bytes(&mut self, logical_bytes: u64, _label: &str) {
         self.largest_allocation_bytes = self.largest_allocation_bytes.max(logical_bytes);
     }

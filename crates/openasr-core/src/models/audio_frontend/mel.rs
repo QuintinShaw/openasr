@@ -28,7 +28,6 @@
 /// onto this module can wire them in directly instead of inventing the
 /// scale math a second time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)]
 pub(crate) enum MelScale {
     /// librosa `norm="slaney"`, `htk=False`: linear below 1 kHz, log above;
     /// filter edges are converted back to Hz and the resulting triangle is
