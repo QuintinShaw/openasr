@@ -3068,11 +3068,44 @@ mod source_preflight_audit {
                     syn::UseTree::Glob(_) => false,
                 }
             }
-            if !is_test_only(&node.attrs)
-                && raw_writer(&node.tree)
-                && !self.path.ends_with("models/oasr_metadata.rs")
-            {
-                self.reject("direct raw GGUF writer import");
+            fn raw_fs_import(tree: &syn::UseTree, in_std: bool, in_fs: bool, models: bool) -> bool {
+                match tree {
+                    syn::UseTree::Path(path) => {
+                        let is_std = in_std || path.ident == "std";
+                        let is_fs = in_fs || (in_std && path.ident == "fs");
+                        raw_fs_import(&path.tree, is_std, is_fs, models)
+                    }
+                    syn::UseTree::Name(name) => {
+                        in_fs
+                            && models
+                            && matches!(name.ident.to_string().as_str(), "read" | "read_to_string")
+                    }
+                    syn::UseTree::Rename(name) => {
+                        (in_std && name.ident == "fs")
+                            || (in_fs
+                                && (matches!(
+                                    name.ident.to_string().as_str(),
+                                    "File" | "OpenOptions" | "self"
+                                ) || (models
+                                    && matches!(
+                                        name.ident.to_string().as_str(),
+                                        "read" | "read_to_string"
+                                    ))))
+                    }
+                    syn::UseTree::Group(group) => group
+                        .items
+                        .iter()
+                        .any(|item| raw_fs_import(item, in_std, in_fs, models)),
+                    syn::UseTree::Glob(_) => in_fs,
+                }
+            }
+            if !is_test_only(&node.attrs) {
+                if raw_writer(&node.tree) && !self.path.ends_with("models/oasr_metadata.rs") {
+                    self.reject("direct raw GGUF writer import");
+                }
+                if raw_fs_import(&node.tree, false, false, self.models_source) {
+                    self.reject("raw filesystem import can bypass preflight file access");
+                }
             }
             visit::visit_item_use(self, node);
         }
@@ -3307,6 +3340,26 @@ mod source_preflight_audit {
                 visitor.violations[0].operation,
                 "direct family file access File::open"
             );
+        }
+
+        #[test]
+        fn aliased_raw_filesystem_reads_are_rejected() {
+            let path = Path::new("src/models/example/runtime.rs");
+            for source in [
+                "use std::fs::read as raw; fn load() { let _ = raw(\"model.oasr\"); }",
+                "use std::fs::File as Raw; fn load() { let _ = Raw::open(\"model.oasr\"); }",
+                "use std::fs as raw; fn load() { let _ = raw::read(\"model.oasr\"); }",
+            ] {
+                let mut visitor = ProductionRuntimeVisitor {
+                    path,
+                    family_source: true,
+                    models_source: true,
+                    source_import_function: false,
+                    violations: Vec::new(),
+                };
+                visitor.visit_file(&syn::parse_file(source).expect("fixture syntax"));
+                assert!(!visitor.violations.is_empty(), "must reject {source}");
+            }
         }
 
         #[test]

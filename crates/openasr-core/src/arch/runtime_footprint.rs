@@ -783,5 +783,19 @@ mod tests {
             ResidentFootprintFacet::new(&[INVALID_SERIALIZED]).validate(),
             Err(ResidentFootprintValidationError::SerializedCheckoutMustBeOne)
         );
+        const ZERO_CHECKOUT: ResidentComponentSpec = ResidentComponentSpec::new(
+            "invalid",
+            "v1",
+            ResidentPhase::Prepare,
+            ResidentLifetime::ExecutionScope,
+            NO_DEPENDENCIES,
+            BOTH_BINDINGS,
+            ResidentCheckout::bounded(0),
+            None,
+        );
+        assert_eq!(
+            ResidentFootprintFacet::new(&[ZERO_CHECKOUT]).validate(),
+            Err(ResidentFootprintValidationError::ZeroCheckoutMaximum)
+        );
     }
 }
