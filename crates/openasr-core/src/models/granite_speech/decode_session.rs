@@ -1,11 +1,10 @@
 //! Granite Speech incremental KV-cache decode session.
 //!
-//! The one-shot `decoder_graph::prefill_logits*` path recomputes the *entire*
-//! token prefix from scratch on every decode step (see `decode_executor`'s
-//! historical doc): step N re-runs a full 40-layer forward over
-//! `prompt ++ generated[..N]`, so a full transcription is `O(n^2)` in decoded
-//! length -- for the 2B Granite dense decoder that is ~430x realtime, which
-//! makes full-length WER / peer-gate runs infeasible.
+//! Recomputing the *entire* token prefix from scratch on every decode step
+//! makes step N run a full 40-layer forward over `prompt ++ generated[..N]`,
+//! so a full transcription is `O(n^2)` in decoded length -- for the 2B Granite
+//! dense decoder that is ~430x realtime, which makes full-length WER /
+//! peer-gate runs infeasible.
 //!
 //! This session removes that quadratic by giving Granite the same incremental
 //! KV cache every other autoregressive family here already has (qwen's
@@ -34,15 +33,12 @@
 //! the bit. This is proven in-repo by
 //! `granite_incremental_decode_matches_full_recompute_bit_exact`.
 //!
-//! Weights are held for the session's whole lifetime -- either uploaded once
-//! into a persistent f32 `GraniteDecoderWeightArena` (the `new` path, used by
-//! the synthetic bit-exact test and any host-`HashMap` provider) or bound
-//! zero-copy, keep-quantized, from the mmap'd `.oasr` pack via
-//! `GraniteDecoderLoadedWeights` (the `new_keep_quantized` path the runtime
-//! executor uses, so a 2B decoder stays ~its packed size resident instead of a
-//! ~8 GB f32 dequant + upload). Only the tiny per-step inputs (one embedding,
-//! one position, the K/V history views) live in the reset-per-step graph
-//! context.
+//! Weights are held for the session's whole lifetime, bound zero-copy,
+//! keep-quantized, from the mmap'd `.oasr` pack via
+//! `GraniteDecoderLoadedWeights` (so a 2B decoder stays ~its packed size
+//! resident instead of a ~8 GB f32 dequant + upload). Only the tiny per-step
+//! inputs (one embedding, one position, the K/V history views) live in the
+//! reset-per-step graph context.
 //!
 //! ## Metal reuse path (device-resident KV + build-once decode graph)
 //!
@@ -70,17 +66,13 @@
 //! path it does not touch, and end-to-end transcript equality validates the
 //! Metal path.
 
-#![allow(dead_code)]
-
-use std::collections::HashMap;
-
 use crate::ggml_runtime::{
     GgmlCpuGraphBackend, GgmlCpuGraphConfig, GgmlCpuGraphError, GgmlCpuGraphRunner, GgmlCpuTensor,
     GgmlDecodeReuseMode, GgmlKvElementType, GgmlLoadedTensor, GgmlLoadedWeightContext,
     GgmlPersistentGraphSession, GgmlRopeExtParams, GgmlSelectionEvidenceRef,
 };
 use crate::models::device_greedy_token::{
-    DeviceGreedyStepOutputMode, compute_greedy_step_output_with_evidence, device_top1_token_id,
+    DeviceGreedyStepOutputMode, compute_greedy_step_output_with_evidence,
 };
 use crate::models::mapped_token_embedding::MappedTokenEmbeddingDeviceSpec;
 use crate::models::seq2seq_greedy_decode::Seq2SeqGreedyDecodeStepLogitsOutput;
@@ -214,9 +206,8 @@ impl GraniteSpeechKvCacheCapacity {
 }
 
 use super::decoder_graph::{
-    GraniteDecoderLoadedWeights, GraniteDecoderWeightArena, GraniteDecoderWeights,
-    GraniteSpeechDecoderConfig, GraniteSpeechDecoderError, embed_token_row, granite_post_attention,
-    granite_pre_attention, linear, rms_norm, weight_in_major,
+    GraniteDecoderLoadedWeights, GraniteSpeechDecoderConfig, GraniteSpeechDecoderError,
+    granite_post_attention, granite_pre_attention, linear, rms_norm, weight_in_major,
 };
 
 /// f32 resident KV element type for the Metal reuse path. f32 (not f16) keeps
@@ -423,8 +414,8 @@ fn granite_host_kv_quoted_bytes(
 
 /// A prefilled, persistent Granite decoder ready to emit one incremental
 /// single-token step at a time. Construct with [`new`](Self::new), seed with
-/// [`prefill`](Self::prefill), then call [`decode_step`](Self::decode_step) once
-/// per generated token.
+/// [`prefill`](Self::prefill), then call [`decode_step_from_embedding`](Self::decode_step_from_embedding)
+/// (or the direct-GPU token-id path) once per generated token.
 pub(crate) struct GraniteSpeechDecodeSession {
     /// Build-once/re-run single-token decode graph for the Metal reuse path
     /// (`None` until the first reused step builds it, and on CPU / scheduler-on
@@ -437,23 +428,20 @@ pub(crate) struct GraniteSpeechDecodeSession {
     reuse_mode: GgmlDecodeReuseMode,
     config: GraniteSpeechDecoderConfig,
     runner: GgmlCpuGraphRunner,
-    weights: GraniteDecoderWeights,
+    weights: GraniteDecoderLoadedWeights,
     /// Canonical token-major embedding matrix bound inside `_loaded`. Direct
-    /// GPU decode consumes token ids through `get_rows`; CPU and synthetic
-    /// f32-arena sessions keep using their existing host embedding provider.
+    /// GPU decode consumes token ids through `get_rows`; CPU sessions use
+    /// their existing host embedding gather fallback.
     device_token_embedding: Option<GraniteDeviceTokenEmbedding>,
     /// Kept alive so the keep-quantized `weights`' zero-copy handles (raw
     /// pointers into this context's mmap-backed backend buffer) stay valid for
-    /// the session's lifetime. `None` on the f32-arena path (the arena owns its
-    /// own storage inside `weights`). Declared after `weights` so `weights`
-    /// drops first.
+    /// the session's lifetime. Declared after `weights` so `weights` drops
+    /// first.
     ///
-    /// The session holds NO borrow of the weight provider: `new`/`new_keep_quantized`
-    /// consult it transiently (arena upload / not at all), and `decode_step`
-    /// takes the provider as a call argument. That keeps the whole session
-    /// owned (no lifetime), so a keep-quantized instance -- runner plus the
-    /// mmap'd loaded context plus its zero-copy bound weights -- can live in
-    /// the cross-request resident cache (`executor::GraniteSpeechPreparedRuntime`).
+    /// The session holds NO borrow of any weight provider, so a keep-quantized
+    /// instance -- runner plus the mmap'd loaded context plus its zero-copy
+    /// bound weights -- can live in the cross-request resident cache
+    /// (`executor::GraniteSpeechPreparedRuntime`).
     _loaded: Option<GgmlLoadedWeightContext>,
     /// Transactionally admitted token-major CPU-path K/V. `None` for the
     /// resident-only GPU path. The owner drops its Vec payloads before its
@@ -533,13 +521,6 @@ impl GraniteReusableDecodeInput<'_> {
     }
 }
 
-fn map_device_top1_token(
-    token_id: i32,
-    vocab_size: usize,
-) -> Result<u32, GraniteSpeechDecoderError> {
-    device_top1_token_id(token_id, vocab_size).map_err(map_ggml("device_top1_map_token"))
-}
-
 impl GraniteSpeechDecodeSession {
     pub(crate) fn quoted_retained_system_memory_bytes(
         config: &GraniteSpeechDecoderConfig,
@@ -556,36 +537,6 @@ impl GraniteSpeechDecodeSession {
         _output_mode: DeviceGreedyStepOutputMode,
     ) -> Result<u64, String> {
         Ok(0)
-    }
-
-    pub(crate) fn construction_transient_system_memory_bytes(&self) -> Result<u64, String> {
-        Self::quoted_construction_transient_system_memory_bytes(
-            &self.config,
-            self.greedy_step_output_mode,
-        )
-    }
-
-    /// Build the runner and upload every decoder weight once. No prefill yet.
-    /// `provider` is consulted transiently here (to fill the f32 arena) and is
-    /// not retained; `decode_step` takes it again per call for the token embed.
-    pub(crate) fn new(
-        config: GraniteSpeechDecoderConfig,
-        provider: &HashMap<String, Vec<f32>>,
-        backend: GgmlCpuGraphBackend,
-    ) -> Result<Self, GraniteSpeechDecoderError> {
-        let graph_config = decoder_graph_config(backend);
-        let runner =
-            GgmlCpuGraphRunner::new(graph_config).map_err(map_ggml("session_runner_init"))?;
-        let weights = GraniteDecoderWeightArena::load(&runner, &config, provider)?;
-        Self::assemble(
-            config,
-            runner,
-            GraniteDecoderWeights::Arena(Box::new(weights)),
-            None,
-            None,
-            DeviceGreedyStepOutputMode::FullLogits,
-            GgmlDecodeReuseMode::FreshGraph,
-        )
     }
 
     /// Keep-quantized session: bind every decoder weight zero-copy from the
@@ -639,7 +590,7 @@ impl GraniteSpeechDecodeSession {
         Self::assemble(
             config,
             runner,
-            GraniteDecoderWeights::Loaded(weights),
+            weights,
             device_token_embedding,
             Some(loaded),
             greedy_step_output_mode,
@@ -650,7 +601,7 @@ impl GraniteSpeechDecodeSession {
     fn assemble(
         config: GraniteSpeechDecoderConfig,
         runner: GgmlCpuGraphRunner,
-        weights: GraniteDecoderWeights,
+        weights: GraniteDecoderLoadedWeights,
         device_token_embedding: Option<GraniteDeviceTokenEmbedding>,
         loaded: Option<GgmlLoadedWeightContext>,
         greedy_step_output_mode: DeviceGreedyStepOutputMode,
@@ -714,7 +665,7 @@ impl GraniteSpeechDecodeSession {
     /// `embeddings` (`[n_tokens, hidden_size]`, row-major, pre-`embedding_multiplier`),
     /// persist every layer's post-RoPE K/V, and return the logits row for the
     /// token immediately following the prompt (i.e. the first generated token's
-    /// distribution). Same op sequence as `decoder_graph::prefill_logits_from_embeddings`.
+    /// distribution).
     pub(crate) fn prefill(
         &mut self,
         embeddings: &[f32],
@@ -877,22 +828,8 @@ impl GraniteSpeechDecodeSession {
         Ok(Some(output))
     }
 
-    /// Run one incremental decode step for `new_token_id` (the position it
-    /// occupies is the current cache length), append its K/V, and return the
-    /// logits row for the NEXT token.
-    pub(crate) fn decode_step(
-        &mut self,
-        new_token_id: u32,
-        provider: &HashMap<String, Vec<f32>>,
-    ) -> Result<Vec<f32>, GraniteSpeechDecoderError> {
-        self.ensure_can_decode_step()?;
-        let embed_row = embed_token_row(&self.config, provider, new_token_id)?.to_vec();
-        self.decode_step_from_embedding_unchecked(&embed_row)
-    }
-
-    /// Advance one token from a caller-supplied embedding row. Production
-    /// uses this seam with the mmap-backed shared token table, while the
-    /// host-`HashMap` test path above remains an exact numerical oracle.
+    /// Advance one token from a caller-supplied embedding row. Production uses
+    /// this seam with the mmap-backed shared token table.
     pub(crate) fn decode_step_from_embedding(
         &mut self,
         embed_row: &[f32],
@@ -1353,7 +1290,7 @@ impl GraniteSpeechDecodeSession {
 /// transactionally admitted token-major host owner.
 fn run_prefill_graph(
     runner: &mut GgmlCpuGraphRunner,
-    weights: &GraniteDecoderWeights,
+    weights: &GraniteDecoderLoadedWeights,
     config: &GraniteSpeechDecoderConfig,
     embeddings: &[f32],
     n_tokens: usize,
@@ -1593,7 +1530,7 @@ enum GraniteResidentPrefillUpload<'a> {
 
 fn run_prefill_graph_seeding_resident(
     runner: &mut GgmlCpuGraphRunner,
-    weights: &GraniteDecoderWeights,
+    weights: &GraniteDecoderLoadedWeights,
     config: &GraniteSpeechDecoderConfig,
     resident_kv: &LlmResidentKvArena,
     input: GraniteResidentPrefillInput<'_>,
@@ -1905,7 +1842,7 @@ fn run_prefill_graph_seeding_resident(
 #[allow(clippy::too_many_arguments)]
 fn run_decode_step_graph(
     runner: &mut GgmlCpuGraphRunner,
-    weights: &GraniteDecoderWeights,
+    weights: &GraniteDecoderLoadedWeights,
     config: &GraniteSpeechDecoderConfig,
     embed_row: &[f32],
     seq_len: usize,
@@ -2170,11 +2107,13 @@ fn run_decode_step_graph(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
+    use std::collections::{BTreeMap, HashMap};
 
     use super::*;
-    use crate::ggml_runtime::GgmlCpuGraphBackend;
-    use crate::models::granite_speech::decoder_graph::prefill_logits;
+    use crate::ggml_runtime::{
+        GgmlCpuGraphBackend, GgufRuntimeSourcePreflight, GgufWriteTensor, GgufWriteTensorType,
+        write_gguf_file_v0,
+    };
 
     /// Deterministic pseudo-random f32 generator (xorshift64*, no `rand` dep),
     /// values scaled into `[-amp, amp)` so a two-layer forward stays finite.
@@ -2289,6 +2228,103 @@ mod tests {
         weights
     }
 
+    /// Write the synthetic decoder weights into a minimal GGUF file so the
+    /// production keep-quantized session can bind them through a real preflight.
+    fn tiny_preflight(
+        config: &GraniteSpeechDecoderConfig,
+        weights: &HashMap<String, Vec<f32>>,
+    ) -> (tempfile::TempDir, GgufRuntimeSourcePreflight) {
+        let d = config.hidden_size as u64;
+        let q_width = (config.num_heads * config.head_dim) as u64;
+        let kv_width = (config.num_kv_heads * config.head_dim) as u64;
+        let inter = config.intermediate_size as u64;
+        let vocab = config.vocab_size as u64;
+        let mut tensors = Vec::with_capacity(weights.len());
+        for (name, values) in weights {
+            let dims = if name.ends_with("embed_tokens.weight") || name.ends_with("lm_head.weight")
+            {
+                vec![d, vocab]
+            } else if name.ends_with("input_layernorm.weight")
+                || name.ends_with("post_attention_layernorm.weight")
+                || name.ends_with("model.norm.weight")
+            {
+                vec![d]
+            } else if name.ends_with("self_attn.q_proj.weight") {
+                vec![d, q_width]
+            } else if name.ends_with("self_attn.k_proj.weight")
+                || name.ends_with("self_attn.v_proj.weight")
+            {
+                vec![d, kv_width]
+            } else if name.ends_with("self_attn.o_proj.weight") {
+                vec![q_width, d]
+            } else if name.ends_with("mlp.gate_proj.weight") || name.ends_with("mlp.up_proj.weight")
+            {
+                vec![d, inter]
+            } else if name.ends_with("mlp.down_proj.weight") {
+                vec![inter, d]
+            } else {
+                panic!("unexpected tiny granite weight '{name}'");
+            };
+            let mut data = Vec::with_capacity(values.len() * std::mem::size_of::<f32>());
+            for value in values {
+                data.extend_from_slice(&value.to_le_bytes());
+            }
+            tensors.push(GgufWriteTensor {
+                name: name.clone(),
+                dims,
+                tensor_type: GgufWriteTensorType::F32,
+                data,
+            });
+        }
+        tensors.sort_by(|a, b| a.name.cmp(&b.name));
+        let dir = tempfile::tempdir().expect("tiny GGUF dir");
+        let path = dir.path().join("tiny-granite.gguf");
+        write_gguf_file_v0(&path, &BTreeMap::new(), &tensors).expect("write tiny granite GGUF");
+        let preflight =
+            crate::models::runtime_preflight::load_runtime_source_metadata_and_tensor_index(&path)
+                .expect("tiny preflight");
+        (dir, preflight)
+    }
+
+    fn new_tiny_session(
+        config: &GraniteSpeechDecoderConfig,
+        preflight: &GgufRuntimeSourcePreflight,
+    ) -> GraniteSpeechDecodeSession {
+        GraniteSpeechDecodeSession::new_keep_quantized_from_preflight(
+            *config,
+            preflight,
+            None,
+            GgmlCpuGraphBackend::Cpu,
+            DeviceGreedyStepOutputMode::FullLogits,
+            GgmlDecodeReuseMode::FreshGraph,
+        )
+        .expect("session")
+    }
+
+    fn embed_row(
+        config: &GraniteSpeechDecoderConfig,
+        weights: &HashMap<String, Vec<f32>>,
+        token_id: u32,
+    ) -> Vec<f32> {
+        let table = weights
+            .get("language_model.model.embed_tokens.weight")
+            .expect("tiny embedding table");
+        let start = token_id as usize * config.hidden_size;
+        table[start..start + config.hidden_size].to_vec()
+    }
+
+    fn sequence_embeddings(
+        config: &GraniteSpeechDecoderConfig,
+        weights: &HashMap<String, Vec<f32>>,
+        token_ids: &[u32],
+    ) -> Vec<f32> {
+        let mut embeddings = Vec::with_capacity(token_ids.len() * config.hidden_size);
+        for &token_id in token_ids {
+            embeddings.extend_from_slice(&embed_row(config, weights, token_id));
+        }
+        embeddings
+    }
+
     fn argmax(logits: &[f32]) -> u32 {
         logits
             .iter()
@@ -2297,19 +2333,6 @@ mod tests {
                 if v > best_v { (i, v) } else { (best_i, best_v) }
             })
             .0 as u32
-    }
-
-    /// Full-recompute reference last-position logits over `token_ids`, using the
-    /// one-shot `prefill_logits` (the path this session replaces).
-    fn recompute_last_logits(
-        config: &GraniteSpeechDecoderConfig,
-        weights: &HashMap<String, Vec<f32>>,
-        token_ids: &[u32],
-    ) -> Vec<f32> {
-        let out = prefill_logits(config, weights, token_ids, GgmlCpuGraphBackend::Cpu)
-            .expect("full recompute prefill");
-        let last_start = (out.n_tokens - 1) * out.vocab_size;
-        out.logits[last_start..last_start + out.vocab_size].to_vec()
     }
 
     fn assert_bit_identical(step: usize, incremental: &[f32], recompute: &[f32]) {
@@ -2374,30 +2397,23 @@ mod tests {
     }
 
     /// The load-bearing correctness gate: the incremental KV-cache session must
-    /// reproduce the one-shot full recompute's logits BIT-FOR-BIT at every step
-    /// (which also forces identical greedy token choices). Runs entirely on
-    /// synthetic weights, so it needs no external checkpoint and runs in CI.
+    /// reproduce a fresh full-prefill recompute's logits BIT-FOR-BIT at every
+    /// step (which also forces identical greedy token choices). Runs through the
+    /// production keep-quantized weight path on synthetic weights, so it needs
+    /// no external checkpoint and runs in CI.
     #[test]
     fn granite_incremental_decode_matches_full_recompute_bit_exact() {
         let config = tiny_config();
         let weights = build_tiny_weights(&config);
+        let (_dir, preflight) = tiny_preflight(&config, &weights);
         let prompt: Vec<u32> = vec![1, 7, 3, 42, 5, 9];
 
-        // Prompt embeddings (raw, pre-`embedding_multiplier`) for the session.
-        let mut prompt_embeddings = Vec::with_capacity(prompt.len() * config.hidden_size);
-        for &id in &prompt {
-            prompt_embeddings
-                .extend_from_slice(embed_token_row(&config, &weights, id).expect("embed prompt"));
-        }
-
-        let mut session =
-            GraniteSpeechDecodeSession::new(config, &weights, GgmlCpuGraphBackend::Cpu)
-                .expect("session");
+        let prompt_embeddings = sequence_embeddings(&config, &weights, &prompt);
         let logical_positions = prompt.len() + 8;
         let capacity = GraniteSpeechKvCacheCapacity::new(logical_positions, logical_positions + 4)
             .expect("test capacity");
 
-        // Step 0: prefill logits vs full recompute over the prompt alone.
+        let mut session = new_tiny_session(&config, &preflight);
         let inc0 = session
             .prefill(&prompt_embeddings, prompt.len(), capacity)
             .expect("prefill");
@@ -2426,7 +2442,11 @@ mod tests {
             .map(|history| (history.as_ptr(), history.capacity()))
             .collect();
         assert_eq!(session.logical_capacity, logical_positions);
-        let ref0 = recompute_last_logits(&config, &weights, &prompt);
+
+        let mut reference = new_tiny_session(&config, &preflight);
+        let ref0 = reference
+            .prefill(&prompt_embeddings, prompt.len(), capacity)
+            .expect("reference prefill");
         assert_bit_identical(0, &inc0, &ref0);
         assert_eq!(session.cached_positions(), prompt.len());
 
@@ -2437,16 +2457,21 @@ mod tests {
         for step in 1..=8usize {
             let token = argmax(&next_logits);
             generated.push(token);
+            let embedding = embed_row(&config, &weights, token);
 
             let inc = session
-                .decode_step(token, &weights)
+                .decode_step_from_embedding(&embedding)
                 .expect("incremental decode step");
 
             let mut sequence = prompt.clone();
             sequence.extend_from_slice(&generated);
-            let reference = recompute_last_logits(&config, &weights, &sequence);
+            let full_embeddings = sequence_embeddings(&config, &weights, &sequence);
+            let mut recompute = new_tiny_session(&config, &preflight);
+            let reference_logits = recompute
+                .prefill(&full_embeddings, sequence.len(), capacity)
+                .expect("full recompute prefill");
 
-            assert_bit_identical(step, &inc, &reference);
+            assert_bit_identical(step, &inc, &reference_logits);
             assert_eq!(session.cached_positions(), prompt.len() + generated.len());
             let host_kv = session.host_kv.as_ref().expect("CPU host KV owner");
             assert!(

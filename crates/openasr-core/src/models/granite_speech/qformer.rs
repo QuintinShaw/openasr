@@ -26,10 +26,6 @@
 //! candidate to hoist into a shared `nn::qformer` builder -- do not
 //! pre-emptively generalize it before that second consumer exists.
 
-#![allow(dead_code)]
-
-use std::collections::HashMap;
-
 use crate::ggml_runtime::{
     GgmlCpuGraphBackend, GgmlCpuGraphBuilder, GgmlCpuGraphConfig, GgmlCpuGraphError,
     GgmlCpuGraphRunner, GgmlCpuTensor, GgmlLoadedTensor, GgmlLoadedWeightContext, GgmlStaticTensor,
@@ -43,12 +39,6 @@ pub(crate) enum GraniteSpeechProjectorError {
     Shape { reason: String },
     #[error("granite-speech projector missing weight tensor '{name}'")]
     MissingWeight { name: String },
-    #[error("granite-speech projector weight '{name}' has {actual} values, expected {expected}")]
-    WeightLen {
-        name: String,
-        expected: usize,
-        actual: usize,
-    },
     #[error("granite-speech projector weight '{name}' could not be read: {reason}")]
     WeightRead { name: String, reason: String },
     #[error("granite-speech projector GGML backend failed at {stage}: {source}")]
@@ -210,16 +200,6 @@ impl GraniteSpeechProjectorRuntime {
     }
 }
 
-pub(crate) trait GraniteSpeechProjectorWeightProvider {
-    fn tensor(&self, name: &str) -> Option<&[f32]>;
-}
-
-impl GraniteSpeechProjectorWeightProvider for HashMap<String, Vec<f32>> {
-    fn tensor(&self, name: &str) -> Option<&[f32]> {
-        self.get(name).map(Vec::as_slice)
-    }
-}
-
 struct QformerLayerWeights<'a> {
     self_q_w: GgmlCpuTensor<'a>,
     self_q_b: GgmlCpuTensor<'a>,
@@ -256,115 +236,6 @@ struct ProjectorWeights<'a> {
     layers: Vec<QformerLayerWeights<'a>>,
     linear_w: GgmlCpuTensor<'a>,
     linear_b: GgmlCpuTensor<'a>,
-}
-
-struct WeightBuilder<'p> {
-    provider: &'p dyn GraniteSpeechProjectorWeightProvider,
-    uploads: Vec<(GgmlStaticTensor, &'p [f32], &'static str)>,
-}
-
-impl<'p> WeightBuilder<'p> {
-    fn new(provider: &'p dyn GraniteSpeechProjectorWeightProvider) -> Self {
-        Self {
-            provider,
-            uploads: Vec::new(),
-        }
-    }
-
-    fn fetch(&self, name: &str, expected: usize) -> Result<&'p [f32], GraniteSpeechProjectorError> {
-        let data = self.provider.tensor(name).ok_or_else(|| {
-            GraniteSpeechProjectorError::MissingWeight {
-                name: name.to_string(),
-            }
-        })?;
-        if data.len() != expected {
-            return Err(GraniteSpeechProjectorError::WeightLen {
-                name: name.to_string(),
-                expected,
-                actual: data.len(),
-            });
-        }
-        Ok(data)
-    }
-
-    fn w1<'a>(
-        &mut self,
-        arena: &GgmlStaticTensorArena,
-        name: &str,
-        len: usize,
-    ) -> Result<GgmlCpuTensor<'a>, GraniteSpeechProjectorError> {
-        let data = self.fetch(name, len)?;
-        let handle = arena
-            .new_tensor_1d_f32(len, "granite_speech_proj_weight")
-            .map_err(ggml_err("weight_alloc_1d"))?;
-        self.uploads
-            .push((handle, data, "granite_speech_proj_weight"));
-        Ok(arena.graph_tensor(handle))
-    }
-
-    fn w2<'a>(
-        &mut self,
-        arena: &GgmlStaticTensorArena,
-        name: &str,
-        ne0: usize,
-        ne1: usize,
-    ) -> Result<GgmlCpuTensor<'a>, GraniteSpeechProjectorError> {
-        let data = self.fetch(name, ne0 * ne1)?;
-        let handle = arena
-            .new_tensor_2d_f32(ne0, ne1, "granite_speech_proj_weight")
-            .map_err(ggml_err("weight_alloc_2d"))?;
-        self.uploads
-            .push((handle, data, "granite_speech_proj_weight"));
-        Ok(arena.graph_tensor(handle))
-    }
-
-    fn upload(&self, arena: &mut GgmlStaticTensorArena) -> Result<(), GraniteSpeechProjectorError> {
-        for (handle, data, name) in &self.uploads {
-            arena
-                .set_f32_slice(*handle, data, name)
-                .map_err(ggml_err("upload_weight"))?;
-        }
-        Ok(())
-    }
-}
-
-fn build_layer_weights<'a, 'p>(
-    arena: &GgmlStaticTensorArena,
-    builder: &mut WeightBuilder<'p>,
-    config: &GraniteSpeechProjectorConfig,
-    index: usize,
-) -> Result<QformerLayerWeights<'a>, GraniteSpeechProjectorError> {
-    let d = config.encoder_hidden_size;
-    let inter = config.intermediate_size;
-    let p = |suffix: &str| format!("projector.qformer.encoder.layer.{index}.{suffix}");
-    Ok(QformerLayerWeights {
-        self_q_w: builder.w2(arena, &p("attention.attention.query.weight"), d, d)?,
-        self_q_b: builder.w1(arena, &p("attention.attention.query.bias"), d)?,
-        self_k_w: builder.w2(arena, &p("attention.attention.key.weight"), d, d)?,
-        self_k_b: builder.w1(arena, &p("attention.attention.key.bias"), d)?,
-        self_v_w: builder.w2(arena, &p("attention.attention.value.weight"), d, d)?,
-        self_v_b: builder.w1(arena, &p("attention.attention.value.bias"), d)?,
-        self_out_w: builder.w2(arena, &p("attention.output.dense.weight"), d, d)?,
-        self_out_b: builder.w1(arena, &p("attention.output.dense.bias"), d)?,
-        self_out_norm_w: builder.w1(arena, &p("attention.output.LayerNorm.weight"), d)?,
-        self_out_norm_b: builder.w1(arena, &p("attention.output.LayerNorm.bias"), d)?,
-        cross_q_w: builder.w2(arena, &p("crossattention.attention.query.weight"), d, d)?,
-        cross_q_b: builder.w1(arena, &p("crossattention.attention.query.bias"), d)?,
-        cross_k_w: builder.w2(arena, &p("crossattention.attention.key.weight"), d, d)?,
-        cross_k_b: builder.w1(arena, &p("crossattention.attention.key.bias"), d)?,
-        cross_v_w: builder.w2(arena, &p("crossattention.attention.value.weight"), d, d)?,
-        cross_v_b: builder.w1(arena, &p("crossattention.attention.value.bias"), d)?,
-        cross_out_w: builder.w2(arena, &p("crossattention.output.dense.weight"), d, d)?,
-        cross_out_b: builder.w1(arena, &p("crossattention.output.dense.bias"), d)?,
-        cross_out_norm_w: builder.w1(arena, &p("crossattention.output.LayerNorm.weight"), d)?,
-        cross_out_norm_b: builder.w1(arena, &p("crossattention.output.LayerNorm.bias"), d)?,
-        ffn_up_w: builder.w2(arena, &p("intermediate_query.dense.weight"), d, inter)?,
-        ffn_up_b: builder.w1(arena, &p("intermediate_query.dense.bias"), inter)?,
-        ffn_down_w: builder.w2(arena, &p("output_query.dense.weight"), inter, d)?,
-        ffn_down_b: builder.w1(arena, &p("output_query.dense.bias"), d)?,
-        ffn_out_norm_w: builder.w1(arena, &p("output_query.LayerNorm.weight"), d)?,
-        ffn_out_norm_b: builder.w1(arena, &p("output_query.LayerNorm.bias"), d)?,
-    })
 }
 
 fn loaded_tensor<'a>(
@@ -643,55 +514,7 @@ fn qformer_layer<'a>(
 
 pub(crate) struct GraniteSpeechProjectorOutput {
     pub tokens: usize,
-    pub dim: usize,
     pub projected: Vec<f32>,
-}
-
-/// Build and run the full Q-Former projector graph on the CPU backend.
-/// `encoder_out` is the Conformer encoder's `[frames, encoder_hidden_size]`
-/// row-major output (see `encoder_graph::encode`'s `encoder_out`).
-pub(crate) fn project(
-    config: &GraniteSpeechProjectorConfig,
-    provider: &dyn GraniteSpeechProjectorWeightProvider,
-    encoder_out: &[f32],
-    frames: usize,
-    backend: GgmlCpuGraphBackend,
-) -> Result<GraniteSpeechProjectorOutput, GraniteSpeechProjectorError> {
-    let d_model = config.encoder_hidden_size;
-    let num_queries = config.num_queries();
-    let graph_config = projector_graph_config(backend);
-    let mut runner = GgmlCpuGraphRunner::new(graph_config).map_err(ggml_err("runner_init"))?;
-    let tensor_count = 32 + 48 * config.num_hidden_layers;
-    let arena_bytes = GgmlCpuGraphConfig::metadata_context_bytes(tensor_count);
-    let arena = runner
-        .start_static_tensor_arena(arena_bytes)
-        .map_err(ggml_err("static_tensor_arena"))?;
-    let mut builder = WeightBuilder::new(provider);
-    let query = builder.w2(&arena, "projector.query", d_model, num_queries)?;
-    let qformer_layernorm_w = builder.w1(&arena, "projector.qformer.layernorm.weight", d_model)?;
-    let qformer_layernorm_b = builder.w1(&arena, "projector.qformer.layernorm.bias", d_model)?;
-    let mut layers = Vec::with_capacity(config.num_hidden_layers);
-    for index in 0..config.num_hidden_layers {
-        layers.push(build_layer_weights(&arena, &mut builder, config, index)?);
-    }
-    let linear_w = builder.w2(
-        &arena,
-        "projector.linear.weight",
-        d_model,
-        config.llm_hidden_size,
-    )?;
-    let linear_b = builder.w1(&arena, "projector.linear.bias", config.llm_hidden_size)?;
-    let mut arena = arena;
-    builder.upload(&mut arena)?;
-    let weights = ProjectorWeights {
-        query,
-        qformer_layernorm_w,
-        qformer_layernorm_b,
-        layers,
-        linear_w,
-        linear_b,
-    };
-    run_projector_graph(&mut runner, config, &weights, encoder_out, frames)
 }
 
 fn run_projector_graph<'a>(
@@ -818,7 +641,6 @@ fn run_projector_graph<'a>(
 
     Ok(GraniteSpeechProjectorOutput {
         tokens: num_queries * nblocks,
-        dim: config.llm_hidden_size,
         projected: out,
     })
 }

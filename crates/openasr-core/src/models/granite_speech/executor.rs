@@ -22,8 +22,6 @@
 //! session yet) -- no new streaming-specific logic, and no claim of
 //! streaming-tuned latency.
 
-#![allow(dead_code)]
-
 use std::borrow::Cow;
 use std::sync::{Arc, Mutex};
 
@@ -478,7 +476,7 @@ impl GraniteSpeechGgmlExecutor {
             let encoder_result =
                 prepared
                     .encoder
-                    .encode(&prepared.encoder_config, &features, frames, false);
+                    .encode(&prepared.encoder_config, &features, frames);
             let encoder_release = prepared.encoder.release_transient_compute_memory();
             let encoder_output = match (encoder_result, encoder_release) {
                 (Ok(output), Ok(())) => output,
@@ -1312,10 +1310,10 @@ mod tests {
     /// both cold and warm prepared runtimes.
     ///
     /// Transcript-vs-reference correctness (that the decode produces the RIGHT
-    /// text) is covered separately by the llama.cpp-reference goldens in
-    /// `decode_executor` (en/ja/kwb) and the bit-exact incremental-session gate
-    /// in `decode_session`; this test isolates the "reuse == fresh" invariant
-    /// the resident cache adds, which those do not exercise.
+    /// text) is covered by the reference fixtures and the bit-exact
+    /// incremental-session gate in `decode_session`; this test isolates the
+    /// "reuse == fresh" invariant the resident cache adds, which those do not
+    /// exercise.
     #[test]
     #[ignore = "requires a private multi-GB granite-speech .oasr pack via \
                 OPENASR_GRANITE_SPEECH_PACK and a Metal-capable host"]

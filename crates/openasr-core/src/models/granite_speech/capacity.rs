@@ -425,6 +425,24 @@ mod tests {
     use super::*;
     use crate::capacity::topology::{DecoderStatePlan, InvocationEnvelope, StateKind};
 
+    fn decoder_config() -> GraniteSpeechDecoderConfig {
+        GraniteSpeechDecoderConfig {
+            hidden_size: 2048,
+            num_layers: 40,
+            num_heads: 16,
+            num_kv_heads: 4,
+            head_dim: 128,
+            intermediate_size: 4096,
+            vocab_size: 100353,
+            rms_norm_eps: 1.0e-5,
+            rope_theta: 10000.0,
+            attention_multiplier: 0.0078125,
+            embedding_multiplier: 12.0,
+            residual_multiplier: 0.22,
+            logits_scaling: 8.0,
+        }
+    }
+
     #[test]
     fn shipped_geometry_is_ten_audio_tokens_per_second() {
         assert_eq!(granite_speech_audio_tokens_per_second(), 10.0);
@@ -521,7 +539,7 @@ mod tests {
         );
         let plan = DecoderStatePlan::for_envelope(
             &GraniteSpeechDecoderStateTopology::new(
-                GraniteSpeechDecoderConfig::granite_speech_4_1_2b(),
+                decoder_config(),
                 projector,
                 GraniteSpeechKvResidence::Resident,
                 GRANITE_SPEECH_FIXED_PROMPT_TOKENS,
@@ -542,7 +560,7 @@ mod tests {
         let rate = NonZeroU32::new(GRANITE_SPEECH_SAMPLE_RATE_HZ).unwrap();
         let projector = GraniteSpeechProjectorConfig::granite_speech_4_1_2b();
         let topology = GraniteSpeechDecoderStateTopology::new(
-            GraniteSpeechDecoderConfig::granite_speech_4_1_2b(),
+            decoder_config(),
             projector,
             GraniteSpeechKvResidence::Resident,
             GRANITE_SPEECH_FIXED_PROMPT_TOKENS,
@@ -606,7 +624,7 @@ mod tests {
         assert!(matches!(
             DecoderStatePlan::for_envelope(
                 &GraniteSpeechDecoderStateTopology::new(
-                    GraniteSpeechDecoderConfig::granite_speech_4_1_2b(),
+                    decoder_config(),
                     projector,
                     GraniteSpeechKvResidence::Resident,
                     fixed_prompt_tokens,
@@ -635,7 +653,7 @@ mod tests {
         let projector = GraniteSpeechProjectorConfig::granite_speech_4_1_2b();
         let baseline = DecoderStatePlan::for_envelope(
             &GraniteSpeechDecoderStateTopology::new(
-                GraniteSpeechDecoderConfig::granite_speech_4_1_2b(),
+                decoder_config(),
                 projector,
                 GraniteSpeechKvResidence::Resident,
                 GRANITE_SPEECH_FIXED_PROMPT_TOKENS,
@@ -645,7 +663,7 @@ mod tests {
         .unwrap();
         let keyword_prompt = DecoderStatePlan::for_envelope(
             &GraniteSpeechDecoderStateTopology::new(
-                GraniteSpeechDecoderConfig::granite_speech_4_1_2b(),
+                decoder_config(),
                 projector,
                 GraniteSpeechKvResidence::Resident,
                 GRANITE_SPEECH_FIXED_PROMPT_TOKENS + 7,

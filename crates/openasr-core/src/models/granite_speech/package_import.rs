@@ -581,9 +581,10 @@ mod tests {
         // token array + merge list, just from different files).
         let gguf_metadata =
             crate::ggml_runtime::read_gguf_metadata(&output_root).expect("gguf metadata");
-        let gguf_tokenizer =
-            super::super::tokenizer::GraniteSpeechTokenizer::from_gguf_metadata(&gguf_metadata)
-                .expect("tokenizer from gguf metadata");
+        let gguf_tokenizer = super::super::tokenizer::GraniteSpeechTokenizer::from_preflight(
+            &std::sync::Arc::new(gguf_metadata),
+        )
+        .expect("tokenizer from gguf metadata");
         let source_tokenizer =
             super::super::tokenizer::GraniteSpeechTokenizer::from_source_files(&source_root)
                 .expect("tokenizer from source files");
