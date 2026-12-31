@@ -252,7 +252,10 @@ impl ModelStages for FireRedStages {
         }
     }
 
-    fn load_model(proof: &GgufRuntimeSourcePreflight) -> Result<Self::ModelData, Self::Error> {
+    fn load_model(
+        proof: &GgufRuntimeSourcePreflight,
+        _: GgmlCpuGraphBackend,
+    ) -> Result<Self::ModelData, Self::Error> {
         let cmvn_error = |e: crate::ggml_runtime::GgufTensorDataReadError| {
             FireRedLlmExecutorError::Cmvn(e.to_string())
         };
@@ -276,8 +279,9 @@ impl ModelStages for FireRedStages {
 
     fn build_encoder(
         &self,
-        proof: &GgufRuntimeSourcePreflight,
+        model: &LoadedModel<Self::ModelData>,
     ) -> Result<Self::Encoder, Self::Error> {
+        let proof = &model.preflight;
         let backend = self.runtime.backend();
         let graph = FireRedEncoderGraphRuntime::new_from_preflight(proof, self.encoder, backend)
             .map_err(|e| FireRedLlmExecutorError::Encoder(e.to_string()))?;
@@ -292,8 +296,9 @@ impl ModelStages for FireRedStages {
 
     fn encoder_quote(
         &self,
-        proof: &GgufRuntimeSourcePreflight,
+        model: &LoadedModel<Self::ModelData>,
     ) -> Result<SystemMemoryAllocationQuote, Self::Error> {
+        let proof = &model.preflight;
         FireRedEncoderGraphRuntime::system_memory_quote(
             self.encoder,
             proof.runtime_source().content_id(),
@@ -314,8 +319,9 @@ impl ModelStages for FireRedStages {
 
     fn build_decoder(
         &self,
-        proof: &GgufRuntimeSourcePreflight,
+        model: &LoadedModel<Self::ModelData>,
     ) -> Result<Self::Decoder, Self::Error> {
+        let proof = &model.preflight;
         Ok(
             FireRedLlmDecoderRuntime::new_from_preflight_with_native_gqa(
                 proof,
@@ -327,8 +333,9 @@ impl ModelStages for FireRedStages {
 
     fn decoder_quote(
         &self,
-        proof: &GgufRuntimeSourcePreflight,
+        model: &LoadedModel<Self::ModelData>,
     ) -> Result<SystemMemoryAllocationQuote, Self::Error> {
+        let proof = &model.preflight;
         let reader = build_runtime_tensor_reader_from_preflight(proof)
             .map_err(|e| FireRedLlmExecutorError::Quote(e.to_string()))?;
         let (peak, retained) = quoted_firered_llm_decoder_system_memory_bytes(

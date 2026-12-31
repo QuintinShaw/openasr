@@ -250,49 +250,32 @@ impl ModelStages for XasrStages {
         }
     }
 
-    fn load_model(proof: &GgufRuntimeSourcePreflight) -> Result<XasrModel, XasrError> {
+    fn model_variant(backend: GgmlCpuGraphBackend) -> bool {
+        backend == GgmlCpuGraphBackend::Cpu
+    }
+
+    fn load_model(
+        proof: &GgufRuntimeSourcePreflight,
+        backend: GgmlCpuGraphBackend,
+    ) -> Result<XasrModel, XasrError> {
         Ok(XasrModel {
             _binding: SourceBinding::load(proof, "xasr-model")?,
-            cpu: None,
+            cpu: Self::model_variant(backend)
+                .then(|| XasrCpuWeights::load(proof))
+                .transpose()?,
         })
     }
 
-    fn model_variant(&self) -> bool {
-        self.config.backend == GgmlCpuGraphBackend::Cpu
-    }
-
-    fn load_model_for_stage(
-        &self,
-        proof: &GgufRuntimeSourcePreflight,
-    ) -> Result<XasrModel, XasrError> {
-        let mut model = Self::load_model(proof)?;
-        if self.model_variant() {
-            model.cpu = Some(XasrCpuWeights::load(proof)?);
-        }
-        Ok(model)
-    }
-
-    fn build_encoder_with_model(
-        &self,
-        proof: &GgufRuntimeSourcePreflight,
-        model: &XasrModel,
-    ) -> Result<Self::Encoder, XasrError> {
+    fn build_encoder(&self, model: &LoadedModel<XasrModel>) -> Result<Self::Encoder, XasrError> {
+        let proof = &model.preflight;
         if let Some(weights) = &model.cpu {
-            Ok(XasrZipformerPreparedRuntime::from_cpu_weights(
+            return Ok(XasrZipformerPreparedRuntime::from_cpu_weights(
                 weights,
                 proof,
                 self.config,
                 self.head,
-            )?)
-        } else {
-            self.build_encoder(proof)
+            )?);
         }
-    }
-
-    fn build_encoder(
-        &self,
-        proof: &GgufRuntimeSourcePreflight,
-    ) -> Result<Self::Encoder, XasrError> {
         let reader = build_runtime_tensor_reader_from_preflight(proof)
             .map_err(|e| XasrError::Runtime(e.to_string()))?;
         Ok(
@@ -307,12 +290,13 @@ impl ModelStages for XasrStages {
 
     fn encoder_quote(
         &self,
-        proof: &GgufRuntimeSourcePreflight,
+        model: &LoadedModel<XasrModel>,
     ) -> Result<SystemMemoryAllocationQuote, XasrError> {
-        if self.config.backend == GgmlCpuGraphBackend::Cpu {
+        if model.cpu.is_some() {
             return SystemMemoryAllocationQuote::new("xasr-shared-cpu-session", 0, 0)
                 .map_err(|e| XasrError::Runtime(e.to_string()));
         }
+        let proof = &model.preflight;
         xasr_runtime_system_memory_quote(
             proof.metadata(),
             proof.tensor_index(),
@@ -326,13 +310,13 @@ impl ModelStages for XasrStages {
         Ok(runtime.retained_system_memory_bytes)
     }
 
-    fn build_decoder(&self, _: &GgufRuntimeSourcePreflight) -> Result<(), XasrError> {
+    fn build_decoder(&self, _: &LoadedModel<XasrModel>) -> Result<(), XasrError> {
         Ok(())
     }
 
     fn decoder_quote(
         &self,
-        _: &GgufRuntimeSourcePreflight,
+        _: &LoadedModel<XasrModel>,
     ) -> Result<SystemMemoryAllocationQuote, XasrError> {
         SystemMemoryAllocationQuote::new("unit decoder", 0, 0)
             .map_err(|e| XasrError::Runtime(e.to_string()))

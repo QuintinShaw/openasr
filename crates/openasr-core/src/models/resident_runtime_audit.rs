@@ -140,12 +140,6 @@ const RESIDENT_CONSTRUCTION_PUBLICATION_INVENTORY: &[(
         ResidentSiteStatus::Active,
     ),
     (
-        ResidentSurface::Models,
-        "models/runtime_prepared_registry.rs",
-        "BuiltinPreparedRuntimeCache",
-        ResidentSiteStatus::Active,
-    ),
-    (
         ResidentSurface::GgmlRuntime,
         "ggml_runtime/backend_memory.rs",
         "BackendMemoryAbi",

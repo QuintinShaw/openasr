@@ -190,7 +190,10 @@ impl ModelStages for MimoStages {
     type Decoder = MimoLlmDecoderRuntime;
     type Error = MimoAsrExecutorError;
 
-    fn load_model(preflight: &GgufRuntimeSourcePreflight) -> Result<MimoModel, Self::Error> {
+    fn load_model(
+        preflight: &GgufRuntimeSourcePreflight,
+        _: crate::ggml_runtime::GgmlCpuGraphBackend,
+    ) -> Result<MimoModel, Self::Error> {
         let mel = parse_mimo_mel_metadata(preflight.metadata()).map_err(contract_error)?;
         let reader =
             build_runtime_tensor_reader_from_preflight(preflight).map_err(encoder_error)?;
@@ -212,8 +215,9 @@ impl ModelStages for MimoStages {
 
     fn build_encoder(
         &self,
-        preflight: &GgufRuntimeSourcePreflight,
+        model: &LoadedModel<Self::ModelData>,
     ) -> Result<MimoEncoder, Self::Error> {
+        let preflight = &model.preflight;
         let backend = self.runtime.backend();
         let reader =
             build_runtime_tensor_reader_from_preflight(preflight).map_err(encoder_error)?;
@@ -283,8 +287,9 @@ impl ModelStages for MimoStages {
 
     fn encoder_quote(
         &self,
-        proof: &GgufRuntimeSourcePreflight,
+        model: &LoadedModel<Self::ModelData>,
     ) -> Result<SystemMemoryAllocationQuote, Self::Error> {
+        let proof = &model.preflight;
         let backend = self.runtime.backend();
         let reader =
             build_runtime_tensor_reader_from_preflight(proof).map_err(capacity_error_display)?;
@@ -351,8 +356,9 @@ impl ModelStages for MimoStages {
 
     fn build_decoder(
         &self,
-        proof: &GgufRuntimeSourcePreflight,
+        model: &LoadedModel<Self::ModelData>,
     ) -> Result<MimoLlmDecoderRuntime, Self::Error> {
+        let proof = &model.preflight;
         MimoLlmDecoderRuntime::new_from_preflight(proof, self.llm, self.runtime).map_err(|e| {
             MimoAsrExecutorError::DecoderFailed {
                 reason: e.to_string(),
@@ -362,8 +368,9 @@ impl ModelStages for MimoStages {
 
     fn decoder_quote(
         &self,
-        proof: &GgufRuntimeSourcePreflight,
+        model: &LoadedModel<Self::ModelData>,
     ) -> Result<SystemMemoryAllocationQuote, Self::Error> {
+        let proof = &model.preflight;
         let reader =
             build_runtime_tensor_reader_from_preflight(proof).map_err(capacity_error_display)?;
         let (peak, retained) = super::llm_transformer::quoted_mimo_llm_decoder_system_memory_bytes(

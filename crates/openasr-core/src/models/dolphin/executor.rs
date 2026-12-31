@@ -369,7 +369,10 @@ impl ModelStages for DolphinStages {
         }
     }
 
-    fn load_model(proof: &GgufRuntimeSourcePreflight) -> Result<Self::ModelData, Self::Error> {
+    fn load_model(
+        proof: &GgufRuntimeSourcePreflight,
+        _: GgmlCpuGraphBackend,
+    ) -> Result<Self::ModelData, Self::Error> {
         Ok(DolphinModel {
             metadata: Arc::clone(&proof.metadata),
             weights: load_table(proof, is_model_tensor, false)?,
@@ -378,8 +381,9 @@ impl ModelStages for DolphinStages {
 
     fn build_encoder(
         &self,
-        proof: &GgufRuntimeSourcePreflight,
+        model: &LoadedModel<Self::ModelData>,
     ) -> Result<Self::Encoder, Self::Error> {
+        let proof = &model.preflight;
         let weights = load_table(proof, is_encoder_tensor, self.mapped)?;
         let graph = DolphinEncoderRuntime::new(
             &self.encoder,
@@ -393,8 +397,9 @@ impl ModelStages for DolphinStages {
 
     fn build_decoder(
         &self,
-        proof: &GgufRuntimeSourcePreflight,
+        model: &LoadedModel<Self::ModelData>,
     ) -> Result<Self::Decoder, Self::Error> {
+        let proof = &model.preflight;
         let weights = load_table(proof, is_decoder_tensor, self.mapped)?;
         let ctc_head = DolphinCtcHeadRuntime::new(
             &weights,
@@ -410,8 +415,9 @@ impl ModelStages for DolphinStages {
 
     fn encoder_quote(
         &self,
-        proof: &GgufRuntimeSourcePreflight,
+        model: &LoadedModel<Self::ModelData>,
     ) -> Result<SystemMemoryAllocationQuote, Self::Error> {
+        let proof = &model.preflight;
         let (weights_peak, weights_retained) = DolphinRuntimeWeights::quoted_system_memory_bytes(
             proof.tensor_index(),
             self.mapped,
@@ -441,8 +447,9 @@ impl ModelStages for DolphinStages {
 
     fn decoder_quote(
         &self,
-        proof: &GgufRuntimeSourcePreflight,
+        model: &LoadedModel<Self::ModelData>,
     ) -> Result<SystemMemoryAllocationQuote, Self::Error> {
+        let proof = &model.preflight;
         let weights = DolphinRuntimeWeights::quoted_system_memory_bytes(
             proof.tensor_index(),
             self.mapped,

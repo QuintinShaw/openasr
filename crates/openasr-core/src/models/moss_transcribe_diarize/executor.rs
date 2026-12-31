@@ -216,7 +216,10 @@ impl ModelStages for MossStages {
     type Decoder = MossTdDecoderRuntime;
     type Error = MossTdExecutorError;
 
-    fn load_model(proof: &GgufRuntimeSourcePreflight) -> Result<MossTdTokenizer, Self::Error> {
+    fn load_model(
+        proof: &GgufRuntimeSourcePreflight,
+        _: GgmlCpuGraphBackend,
+    ) -> Result<MossTdTokenizer, Self::Error> {
         MossTdTokenizer::from_gguf_metadata(proof.metadata()).map_err(|e| {
             MossTdExecutorError::TokenizerBuildFailed {
                 reason: e.to_string(),
@@ -226,8 +229,9 @@ impl ModelStages for MossStages {
 
     fn build_encoder(
         &self,
-        proof: &GgufRuntimeSourcePreflight,
+        model: &LoadedModel<Self::ModelData>,
     ) -> Result<MossEncoder, Self::Error> {
+        let proof = &model.preflight;
         let reader = build_runtime_tensor_reader_from_preflight(proof).map_err(encoder_error)?;
         let weights = Arc::new(
             load_moss_encoder_weights_from_reader(&reader, self.config).map_err(encoder_error)?,
@@ -258,8 +262,9 @@ impl ModelStages for MossStages {
 
     fn encoder_quote(
         &self,
-        proof: &GgufRuntimeSourcePreflight,
+        model: &LoadedModel<Self::ModelData>,
     ) -> Result<SystemMemoryAllocationQuote, Self::Error> {
+        let proof = &model.preflight;
         let id = proof.runtime_source().content_id();
         let mut prepared = PreparedRuntimeQuoteBuilder::new::<MossEncoder>(id);
         MossEncoderWeights::add_system_memory_quote(
@@ -298,8 +303,9 @@ impl ModelStages for MossStages {
 
     fn build_decoder(
         &self,
-        proof: &GgufRuntimeSourcePreflight,
+        model: &LoadedModel<Self::ModelData>,
     ) -> Result<MossTdDecoderRuntime, Self::Error> {
+        let proof = &model.preflight;
         let reader = build_runtime_tensor_reader_from_preflight(proof).map_err(decoder_error)?;
         let contract = moss_td_qwen_decoder_contract(&self.decoder).map_err(contract)?;
         let plan =
@@ -326,8 +332,9 @@ impl ModelStages for MossStages {
 
     fn decoder_quote(
         &self,
-        proof: &GgufRuntimeSourcePreflight,
+        model: &LoadedModel<Self::ModelData>,
     ) -> Result<SystemMemoryAllocationQuote, Self::Error> {
+        let proof = &model.preflight;
         let reader = build_runtime_tensor_reader_from_preflight(proof).map_err(ownership)?;
         let contract = moss_td_qwen_decoder_contract(&self.decoder).map_err(contract)?;
         let (peak, bytes) =

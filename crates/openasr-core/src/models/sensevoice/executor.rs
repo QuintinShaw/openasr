@@ -149,7 +149,10 @@ impl ModelStages for SenseVoiceStages {
         }
     }
 
-    fn load_model(proof: &GgufRuntimeSourcePreflight) -> Result<Self::ModelData, Self::Error> {
+    fn load_model(
+        proof: &GgufRuntimeSourcePreflight,
+        _: GgmlCpuGraphBackend,
+    ) -> Result<Self::ModelData, Self::Error> {
         let metadata = parse_sensevoice_execution_metadata(proof.metadata())
             .map_err(|error| SenseVoiceError::Stage(error.to_string()))?;
         let reader = build_runtime_tensor_reader_from_preflight(proof)
@@ -166,8 +169,9 @@ impl ModelStages for SenseVoiceStages {
 
     fn build_encoder(
         &self,
-        proof: &GgufRuntimeSourcePreflight,
+        model: &LoadedModel<Self::ModelData>,
     ) -> Result<Self::Encoder, Self::Error> {
+        let proof = &model.preflight;
         let reader = build_runtime_tensor_reader_from_preflight(proof)
             .map_err(|error| SenseVoiceError::Stage(error.to_string()))?;
         let weights = load_sensevoice_encoder_weights(&reader, &self.metadata)
@@ -178,14 +182,15 @@ impl ModelStages for SenseVoiceStages {
             .map_err(|error| SenseVoiceError::Stage(error.to_string()))
     }
 
-    fn build_decoder(&self, _: &GgufRuntimeSourcePreflight) -> Result<(), Self::Error> {
+    fn build_decoder(&self, _: &LoadedModel<Self::ModelData>) -> Result<(), Self::Error> {
         Ok(())
     }
 
     fn encoder_quote(
         &self,
-        proof: &GgufRuntimeSourcePreflight,
+        model: &LoadedModel<Self::ModelData>,
     ) -> Result<SystemMemoryAllocationQuote, Self::Error> {
+        let proof = &model.preflight;
         let quote = || {
             let plan = plan_sensevoice_system_memory(proof.tensor_index(), self.metadata)?;
             let build = checked_sum(
@@ -208,7 +213,7 @@ impl ModelStages for SenseVoiceStages {
 
     fn decoder_quote(
         &self,
-        _: &GgufRuntimeSourcePreflight,
+        _: &LoadedModel<Self::ModelData>,
     ) -> Result<SystemMemoryAllocationQuote, Self::Error> {
         SystemMemoryAllocationQuote::new("sensevoice CTC owner", 0, 0)
             .map_err(|error| SenseVoiceError::Stage(error.to_string()))

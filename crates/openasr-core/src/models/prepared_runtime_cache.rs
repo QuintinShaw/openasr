@@ -424,6 +424,7 @@ impl<T: HostNeutralPreparedRuntime> PreparedRuntimeCache<T> {
     /// Probe an already-admitted runtime by the validated source identity.
     /// A cold/building/staged entry is a miss: capacity planning must never
     /// trigger model materialization or wait behind it.
+    #[cfg(test)]
     pub(crate) fn ready(
         &self,
         runtime_source: &GgmlRuntimeSource,

@@ -179,8 +179,11 @@ fn golden_encoder_adapter_cosine_and_end_to_end_text() {
             AutoGpuPolicy::AllBackends,
         ),
     };
-    let tokenizer = NanoStages::load_model(&proof).unwrap();
-    let mut decoder = stages.build_decoder(&proof).unwrap();
+    let model = LoadedModel {
+        weights: NanoStages::load_model(&proof, stages.resolved.backend()).unwrap(),
+        preflight: proof.clone(),
+    };
+    let mut decoder = stages.build_decoder(&model).unwrap();
     let control = Arc::new(TranscriptionControl::new());
     for (tag, expected) in [
         (
@@ -198,7 +201,7 @@ fn golden_encoder_adapter_cosine_and_end_to_end_text() {
             stages.encoder.d_model,
         )
         .unwrap();
-        let (mut encoder, mut adapter) = stages.build_encoder(&proof).unwrap();
+        let (mut encoder, mut adapter) = stages.build_encoder(&model).unwrap();
         let out = encoder
             .encode(&input.data, input.n_frames, input.feature_dim)
             .unwrap();
@@ -215,14 +218,14 @@ fn golden_encoder_adapter_cosine_and_end_to_end_text() {
         assert!(dot(&rows, &oracle) / (dot(&rows, &rows) * dot(&oracle, &oracle)).sqrt() > 0.999);
         let tokens = funasr_nano_audio_token_count(out.frame_count).min(frames);
         rows.truncate(tokens * stages.adapter.llm_dim);
-        let prompt = build_funasr_nano_decode_prompt(&tokenizer, tokens).unwrap();
+        let prompt = build_funasr_nano_decode_prompt(&model.weights, tokens).unwrap();
         let positions = prompt.token_ids.len() + FUNASR_NANO_MAX_GENERATED_TOKENS;
         let result = decode_with_decoder(
             &mut decoder,
             stages.decoder.vocab_size,
             prompt,
             rows,
-            &tokenizer,
+            &model.weights,
             LlmKvCacheCapacity::new(positions, positions).unwrap(),
             &control,
             None,

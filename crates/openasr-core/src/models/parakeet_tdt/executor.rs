@@ -364,7 +364,10 @@ impl ModelStages for ParakeetStages {
         }
     }
 
-    fn load_model(proof: &GgufRuntimeSourcePreflight) -> Result<TdtModel, TdtError> {
+    fn load_model(
+        proof: &GgufRuntimeSourcePreflight,
+        _: GgmlCpuGraphBackend,
+    ) -> Result<TdtModel, TdtError> {
         let source = proof.runtime_source();
         Ok(TdtModel {
             metadata: parse_parakeet_tdt_execution_metadata(proof.metadata())
@@ -378,7 +381,11 @@ impl ModelStages for ParakeetStages {
         })
     }
 
-    fn build_encoder(&self, proof: &GgufRuntimeSourcePreflight) -> Result<Self::Encoder, TdtError> {
+    fn build_encoder(
+        &self,
+        model: &LoadedModel<Self::ModelData>,
+    ) -> Result<Self::Encoder, TdtError> {
+        let proof = &model.preflight;
         let reader =
             build_runtime_tensor_reader_from_preflight(proof).map_err(|e| e.to_string())?;
         let metadata = self.metadata;
@@ -394,7 +401,7 @@ impl ModelStages for ParakeetStages {
             "parakeet encoder construction",
         )
         .map_err(|e| e.to_string())?;
-        if build_peak > self.encoder_quote(proof)?.peak_bytes {
+        if build_peak > self.encoder_quote(model)?.peak_bytes {
             return Err(
                 "parakeet-tdt encoder construction exceeded its admitted quote"
                     .to_owned()
@@ -451,8 +458,9 @@ impl ModelStages for ParakeetStages {
 
     fn encoder_quote(
         &self,
-        proof: &GgufRuntimeSourcePreflight,
+        model: &LoadedModel<Self::ModelData>,
     ) -> Result<SystemMemoryAllocationQuote, TdtError> {
+        let proof = &model.preflight;
         Ok(
             parakeet_tdt_runtime_system_memory_quote(proof, self.metadata, self.head)
                 .map_err(|e| e.to_string())?,
@@ -463,13 +471,13 @@ impl ModelStages for ParakeetStages {
         Ok(runtime.retained)
     }
 
-    fn build_decoder(&self, _: &GgufRuntimeSourcePreflight) -> Result<(), TdtError> {
+    fn build_decoder(&self, _: &LoadedModel<Self::ModelData>) -> Result<(), TdtError> {
         Ok(())
     }
 
     fn decoder_quote(
         &self,
-        _: &GgufRuntimeSourcePreflight,
+        _: &LoadedModel<Self::ModelData>,
     ) -> Result<SystemMemoryAllocationQuote, TdtError> {
         Ok(SystemMemoryAllocationQuote::new("unit decoder", 0, 0).map_err(|e| e.to_string())?)
     }

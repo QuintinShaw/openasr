@@ -92,7 +92,10 @@ impl ModelStages for NemotronStages {
     type Decoder = ();
     type Error = NemotronError;
 
-    fn load_model(proof: &GgufRuntimeSourcePreflight) -> Result<Self::ModelData, Self::Error> {
+    fn load_model(
+        proof: &GgufRuntimeSourcePreflight,
+        _: GgmlCpuGraphBackend,
+    ) -> Result<Self::ModelData, Self::Error> {
         let source = proof.runtime_source();
         let _residency = is_sealed_store_source(source)
             .then(|| acquire_sealed_pack_weight_residency(source, "nemotron_streaming_residency"))
@@ -100,14 +103,16 @@ impl ModelStages for NemotronStages {
         Ok(NemotronModel { _residency })
     }
 
-    fn build_encoder(&self, proof: &GgufRuntimeSourcePreflight) -> Result<Runtime, Self::Error> {
+    fn build_encoder(&self, model: &LoadedModel<Self::ModelData>) -> Result<Runtime, Self::Error> {
+        let proof = &model.preflight;
         Ok(Runtime::new(proof, self.0, None)?)
     }
 
     fn encoder_quote(
         &self,
-        proof: &GgufRuntimeSourcePreflight,
+        model: &LoadedModel<Self::ModelData>,
     ) -> Result<SystemMemoryAllocationQuote, Self::Error> {
+        let proof = &model.preflight;
         Ok(Runtime::memory_quote(proof)?)
     }
 
@@ -115,13 +120,13 @@ impl ModelStages for NemotronStages {
         runtime.retained_system_memory_bytes()
     }
 
-    fn build_decoder(&self, _: &GgufRuntimeSourcePreflight) -> Result<(), Self::Error> {
+    fn build_decoder(&self, _: &LoadedModel<Self::ModelData>) -> Result<(), Self::Error> {
         Ok(())
     }
 
     fn decoder_quote(
         &self,
-        _: &GgufRuntimeSourcePreflight,
+        _: &LoadedModel<Self::ModelData>,
     ) -> Result<SystemMemoryAllocationQuote, Self::Error> {
         SystemMemoryAllocationQuote::new("unit decoder", 0, 0)
             .map_err(|err| NemotronError::Runtime(err.to_string()))

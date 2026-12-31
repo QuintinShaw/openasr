@@ -14,9 +14,9 @@ use super::decode_prompt::{Qwen3AsrDecodePromptError, build_qwen3_decode_prompt}
 use super::frontend::{Qwen3AsrMelFrontendError, qwen3_mel_features_from_prepared_audio};
 use super::graph_config::qwen_encoder_graph_config;
 use super::greedy_decode::{greedy_decode_message, run_qwen3_greedy_decode_loop};
-#[cfg(test)]
-use super::prepared_runtime::Qwen3AsrPreparedRuntime;
-use super::prepared_runtime::Qwen3AsrPreparedRuntimeError;
+use super::prepared_runtime::{
+    Qwen3AsrPreparedRuntime, Qwen3AsrPreparedRuntimeError, Qwen3AsrWeights,
+};
 use super::runtime_contract::Qwen3AsrExecutionMetadata;
 use crate::arch::block_stack::{OpenAsrBlockKind, OpenAsrOrchestrationShape};
 use crate::arch::hparams::{QWEN3_AUDIO_LAYERS_KEY, QWEN3_LLM_LAYERS_KEY};
@@ -39,10 +39,10 @@ use crate::models::decode_policy_component_registry::{
 use crate::models::incremental_streaming_driver::{
     STREAMING_PARTIAL_TUNING_HEAVY_SEQ2SEQ, build_seq2seq_streaming_session,
 };
-use crate::models::prepared_runtime_cache::PreparedRuntimeHandle;
+#[cfg(test)]
+use crate::models::runtime_prepared_registry::BuiltinPreparedRuntime;
 use crate::models::runtime_prepared_registry::{
-    BuiltinPreparedRuntime, BuiltinPreparedRuntimeCache, BuiltinPreparedRuntimeRegistryError,
-    PreparedRuntimeLookup,
+    BuiltinPreparedRuntimeRegistryError, PreparedRuntimeLookup, build_builtin_prepared_runtime,
 };
 use crate::models::seq2seq_greedy_decode::{Seq2SeqGreedyDecodeError, Seq2SeqGreedyDecodeResult};
 use crate::models::seq2seq_word_timestamps::seq2seq_word_timestamps_from_generated_tokens;
@@ -60,8 +60,6 @@ use crate::{
 #[cfg(test)]
 use super::runtime_contract::parse_qwen3_execution_metadata;
 use crate::GgufRuntimeSourcePreflight;
-#[cfg(test)]
-use crate::models::runtime_prepared_registry::build_builtin_prepared_runtime;
 
 const QWEN3_EXECUTOR_ID: &str = crate::arch::QWEN3_ASR_EXECUTOR_COMPONENT_ID;
 const QWEN3_STREAMING_EXECUTOR_ID: &str = "qwen3-asr-ggml-snapshot-streaming-executor-v1";
@@ -70,12 +68,9 @@ const QWEN3_RUNTIME_ACTOR_MAX_INSTANCES_PER_KEY: usize = 2;
 use crate::models::model_executor::{ModelExecutor, ModelStages};
 use crate::models::native_execution_services::current_execution_placement;
 use crate::models::native_execution_services::session::{
-    LoadedModel, SessionError, SessionPoolLimits, SessionRequest, is_sealed_store_source,
+    LoadedModel, SessionError, SessionPoolLimits, SessionRequest,
 };
-use crate::models::prepared_runtime_cache::{
-    HostNeutralPreparedRuntime, PreparedRuntimeQuoteContext, SystemMemoryMaterialization,
-};
-use crate::models::system_memory_owner::{SystemMemoryAllocationQuote, SystemMemoryOwnerError};
+use crate::models::system_memory_owner::SystemMemoryAllocationQuote;
 fn qwen_unified_runtime_owner_enabled(
     resolved_runtime: ResolvedFamilyRuntimeInput,
     native_logits_runtime: bool,
@@ -174,25 +169,6 @@ fn owner_error(error: impl ToString) -> Qwen3AsrGgmlExecutorError {
     }
 }
 
-// Qwen's existing shared prepared-runtime component owns the immutable data
-// (including the proof and budget planner's tokenizer). This marker owns no
-// second allocation; graph stages hold a handle to that admitted component.
-struct QwenBinding;
-impl SystemMemoryMaterialization for LoadedModel<QwenBinding> {
-    fn retained_system_memory_bytes(&self) -> Result<u64, String> {
-        Ok(0)
-    }
-}
-impl HostNeutralPreparedRuntime for LoadedModel<QwenBinding> {
-    const RETAINS_SOURCE_MAPPING: bool = true;
-    fn system_memory_quote(
-        _: PreparedRuntimeQuoteContext<'_>,
-        _: &str,
-    ) -> Result<SystemMemoryAllocationQuote, SystemMemoryOwnerError> {
-        SystemMemoryAllocationQuote::new("qwen admitted binding", 0, 0)
-    }
-}
-
 struct QwenDecoder {
     whole_decoder: LlmWholeDecoderGraphExecutor,
     logits_head: Arc<LlmLogitsHead>,
@@ -201,17 +177,11 @@ struct QwenDecoder {
 impl QwenDecoder {
     fn build(
         preflight: &GgufRuntimeSourcePreflight,
-        prepared_runtime_owner: PreparedRuntimeHandle<BuiltinPreparedRuntime>,
+        prepared_runtime: &Qwen3AsrWeights,
         resolved_runtime: ResolvedFamilyRuntimeInput,
         qkv_execution_mode: QwenQkvExecutionMode,
         native_cpu_logits: bool,
     ) -> Result<Self, Qwen3AsrGgmlExecutorError> {
-        let prepared_runtime = prepared_runtime_owner
-            .as_ref()
-            .as_qwen3_asr()
-            .ok_or_else(|| Qwen3AsrGgmlExecutorError::RuntimeContractViolation {
-                reason: "decoder received a non-qwen prepared runtime".to_string(),
-            })?;
         let whole_decoder = LlmWholeDecoderGraphExecutor::new_from_plan_for_qwen(
             &prepared_runtime.decoder_plan,
             preflight,
@@ -241,7 +211,6 @@ impl QwenDecoder {
 }
 
 struct QwenStages {
-    model: PreparedRuntimeHandle<BuiltinPreparedRuntime>,
     runtime: ResolvedFamilyRuntimeInput,
     qkv_mode: QwenQkvExecutionMode,
     native_cpu_logits: bool,
@@ -251,7 +220,7 @@ struct QwenStages {
 }
 
 impl ModelStages for QwenStages {
-    type ModelData = QwenBinding;
+    type ModelData = Qwen3AsrWeights;
     type Encoder = Qwen3AsrAudioEncoderRuntime;
     type Decoder = QwenDecoder;
     type Error = Qwen3AsrGgmlExecutorError;
@@ -267,23 +236,30 @@ impl ModelStages for QwenStages {
         Some(|decoder, runtime| decoder.whole_decoder.select_request_output(runtime))
     }
 
-    fn load_model(_: &GgufRuntimeSourcePreflight) -> Result<QwenBinding, Self::Error> {
-        Ok(QwenBinding)
+    fn load_model(
+        proof: &GgufRuntimeSourcePreflight,
+        backend: GgmlCpuGraphBackend,
+    ) -> Result<Self::ModelData, Self::Error> {
+        build_prepared_runtime(QWEN3_ASR_GGML_ARCHITECTURE_ID, proof, backend)
+            .map(|model| model.weights)
+    }
+    fn graph_variant(&self) -> u8 {
+        u8::from(self.qkv_mode == QwenQkvExecutionMode::SplitLoaded)
     }
     fn build_encoder(
         &self,
-        proof: &GgufRuntimeSourcePreflight,
+        model: &LoadedModel<Self::ModelData>,
     ) -> Result<Self::Encoder, Self::Error> {
-        Qwen3AsrAudioEncoderRuntime::new_from_preflight(proof, self.runtime.backend())
+        Qwen3AsrAudioEncoderRuntime::new_from_preflight(&model.preflight, self.runtime.backend())
             .map_err(map_audio_encoder_error)
     }
     fn build_decoder(
         &self,
-        proof: &GgufRuntimeSourcePreflight,
+        model: &LoadedModel<Self::ModelData>,
     ) -> Result<QwenDecoder, Self::Error> {
         let decoder = QwenDecoder::build(
-            proof,
-            Arc::clone(&self.model),
+            &model.preflight,
+            &model.weights,
             self.runtime,
             self.qkv_mode,
             self.native_cpu_logits,
@@ -294,19 +270,17 @@ impl ModelStages for QwenStages {
     }
     fn decoder_quote(
         &self,
-        proof: &GgufRuntimeSourcePreflight,
+        model: &LoadedModel<Self::ModelData>,
     ) -> Result<SystemMemoryAllocationQuote, Self::Error> {
-        let model = self
-            .model
-            .as_ref()
-            .as_qwen3_asr()
-            .ok_or_else(|| owner_error("expected Qwen model"))?;
         let bytes = LlmWholeDecoderGraphExecutor::quoted_retained_system_memory_bytes(
             model.decoder_plan.layer_count(),
         )
         .map_err(owner_error)?;
         SystemMemoryAllocationQuote::new(
-            format!("qwen-session:{}", proof.runtime_source().content_id()),
+            format!(
+                "qwen-session:{}",
+                model.preflight.runtime_source().content_id()
+            ),
             bytes,
             bytes,
         )
@@ -319,7 +293,6 @@ impl ModelStages for QwenStages {
 
 #[derive(Clone)]
 pub(crate) struct Qwen3AsrGgmlExecutor {
-    runtime_cache_by_path: BuiltinPreparedRuntimeCache,
     owners: Arc<ModelExecutor<QwenStages>>,
     #[cfg(test)]
     decoder_builds: Arc<AtomicUsize>,
@@ -334,7 +307,6 @@ impl Default for Qwen3AsrGgmlExecutor {
     fn default() -> Self {
         let bytes = crate::host::host_available_memory_bytes().unwrap_or(u64::MAX);
         Self {
-            runtime_cache_by_path: BuiltinPreparedRuntimeCache::default(),
             #[cfg(test)]
             decoder_builds: Arc::new(AtomicUsize::new(0)),
             owners: Arc::new(ModelExecutor::new(
@@ -359,42 +331,6 @@ impl Qwen3AsrGgmlExecutor {
                 found: request.selected_family.adapter_id.into(),
             });
         }
-        let preflight = request.runtime_source_preflight();
-        let lookup = PreparedRuntimeLookup {
-            model_architecture: request.selected_family.model_architecture,
-            preflight,
-            backend: request.resolved_runtime.backend(),
-        };
-        let sealed = is_sealed_store_source(preflight.runtime_source());
-        let transient = (!sealed).then(BuiltinPreparedRuntimeCache::default);
-        let owner = transient
-            .as_ref()
-            .unwrap_or(&self.runtime_cache_by_path)
-            .prepared_runtime_for_preflight(
-                lookup,
-                map_prepared_runtime_registry_error,
-                qwen_runtime_cache_slot_unavailable,
-            )?;
-        self.execute_with_prepared_runtime(request, &owner)
-    }
-
-    fn execute_with_prepared_runtime(
-        &self,
-        request: &GgmlAsrExecutionViewRequest<'_>,
-        owner: &PreparedRuntimeHandle<BuiltinPreparedRuntime>,
-    ) -> Result<GgmlAsrExecutionResult, Qwen3AsrGgmlExecutorError> {
-        let prepared = owner
-            .as_ref()
-            .as_qwen3_asr()
-            .ok_or_else(|| owner_error("expected Qwen model"))?;
-        let metadata = prepared.metadata;
-        let preflight = request.runtime_source_preflight();
-        self.validate_prepared_audio_shape(metadata, &request.prepared_audio)?;
-        self.validate_materialized_block_stacks(
-            metadata,
-            prepared.audio_encoder_weights.layer_count(),
-            prepared.decoder_plan.layer_count(),
-        )?;
         let runtime = request.resolved_runtime;
         let backend = runtime.backend();
         let resident_cpu = backend == GgmlCpuGraphBackend::Cpu
@@ -405,17 +341,9 @@ impl Qwen3AsrGgmlExecutor {
             qwen_decoder_graph_config(backend),
             runtime.reuse_mode(),
         );
-        let exclusive_gpu = qwen_unified_runtime_owner_enabled(
-            runtime,
-            prepared.logits_head.supports_native_runtime(),
-            request_backend_override().as_ref(),
-            current_execution_placement(),
-        );
-        let split_rumble = metadata.audio_start_token_id == super::rumble::AUDIO_START
-            && matches!(
-                backend,
-                GgmlCpuGraphBackend::Cpu | GgmlCpuGraphBackend::Metal
-            );
+        let preference = request_backend_override();
+        let placement = current_execution_placement();
+        let preflight = request.runtime_source_preflight();
         let split_cpu = cfg!(all(target_os = "linux", target_arch = "x86_64"))
             && resident_cpu
             && crate::nn::causal_lm::audio_decoder::cpu_split_weights(
@@ -426,24 +354,15 @@ impl Qwen3AsrGgmlExecutor {
                     .iter()
                     .map(|t| t.ggml_type),
             );
-        let qkv_execution_mode = qwen_qkv_execution_mode(
-            exclusive_gpu || split_rumble || split_cpu,
-            runtime.native_gqa_capability(),
-        );
         let stages = QwenStages {
-            model: Arc::clone(owner),
             runtime,
-            qkv_mode: qkv_execution_mode,
+            qkv_mode: QwenQkvExecutionMode::FusedArena,
             native_cpu_logits: resident_cpu,
-            single_session: exclusive_gpu
-                || backend == GgmlCpuGraphBackend::Gpu
-                    && current_execution_placement() == Some(ExecutionPlacement::FullDevice),
+            single_session: backend == GgmlCpuGraphBackend::Gpu
+                && placement == Some(ExecutionPlacement::FullDevice),
             #[cfg(test)]
             decoder_builds: Arc::clone(&self.decoder_builds),
         };
-        let tokenizer = prepared.tokenizer.as_ref();
-        let model = Arc::clone(owner);
-        let tokens = Arc::clone(&prepared.token_embedding_table);
         let decoder_state = request.decoder_state.clone();
         let options = request.request_options.clone();
         let context = Arc::clone(&request.execution_context);
@@ -455,23 +374,44 @@ impl Qwen3AsrGgmlExecutor {
             options.word_timestamps_forced_for_diarization,
             options.phrase_bias.is_some(),
         );
-        let decode_result = self.owners.execute(
-            request, stages, cpu, false,
-            || qwen3_mel_features_from_prepared_audio(&request.prepared_audio, &prepared.mel_frontend_plan).map_err(map_mel_frontend_error),
-            {
-                let model = Arc::clone(owner);
-                move |runtime, _, mel| {
-                    let prepared = model.as_ref().as_qwen3_asr().expect("checked Qwen model");
-                    if exclusive_gpu && runtime.graph_lane() != (backend, false) {
-                        return Err(owner_error("Qwen encoder is not on the direct device lane"));
-                    }
-                    let result = runtime.encode(&prepared.audio_encoder_weights, metadata, &mel);
-                    let release = runtime.release_transient_compute_memory();
-                    let audio = result.and_then(|audio| release.map(|()| audio)).map_err(map_audio_encoder_error)?;
-                    Ok((audio, runtime.loaded_weight_binding_identity()))
-                }
+        self.owners.execute_with_model(
+            request, stages, cpu,
+            |prepared, stages| {
+                let metadata = prepared.metadata;
+                self.validate_prepared_audio_shape(metadata, &request.prepared_audio)?;
+                self.validate_materialized_block_stacks(
+                    metadata,
+                    prepared.audio_encoder_weights.layer_count(),
+                    prepared.decoder_plan.layer_count(),
+                )?;
+                let exclusive_gpu = qwen_unified_runtime_owner_enabled(
+                    runtime,
+                    prepared.logits_head.supports_native_runtime(),
+                    preference.as_ref(),
+                    placement,
+                );
+                let split_rumble = metadata.audio_start_token_id == super::rumble::AUDIO_START
+                    && matches!(backend, GgmlCpuGraphBackend::Cpu | GgmlCpuGraphBackend::Metal);
+                stages.qkv_mode = qwen_qkv_execution_mode(
+                    exclusive_gpu || split_rumble || split_cpu,
+                    runtime.native_gqa_capability(),
+                );
+                stages.single_session |= exclusive_gpu;
+                let mel = qwen3_mel_features_from_prepared_audio(
+                    &request.prepared_audio, &prepared.mel_frontend_plan,
+                ).map_err(map_mel_frontend_error)?;
+                Ok((mel, exclusive_gpu, stages.qkv_mode))
             },
-            move |state, _, (audio_embeddings, encoder_binding)| {
+            move |runtime, prepared, (mel, exclusive_gpu, qkv_execution_mode)| {
+                if exclusive_gpu && runtime.graph_lane() != (backend, false) {
+                    return Err(owner_error("Qwen encoder is not on the direct device lane"));
+                }
+                let result = runtime.encode(&prepared.audio_encoder_weights, prepared.metadata, &mel);
+                let release = runtime.release_transient_compute_memory();
+                let audio = result.and_then(|audio| release.map(|()| audio)).map_err(map_audio_encoder_error)?;
+                Ok((audio, runtime.loaded_weight_binding_identity(), exclusive_gpu, qkv_execution_mode))
+            },
+            move |state, prepared, (audio_embeddings, encoder_binding, exclusive_gpu, qkv_execution_mode)| {
                 if exclusive_gpu && (state.whole_decoder.graph_lane() != (backend, false)
                     || state.logits_head_runtime.graph_lane() != Some((backend, false))
                     || encoder_binding.is_none()
@@ -479,7 +419,7 @@ impl Qwen3AsrGgmlExecutor {
                 {
                     return Err(owner_error("Qwen stages did not share one direct device binding"));
                 }
-                let prepared = model.as_ref().as_qwen3_asr().expect("checked Qwen model");
+                let metadata = prepared.metadata;
                 let tokenizer = prepared.tokenizer.as_ref();
                 let decoder_plan = &prepared.decoder_plan;
                 let decode_prompt = build_qwen3_decode_prompt(
@@ -537,25 +477,24 @@ impl Qwen3AsrGgmlExecutor {
                     vocab_size: metadata.vocab_size,
                     max_generated_tokens,
                 };
-                let token_embedding_table = tokens;
+                let decode_text_token_ids = |token_ids: &[u32]| {
+                    if let Some(tokenizer) = tokenizer {
+                        return tokenizer.decode_text_token_ids(token_ids).map_err(|error| {
+                            Seq2SeqGreedyDecodeError::TokenizerDecodeFailed {
+                                reason: error.to_string(),
+                            }
+                        });
+                    }
+                    Ok(token_ids
+                        .iter()
+                        .map(u32::to_string)
+                        .collect::<Vec<_>>()
+                        .join(" "))
+                };
                 let result: Result<Seq2SeqGreedyDecodeResult, Seq2SeqGreedyDecodeError> = (|| {
                     let token_source_for_actor: &dyn crate::models::decode_policy_component_registry::BuiltinSeq2SeqDecodePolicyTokenSource = tokenizer
                         .map(|tokenizer| tokenizer as _)
                         .unwrap_or(&metadata);
-                    let decode_text_token_ids_for_actor = |token_ids: &[u32]| {
-                        if let Some(tokenizer) = tokenizer {
-                            return tokenizer.decode_text_token_ids(token_ids).map_err(|error| {
-                                Seq2SeqGreedyDecodeError::TokenizerDecodeFailed {
-                                    reason: error.to_string(),
-                                }
-                            });
-                        }
-                        Ok(token_ids
-                            .iter()
-                            .map(u32::to_string)
-                            .collect::<Vec<_>>()
-                            .join(" "))
-                    };
                     let chunk_override = if metadata.audio_start_token_id == super::rumble::AUDIO_START {
                         (state.whole_decoder.graph_lane().0 != GgmlCpuGraphBackend::Gpu).then_some(128)
                     } else {
@@ -570,7 +509,7 @@ impl Qwen3AsrGgmlExecutor {
                         &mut state.whole_decoder,
                         &state.logits_head,
                         &mut state.logits_head_runtime,
-                        &token_embedding_table,
+                        &prepared.token_embedding_table,
                         prompt_token_input,
                         kv_capacity,
                         &context.control,
@@ -586,7 +525,7 @@ impl Qwen3AsrGgmlExecutor {
                         token_source_for_actor,
                         options.phrase_bias.as_ref(),
                         &mut step_executor,
-                        &decode_text_token_ids_for_actor,
+                        &decode_text_token_ids,
                         &context.control,
                         context.decode_work_progress_observer(),
                         context.unstable_decode_text_observer(),
@@ -594,27 +533,26 @@ impl Qwen3AsrGgmlExecutor {
                 })();
                 state.whole_decoder.release_session_scoped_buffers();
                 state.logits_head_runtime.release_request_compute_residency();
-                result.map_err(|error| Qwen3AsrGgmlExecutorError::GreedyDecodeFailed {
+                // Preserve the cancellation marker at the executor boundary.
+                let decode_result = result.map_err(|error| Qwen3AsrGgmlExecutorError::GreedyDecodeFailed {
                     reason: greedy_decode_message(&error),
-                })
+                })?;
+                Self::finish_decode(
+                    decode_result,
+                    options.word_timestamps,
+                    audio_duration_seconds,
+                    &decode_text_token_ids,
+                )
             },
-        )?;
-        let decode_text_token_ids = |token_ids: &[u32]| {
-            if let Some(tokenizer) = tokenizer {
-                return tokenizer.decode_text_token_ids(token_ids).map_err(|error| {
-                    Seq2SeqGreedyDecodeError::TokenizerDecodeFailed {
-                        reason: error.to_string(),
-                    }
-                });
-            }
-            Ok(token_ids
-                .iter()
-                .map(u32::to_string)
-                .collect::<Vec<_>>()
-                .join(" "))
-        };
-        // `greedy_decode_message` preserves cancel identity via the stable
-        // "canceled by transcription control" marker at the executor boundary.
+        )
+    }
+
+    fn finish_decode(
+        decode_result: Seq2SeqGreedyDecodeResult,
+        word_timestamps: bool,
+        audio_duration_seconds: f32,
+        decode_text_token_ids: &impl Fn(&[u32]) -> Result<String, Seq2SeqGreedyDecodeError>,
+    ) -> Result<GgmlAsrExecutionResult, Qwen3AsrGgmlExecutorError> {
         let Seq2SeqGreedyDecodeResult {
             text,
             generated_tokens,
@@ -622,7 +560,7 @@ impl Qwen3AsrGgmlExecutor {
             stop_reason,
         } = decode_result;
         let text = text.trim().to_string();
-        let words = if request.request_options.word_timestamps {
+        let words = if word_timestamps {
             let decode_policy = resolve_builtin_decode_policy(crate::QWEN3_ASR_DECODE_POLICY_ID)
                 .map_err(|error| Qwen3AsrGgmlExecutorError::GreedyDecodeFailed {
                     reason: error.to_string(),
@@ -633,7 +571,7 @@ impl Qwen3AsrGgmlExecutor {
                 0.0,
                 audio_duration_seconds,
                 decode_policy.seq2seq_text_postprocess_kind,
-                &decode_text_token_ids,
+                decode_text_token_ids,
             )
             .map_err(|error| Qwen3AsrGgmlExecutorError::GreedyDecodeFailed {
                 reason: greedy_decode_message(&error),
@@ -735,40 +673,26 @@ impl Qwen3AsrGgmlExecutor {
 
     pub(crate) fn evict_prepared_runtime_content_id(&self, id: &str) {
         self.owners.evict(id);
-        self.runtime_cache_by_path.evict_content_id(id);
-    }
-    #[cfg(test)]
-    fn build_prepared_runtime(
-        &self,
-        model_architecture: &str,
-        preflight: &GgufRuntimeSourcePreflight,
-    ) -> Result<Qwen3AsrPreparedRuntime, Qwen3AsrGgmlExecutorError> {
-        build_builtin_prepared_runtime(PreparedRuntimeLookup {
-            model_architecture,
-            preflight,
-            backend: GgmlCpuGraphBackend::Cpu,
-        })
-        .map_err(map_prepared_runtime_registry_error)?
-            .into_qwen3_asr()
-            .ok_or_else(|| Qwen3AsrGgmlExecutorError::RuntimeContractViolation {
-                reason: format!(
-                    "prepared runtime registry returned non-qwen runtime for architecture '{model_architecture}'"
-                ),
-            })
     }
 }
 
-// Covers both a genuinely poisoned slot mutex and a build attempt that
-// panicked and was caught (mutex stays unpoisoned, slot stays empty,
-// retryable) -- see `PreparedRuntimeCache::get_or_try_insert_with`. Either way
-// the cache could not deliver a prepared runtime for this attempt; the
-// caller's next request retries clean.
-fn qwen_runtime_cache_slot_unavailable() -> Qwen3AsrGgmlExecutorError {
-    Qwen3AsrGgmlExecutorError::RuntimeMetadataReadFailed {
-        reason:
-            "qwen runtime cache slot unavailable (poisoned lock or a caught build panic); retry"
-                .to_string(),
-    }
+fn build_prepared_runtime(
+    model_architecture: &str,
+    preflight: &GgufRuntimeSourcePreflight,
+    backend: GgmlCpuGraphBackend,
+) -> Result<Qwen3AsrPreparedRuntime, Qwen3AsrGgmlExecutorError> {
+    build_builtin_prepared_runtime(PreparedRuntimeLookup {
+        model_architecture,
+        preflight,
+        backend,
+    })
+    .map_err(map_prepared_runtime_registry_error)?
+    .into_qwen3_asr()
+    .ok_or_else(|| Qwen3AsrGgmlExecutorError::RuntimeContractViolation {
+        reason: format!(
+            "prepared runtime registry returned non-qwen runtime for architecture '{model_architecture}'"
+        ),
+    })
 }
 
 fn qwen3_generated_token_budget(
@@ -817,6 +741,7 @@ fn map_audio_encoder_error(error: Qwen3AsrAudioEncoderError) -> Qwen3AsrGgmlExec
 
 fn map_prepared_runtime_error(error: Qwen3AsrPreparedRuntimeError) -> Qwen3AsrGgmlExecutorError {
     match error {
+        Qwen3AsrPreparedRuntimeError::MappingAdmissionFailed { reason } => owner_error(reason),
         Qwen3AsrPreparedRuntimeError::RuntimeContractViolation { reason } => {
             Qwen3AsrGgmlExecutorError::RuntimeContractViolation { reason }
         }
@@ -945,13 +870,9 @@ impl GgmlAsrViewExecutor for Qwen3AsrGgmlExecutor {
         selected_family: &crate::GgmlFamilyAdapterDescriptor,
         input: &crate::models::ggml_asr_executor::GgmlAsrDecoderStatePlanningInput<'_>,
     ) -> Result<crate::models::ggml_asr_executor::GgmlAsrDecoderState, GgmlAsrExecutionError> {
-        if let Some(owner) = self
-            .runtime_cache_by_path
-            .ready_for_preflight(input.preflight)
-            && let Some(prepared) = owner.as_ref().as_qwen3_asr()
-        {
+        if let Some(model) = self.owners.ready_model(input.preflight, input.backend) {
             let plan =
-                super::capacity::plan_qwen3_decoder_state_with_prepared_runtime(input, prepared)?;
+                super::capacity::plan_qwen3_decoder_state_with_prepared_runtime(input, &model)?;
             return Ok(
                 crate::models::ggml_asr_executor::GgmlAsrDecoderState::planned(
                     plan,
@@ -978,7 +899,6 @@ impl GgmlAsrViewExecutor for Qwen3AsrGgmlExecutor {
 
     fn unload_idle_state(&self) {
         self.owners.clear();
-        self.runtime_cache_by_path.clear();
     }
 }
 
@@ -1398,7 +1318,7 @@ mod tests {
             .expect_err("missing required tensor must fail");
         match error {
             GgmlAsrExecutionError::ExecutorFailed { reason, .. } => {
-                assert!(reason.contains("runtime contract check failed"), "{reason}");
+                assert!(reason.contains("missing"), "{reason}");
                 assert!(reason.contains(OUTPUT_NORM_WEIGHT), "{reason}");
             }
             other => panic!("unexpected error {other:?}"),
@@ -1427,57 +1347,33 @@ mod tests {
     }
 
     #[test]
-    fn prepared_model_charges_unrelated_metadata_until_its_handle_drops() {
+    fn prepared_model_charges_unrelated_metadata() {
+        use crate::models::prepared_runtime_cache::SystemMemoryMaterialization;
+
         let temp = tempfile::tempdir().unwrap();
-        let charged = |extra: usize| {
+        let retained = |extra: usize| {
             let path = temp.path().join(format!("metadata-{extra}.gguf"));
             let spec =
                 qwen_tensor_ready_fixture_spec().with_metadata("fixture.unused", "x".repeat(extra));
             write_tiny_gguf_runtime_source(&path, &spec).unwrap();
-            let mut request = qwen_request(path);
-            let _root = crate::models::native_execution_services::install_native_execution_services(
-                &request.execution_services,
-            );
-            plan_qwen_request_decoder_state(&mut request);
-            let preflight = request.runtime_source_preflight();
-            let cache = BuiltinPreparedRuntimeCache::default();
-            let model = cache
-                .prepared_runtime_for_preflight(
-                    PreparedRuntimeLookup {
-                        model_architecture: request.selected_family.model_architecture,
-                        preflight,
-                        backend: GgmlCpuGraphBackend::Cpu,
-                    },
-                    map_prepared_runtime_registry_error,
-                    qwen_runtime_cache_slot_unavailable,
-                )
-                .unwrap();
-            drop(cache);
-            drop(request);
-            let retained = model
-                .as_ref()
-                .as_qwen3_asr()
-                .unwrap()
-                .retained_system_memory_bytes()
-                .unwrap();
-            // The broker commits max(quote, measured capacity).
-            let committed = model.committed_requested_bytes();
-            assert!(committed >= retained);
-            (committed, retained)
+            let request = qwen_request(path);
+            build_prepared_runtime(
+                request.selected_family.model_architecture,
+                request.runtime_source_preflight(),
+                GgmlCpuGraphBackend::Cpu,
+            )
+            .unwrap()
+            .retained_system_memory_bytes()
+            .unwrap()
         };
-        with_forced_cpu_backend_for_test(|| {
-            let (small_charge, small_retained) = charged(1);
-            let (large_charge, large_retained) = charged(256 * 1024);
-            assert!(large_charge >= small_charge + 256 * 1024 - 1);
-            assert!(large_retained >= small_retained + 256 * 1024 - 1);
-        });
+        assert!(retained(256 * 1024) >= retained(1) + 256 * 1024 - 1);
     }
 
     #[test]
     fn qwen_prepared_runtime_materializes_frontend_with_optional_tokenizer() {
         use super::super::prepared_runtime::build_qwen_prepared_runtime;
         use crate::models::prepared_runtime_cache::{
-            HostNeutralPreparedRuntime, PreparedRuntimeQuoteContext,
+            HostNeutralPreparedRuntime, PreparedRuntimeQuoteContext, SystemMemoryMaterialization,
         };
         let temp = tempfile::tempdir().expect("tempdir");
         for with_tokenizer in [false, true] {
@@ -1574,13 +1470,21 @@ mod tests {
             }
         };
 
+        let usage = || {
+            services
+                .memory_broker()
+                .usage(&crate::device::execution_memory::MemoryDomainKey::SystemMemory)
+        };
         with_forced_cpu_backend_for_test(|| {
+            let before = usage();
             assert_planning(false);
             execute();
+            assert_eq!(usage(), before);
             assert_planning(false);
             services.evict_prepared_runtime_content_id("unrelated-content");
             assert_planning(false);
             execute();
+            assert_eq!(usage(), before);
             services.evict_prepared_runtime_content_id(preflight.runtime_source().content_id());
             assert_planning(false);
             execute();
@@ -1593,8 +1497,110 @@ mod tests {
     }
 
     #[test]
-    fn qwen_prepared_runtime_builder_accepts_deeper_layer_fixtures() {
+    fn installed_qwen_reuses_the_admitted_model_for_planning_and_releases_it_on_eviction() {
+        use crate::device::execution_memory::MemoryDomainKey;
+        use crate::models::ggml_asr_executor::GgmlAsrDecoderStatePlanningInput;
+        use crate::models::native_execution_services::session::is_sealed_store_source;
+        use crate::models::native_execution_services::with_test_cpu_candidate;
+
+        // Keep the sealed store local to this test process.
+        const CHILD: &str = "OPENASR_TEST_QWEN_MODEL_STORE";
+        if std::env::var_os(CHILD).is_none() {
+            let home = tempfile::tempdir().unwrap();
+            assert!(
+                std::process::Command::new(std::env::current_exe().unwrap())
+                    .args([
+                        "--exact",
+                        std::thread::current().name().unwrap(),
+                        "--nocapture"
+                    ])
+                    .env("OPENASR_HOME", home.path())
+                    .env_remove("OPENASR_MODELS_DIR")
+                    .env(CHILD, "1")
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            return;
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let loose = tmp.path().join("qwen.oasr");
+        write_tiny_gguf_runtime_source(&loose, &qwen_tensor_ready_fixture_spec()).unwrap();
+        let loose_request = qwen_request(loose.clone());
+        let id = loose_request.verified_pack.content_id();
+        let root = crate::content_store::default_models_root().unwrap();
+        let path =
+            crate::content_store::object_path(&root, id.strip_prefix("sha256:").unwrap()).unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::copy(&loose, &path).unwrap();
+        crate::content_store::seal_object(&path).unwrap();
+        let mut request = qwen_request(path);
+        plan_qwen_request_decoder_state(&mut request);
+        let proof = request.runtime_source_preflight();
+        let backend = request.resolved_runtime.backend();
+        assert!(is_sealed_store_source(proof.runtime_source()));
+
         let executor = Qwen3AsrGgmlExecutor::default();
+        let services = &request.execution_services;
+        let usage = || {
+            services
+                .memory_broker()
+                .usage(&MemoryDomainKey::SystemMemory)
+        };
+        let before = usage();
+        let ready = || executor.owners.ready_model(proof, backend);
+        let planning = GgmlAsrDecoderStatePlanningInput::for_offline_view_request(
+            proof,
+            &request.prepared_audio,
+            &request.request_options,
+            backend,
+        )
+        .unwrap();
+        let assert_plan = |cold: bool| {
+            let builds = &super::super::capacity::PLANNING_TOKENIZER_BUILDS;
+            let before = builds.get();
+            assert_eq!(
+                executor
+                    .plan_offline_decoder_state(&request.selected_family, &planning)
+                    .unwrap(),
+                request.decoder_state
+            );
+            assert_eq!(builds.get() - before, usize::from(cold));
+        };
+        let execute = || match with_test_cpu_candidate(services, &request.verified_pack, || {
+            executor.execute_view(&request)
+        }) {
+            Ok(_) => {}
+            Err(GgmlAsrExecutionError::ExecutorFailed { reason, .. })
+                if reason.contains("reached max_generated_tokens") => {}
+            Err(error) => panic!("Qwen did not reach decode: {error:?}"),
+        };
+        with_forced_cpu_backend_for_test(|| {
+            assert_plan(true);
+            assert!(ready().is_none());
+            assert_eq!(usage(), before);
+            execute();
+            let first = ready().expect("execution must publish its prepared model");
+            assert!(first.committed_requested_bytes() > 0);
+            let warm = usage();
+            assert_plan(false);
+            execute();
+            assert!(Arc::ptr_eq(&first, &ready().unwrap()));
+            assert_eq!(usage(), warm);
+            let weak = Arc::downgrade(&first);
+            drop(first);
+            executor.evict_prepared_runtime_content_id(id);
+            assert!(ready().is_none());
+            assert!(weak.upgrade().is_none());
+            assert_eq!(usage(), before);
+            assert_plan(true);
+            assert!(ready().is_none());
+        });
+    }
+
+    #[test]
+    fn qwen_prepared_runtime_builder_accepts_deeper_layer_fixtures() {
         for llm_layers in 3..=9 {
             let temp = tempfile::tempdir().expect("tempdir");
             let runtime_path = temp
@@ -1605,9 +1611,12 @@ mod tests {
                 .expect("write gguf fixture");
             let request = qwen_request(runtime_path);
             let preflight = request.runtime_source_preflight();
-            executor
-                .build_prepared_runtime(request.selected_family.model_architecture, preflight)
-                .expect("prepared runtime should build");
+            build_prepared_runtime(
+                request.selected_family.model_architecture,
+                preflight,
+                GgmlCpuGraphBackend::Cpu,
+            )
+            .expect("prepared runtime should build");
         }
     }
 
@@ -1619,10 +1628,12 @@ mod tests {
         write_tiny_gguf_runtime_source(&runtime_path, &fixture_spec).expect("write gguf fixture");
         let request = qwen_request(runtime_path);
         let preflight = request.runtime_source_preflight();
-        let executor = Qwen3AsrGgmlExecutor::default();
-        let prepared = executor
-            .build_prepared_runtime(request.selected_family.model_architecture, preflight)
-            .expect("prepared runtime should build");
+        let prepared = build_prepared_runtime(
+            request.selected_family.model_architecture,
+            preflight,
+            GgmlCpuGraphBackend::Cpu,
+        )
+        .expect("prepared runtime should build");
         assert!(
             prepared
                 .audio_encoder_weights
@@ -1663,6 +1674,7 @@ mod tests {
             AutoGpuPolicy, GgmlDecodeLogitsConsumers, GgmlDecodeOutputContract,
             GgmlDecodeOutputPlan,
         };
+        use crate::models::native_execution_services::session::is_sealed_store_source;
         use crate::models::native_execution_services::{
             install_candidate_activation_pack, install_native_execution_services,
             resolve_candidate_activation_lane, run_execution_candidate_attempt,

@@ -2909,11 +2909,17 @@ impl ModelStages for WhisperStages {
     type Decoder = WhisperDecoderStage;
     type Error = WhisperGgmlExecutorError;
 
-    fn load_model(proof: &GgufRuntimeSourcePreflight) -> Result<Self::ModelData, Self::Error> {
+    fn load_model(
+        proof: &GgufRuntimeSourcePreflight,
+        _: GgmlCpuGraphBackend,
+    ) -> Result<Self::ModelData, Self::Error> {
         build_whisper_prepared_runtime(proof)
     }
 
-    fn build_encoder(&self, _: &GgufRuntimeSourcePreflight) -> Result<Self::Encoder, Self::Error> {
+    fn build_encoder(
+        &self,
+        _: &LoadedModel<Self::ModelData>,
+    ) -> Result<Self::Encoder, Self::Error> {
         Ok(WhisperEncoderStage {
             prelude: None,
             session: None,
@@ -2921,14 +2927,18 @@ impl ModelStages for WhisperStages {
         })
     }
 
-    fn build_decoder(&self, _: &GgufRuntimeSourcePreflight) -> Result<Self::Decoder, Self::Error> {
+    fn build_decoder(
+        &self,
+        _: &LoadedModel<Self::ModelData>,
+    ) -> Result<Self::Decoder, Self::Error> {
         Ok(WhisperDecoderStage { session: None })
     }
 
     fn decoder_quote(
         &self,
-        proof: &GgufRuntimeSourcePreflight,
+        model: &LoadedModel<Self::ModelData>,
     ) -> Result<SystemMemoryAllocationQuote, Self::Error> {
+        let proof = &model.preflight;
         // The native runners admit their buffers when the first shapes are known.
         let bytes = (size_of::<WhisperEncoderStage>() + size_of::<WhisperDecoderStage>()) as u64;
         SystemMemoryAllocationQuote::new(

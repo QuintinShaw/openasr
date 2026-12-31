@@ -183,7 +183,10 @@ impl ModelStages for CohereStages {
     type Decoder = Option<CohereDecoderGraphRuntime>;
     type Error = CohereError;
 
-    fn load_model(proof: &GgufRuntimeSourcePreflight) -> Result<Self::ModelData, Self::Error> {
+    fn load_model(
+        proof: &GgufRuntimeSourcePreflight,
+        _: crate::ggml_runtime::GgmlCpuGraphBackend,
+    ) -> Result<Self::ModelData, Self::Error> {
         let metadata = parse_cohere_transcribe_execution_metadata(proof.metadata())
             .map_err(|e| CohereError::Preparation(e.to_string()))?;
         let reader = build_runtime_tensor_reader_from_preflight(proof)
@@ -206,8 +209,9 @@ impl ModelStages for CohereStages {
 
     fn build_encoder(
         &self,
-        proof: &GgufRuntimeSourcePreflight,
+        model: &LoadedModel<Self::ModelData>,
     ) -> Result<Self::Encoder, Self::Error> {
+        let proof = &model.preflight;
         let reader = build_runtime_tensor_reader_from_preflight(proof)
             .map_err(|e| CohereError::Preparation(e.to_string()))?;
         let weights = load_cohere_transcribe_encoder_weights_from_reader(&reader, self.metadata)
@@ -232,15 +236,17 @@ impl ModelStages for CohereStages {
 
     fn build_decoder(
         &self,
-        proof: &GgufRuntimeSourcePreflight,
+        model: &LoadedModel<Self::ModelData>,
     ) -> Result<Self::Decoder, Self::Error> {
+        let proof = &model.preflight;
         self.decoder(proof).map(Some)
     }
 
     fn encoder_quote(
         &self,
-        proof: &GgufRuntimeSourcePreflight,
+        model: &LoadedModel<Self::ModelData>,
     ) -> Result<SystemMemoryAllocationQuote, Self::Error> {
+        let proof = &model.preflight;
         let retained =
             CohereTranscribeEncoderGraphRuntime::quoted_retained_system_memory_bytes(self.metadata)
                 .map_err(CohereError::Preparation)?;
@@ -254,8 +260,9 @@ impl ModelStages for CohereStages {
 
     fn decoder_quote(
         &self,
-        proof: &GgufRuntimeSourcePreflight,
+        model: &LoadedModel<Self::ModelData>,
     ) -> Result<SystemMemoryAllocationQuote, Self::Error> {
+        let proof = &model.preflight;
         let retained =
             CohereDecoderGraphRuntime::quoted_retained_system_memory_bytes(self.metadata)
                 .map_err(CohereError::Preparation)?;

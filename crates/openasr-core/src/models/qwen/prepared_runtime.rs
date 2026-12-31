@@ -10,8 +10,13 @@ use super::tokenizer::Qwen3AsrTokenizer;
 use crate::QWEN3_ASR_GGML_ARCHITECTURE_ID;
 use crate::ggml_runtime::GgufRuntimeSourcePreflight;
 use crate::models::mapped_token_embedding::MappedTokenEmbeddingTable;
+use crate::models::model_executor::SourceBinding;
 use crate::models::native_execution_services::session::LoadedModel;
+use crate::models::prepared_runtime_cache::{
+    HostNeutralPreparedRuntime, PreparedRuntimeQuoteContext, SystemMemoryMaterialization,
+};
 use crate::models::runtime_preflight::build_runtime_tensor_reader_from_preflight;
+use crate::models::system_memory_owner::{SystemMemoryAllocationQuote, SystemMemoryOwnerError};
 use crate::models::tokenizer_component_registry::materialize_builtin_tokenizer_for_architecture;
 use crate::nn::causal_lm::{
     DEFAULT_RMS_NORM_EPSILON, LlmLogitsHead, QwenDecoderTail, QwenDecoderTailLoadError,
@@ -29,18 +34,16 @@ pub(crate) struct Qwen3AsrWeights {
     pub token_embedding_table: Arc<MappedTokenEmbeddingTable>,
     pub logits_head: Arc<LlmLogitsHead>,
     pub decoder_plan: Arc<QwenWholeDecoderPlan>,
+    _source_binding: SourceBinding,
 }
 
-impl Qwen3AsrPreparedRuntime {
-    pub(crate) fn system_memory_quote(
-        context: crate::models::prepared_runtime_cache::PreparedRuntimeQuoteContext<'_>,
-        pack_content_id: &str,
-    ) -> Result<
-        crate::models::system_memory_owner::SystemMemoryAllocationQuote,
-        crate::models::system_memory_owner::SystemMemoryOwnerError,
-    > {
-        use crate::models::system_memory_owner::SystemMemoryOwnerError;
+impl HostNeutralPreparedRuntime for Qwen3AsrPreparedRuntime {
+    const RETAINS_SOURCE_MAPPING: bool = true;
 
+    fn system_memory_quote(
+        context: PreparedRuntimeQuoteContext<'_>,
+        pack_content_id: &str,
+    ) -> Result<SystemMemoryAllocationQuote, SystemMemoryOwnerError> {
         let execution = super::runtime_contract::parse_qwen3_execution_metadata(context.metadata)
             .map_err(|error| {
             SystemMemoryOwnerError::capacity_failure("prepared_runtime_quote", error.to_string())
@@ -90,8 +93,10 @@ impl Qwen3AsrPreparedRuntime {
         )?;
         quote.finish()
     }
+}
 
-    pub(crate) fn retained_system_memory_bytes(&self) -> Result<u64, String> {
+impl SystemMemoryMaterialization for Qwen3AsrPreparedRuntime {
+    fn retained_system_memory_bytes(&self) -> Result<u64, String> {
         let mut bytes = crate::models::system_memory_owner::SystemMemoryCapacity::default();
         bytes.add(
             Self::binding_bytes(
@@ -135,6 +140,8 @@ impl Qwen3AsrPreparedRuntime {
 pub(crate) enum Qwen3AsrPreparedRuntimeError {
     #[error("qwen3-asr runtime contract check failed: {reason}")]
     RuntimeContractViolation { reason: String },
+    #[error("qwen3-asr model mapping admission failed: {reason}")]
+    MappingAdmissionFailed { reason: String },
     #[error("qwen3-asr runtime metadata read failed: {reason}")]
     RuntimeMetadataReadFailed { reason: String },
     #[error("qwen3-asr mel frontend failed: {reason}")]
@@ -159,6 +166,8 @@ pub(crate) fn build_qwen_prepared_runtime(
                 reason: error.to_string(),
             }
         })?;
+    let source_binding = SourceBinding::load(preflight, "qwen model binding")
+        .map_err(|reason| Qwen3AsrPreparedRuntimeError::MappingAdmissionFailed { reason })?;
     let tensor_reader = build_runtime_tensor_reader_from_preflight(preflight).map_err(|error| {
         Qwen3AsrPreparedRuntimeError::RuntimeMetadataReadFailed {
             reason: error.to_string(),
@@ -180,7 +189,7 @@ pub(crate) fn build_qwen_prepared_runtime(
                 reason: error.to_string(),
             },
         )?;
-    // The first request to populate this cache slot supplies its resolved backend.
+    // The first request to load the shared model supplies its resolved backend.
     let QwenDecoderTail {
         logits_head,
         token_embedding: token_embedding_table,
@@ -212,6 +221,7 @@ pub(crate) fn build_qwen_prepared_runtime(
             token_embedding_table: Arc::new(token_embedding_table),
             logits_head: Arc::new(logits_head),
             decoder_plan: Arc::new(decoder_plan),
+            _source_binding: source_binding,
         },
     })
 }

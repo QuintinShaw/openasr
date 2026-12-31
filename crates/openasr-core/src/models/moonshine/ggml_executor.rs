@@ -27,7 +27,7 @@ use crate::models::incremental_streaming_driver::{
 };
 use crate::models::model_executor::{ModelExecutor, ModelStages};
 use crate::models::native_execution_services::session::{
-    SessionError, SessionPoolLimits, SessionRequest,
+    LoadedModel, SessionError, SessionPoolLimits, SessionRequest,
 };
 use crate::models::runtime_preflight::build_runtime_tensor_reader_from_preflight;
 use crate::models::seq2seq_decoder_state::{Seq2SeqDecoderState, Seq2SeqDecoderStateError};
@@ -69,15 +69,19 @@ impl ModelStages for MoonshineStages {
     type Decoder = MoonshineDecoderGraphRuntime;
     type Error = MoonshineError;
 
-    fn load_model(proof: &GgufRuntimeSourcePreflight) -> Result<Self::ModelData, Self::Error> {
+    fn load_model(
+        proof: &GgufRuntimeSourcePreflight,
+        _: crate::ggml_runtime::GgmlCpuGraphBackend,
+    ) -> Result<Self::ModelData, Self::Error> {
         MoonshineTokenizer::from_gguf_metadata(proof.metadata())
             .map_err(|e| MoonshineError::Preparation(e.to_string()))
     }
 
     fn build_encoder(
         &self,
-        proof: &GgufRuntimeSourcePreflight,
+        model: &LoadedModel<Self::ModelData>,
     ) -> Result<Self::Encoder, Self::Error> {
+        let proof = &model.preflight;
         let reader = build_runtime_tensor_reader_from_preflight(proof)
             .map_err(|e| MoonshineError::Preparation(e.to_string()))?;
         let weights = load_moonshine_encoder_weights(&reader, self.metadata)
@@ -92,8 +96,9 @@ impl ModelStages for MoonshineStages {
 
     fn build_decoder(
         &self,
-        proof: &GgufRuntimeSourcePreflight,
+        model: &LoadedModel<Self::ModelData>,
     ) -> Result<Self::Decoder, Self::Error> {
+        let proof = &model.preflight;
         let reader = build_runtime_tensor_reader_from_preflight(proof)
             .map_err(|e| MoonshineError::Preparation(e.to_string()))?;
         let weights =
@@ -110,8 +115,9 @@ impl ModelStages for MoonshineStages {
 
     fn encoder_quote(
         &self,
-        proof: &GgufRuntimeSourcePreflight,
+        model: &LoadedModel<Self::ModelData>,
     ) -> Result<SystemMemoryAllocationQuote, Self::Error> {
+        let proof = &model.preflight;
         super::prepared_runtime::encoder_quote(
             proof,
             self.metadata,
@@ -129,8 +135,9 @@ impl ModelStages for MoonshineStages {
 
     fn decoder_quote(
         &self,
-        proof: &GgufRuntimeSourcePreflight,
+        model: &LoadedModel<Self::ModelData>,
     ) -> Result<SystemMemoryAllocationQuote, Self::Error> {
+        let proof = &model.preflight;
         super::prepared_runtime::decoder_quote(
             proof,
             self.metadata,

@@ -20,7 +20,9 @@ use crate::models::incremental_streaming_driver::{
     STREAMING_PARTIAL_TUNING_HEAVY_SNAPSHOT, build_seq2seq_streaming_session,
 };
 use crate::models::model_executor::{ModelExecutor, ModelStages};
-use crate::models::native_execution_services::session::{SessionError, SessionPoolLimits};
+use crate::models::native_execution_services::session::{
+    LoadedModel, SessionError, SessionPoolLimits,
+};
 use crate::models::seq2seq_greedy_decode::{Seq2SeqGreedyDecodeError, Seq2SeqGreedyDecodeResult};
 use crate::models::system_memory_owner::SystemMemoryAllocationQuote;
 use crate::nn::causal_lm::{
@@ -161,15 +163,19 @@ impl ModelStages for NanoStages {
     type Decoder = FunasrNanoDecoderRuntime;
     type Error = FunasrNanoExecutorError;
 
-    fn load_model(proof: &GgufRuntimeSourcePreflight) -> Result<Self::ModelData, Self::Error> {
+    fn load_model(
+        proof: &GgufRuntimeSourcePreflight,
+        _: GgmlCpuGraphBackend,
+    ) -> Result<Self::ModelData, Self::Error> {
         FunasrNanoTokenizer::from_gguf_metadata(proof.metadata())
             .map_err(FunasrNanoExecutorError::Tokenizer)
     }
 
     fn build_encoder(
         &self,
-        proof: &GgufRuntimeSourcePreflight,
+        model: &LoadedModel<Self::ModelData>,
     ) -> Result<Self::Encoder, Self::Error> {
+        let proof = &model.preflight;
         let backend = self.resolved.backend();
         Ok((
             FunasrNanoEncoderGraph::new_from_preflight(proof, self.encoder, backend)?,
@@ -179,8 +185,9 @@ impl ModelStages for NanoStages {
 
     fn build_decoder(
         &self,
-        proof: &GgufRuntimeSourcePreflight,
+        model: &LoadedModel<Self::ModelData>,
     ) -> Result<Self::Decoder, Self::Error> {
+        let proof = &model.preflight;
         Ok(FunasrNanoDecoderRuntime::new_from_preflight(
             proof,
             self.decoder,
@@ -190,8 +197,9 @@ impl ModelStages for NanoStages {
 
     fn decoder_quote(
         &self,
-        proof: &GgufRuntimeSourcePreflight,
+        model: &LoadedModel<Self::ModelData>,
     ) -> Result<SystemMemoryAllocationQuote, Self::Error> {
+        let proof = &model.preflight;
         let reader =
             crate::models::runtime_preflight::build_runtime_tensor_reader_from_preflight(proof)
                 .map_err(|e| FunasrNanoExecutorError::Quote(e.to_string()))?;

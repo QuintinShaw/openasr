@@ -3,8 +3,9 @@
 use std::sync::Arc;
 
 use crate::ggml_runtime::{
-    GgmlCpuGraphConfig, GgmlDecodeReuseMode, GgmlNativeGqaCapability, GgufRuntimeSourcePreflight,
-    ResolvedFamilyRuntimeInput, thread_job_cancel_flag, thread_job_cancel_requested,
+    GgmlCpuGraphBackend, GgmlCpuGraphConfig, GgmlDecodeReuseMode, GgmlNativeGqaCapability,
+    GgufRuntimeSourcePreflight, ResolvedFamilyRuntimeInput, thread_job_cancel_flag,
+    thread_job_cancel_requested,
 };
 use crate::models::ggml_asr_executor::GgmlAsrExecutionViewRequest;
 use crate::models::native_execution_services::session::{
@@ -52,35 +53,25 @@ pub(crate) trait ModelStages: Send + Sync + 'static {
     fn graph_variant(&self) -> u8 {
         0
     }
-    fn load_model(proof: &GgufRuntimeSourcePreflight) -> Result<Self::ModelData, Self::Error>;
+    fn load_model(
+        proof: &GgufRuntimeSourcePreflight,
+        backend: GgmlCpuGraphBackend,
+    ) -> Result<Self::ModelData, Self::Error>;
     /// Models that differ by placement must not share an incompatible cache entry.
-    fn model_variant(&self) -> bool {
+    fn model_variant(_backend: GgmlCpuGraphBackend) -> bool {
         false
-    }
-    fn load_model_for_stage(
-        &self,
-        proof: &GgufRuntimeSourcePreflight,
-    ) -> Result<Self::ModelData, Self::Error> {
-        Self::load_model(proof)
-    }
-    fn build_encoder_with_model(
-        &self,
-        proof: &GgufRuntimeSourcePreflight,
-        _model: &Self::ModelData,
-    ) -> Result<Self::Encoder, Self::Error> {
-        self.build_encoder(proof)
     }
     fn build_encoder(
         &self,
-        proof: &GgufRuntimeSourcePreflight,
+        model: &LoadedModel<Self::ModelData>,
     ) -> Result<Self::Encoder, Self::Error>;
     fn build_decoder(
         &self,
-        proof: &GgufRuntimeSourcePreflight,
+        model: &LoadedModel<Self::ModelData>,
     ) -> Result<Self::Decoder, Self::Error>;
     fn encoder_quote(
         &self,
-        _proof: &GgufRuntimeSourcePreflight,
+        _model: &LoadedModel<Self::ModelData>,
     ) -> Result<SystemMemoryAllocationQuote, Self::Error> {
         SystemMemoryAllocationQuote::new("native encoder", 0, 0).map_err(ownership_error)
     }
@@ -89,7 +80,7 @@ pub(crate) trait ModelStages: Send + Sync + 'static {
     }
     fn decoder_quote(
         &self,
-        proof: &GgufRuntimeSourcePreflight,
+        model: &LoadedModel<Self::ModelData>,
     ) -> Result<SystemMemoryAllocationQuote, Self::Error>;
     fn decoder_bytes(decoder: &Self::Decoder) -> Result<u64, String>;
 }
@@ -121,6 +112,7 @@ fn graph_identity(resolved: ResolvedFamilyRuntimeInput, selects_output: bool) ->
 
 /// Immutable binding for a runtime whose parsed tensors live on its owner.
 /// Sealed pack residency remains charged even if its last graph is evicted.
+#[derive(Debug, Clone)]
 pub(crate) struct SourceBinding {
     _residency: Option<crate::device::pack_weight_residency::PackWeightResidencyHandle>,
 }
@@ -248,6 +240,7 @@ where
     pub(crate) fn ready_model(
         &self,
         proof: &GgufRuntimeSourcePreflight,
+        backend: GgmlCpuGraphBackend,
     ) -> Option<PreparedRuntimeHandle<LoadedModel<S::ModelData>>> {
         let source = proof.runtime_source();
         if source.package_probe().format != GgmlPackageFormat::GgufCompatible
@@ -255,7 +248,7 @@ where
         {
             return None;
         }
-        self.models.ready(source, false)
+        self.models.ready(source, S::model_variant(backend))
     }
 
     pub(crate) fn evict(&self, id: &str) {
@@ -285,22 +278,67 @@ where
     where
         I: Send + 'static,
     {
+        self.execute_job(
+            request,
+            stages,
+            cpu,
+            release_before_decode,
+            || {
+                let input = prepare()?;
+                Ok(|_: &S::ModelData, _: &mut S| Ok(input))
+            },
+            encode,
+            decode,
+        )
+    }
+
+    /// Prepare on the caller using the same admitted model as the graph stages.
+    /// Set any model-dependent stage policy before computing the session key.
+    pub(crate) fn execute_with_model<I, A: Send + 'static, O: Send + 'static>(
+        &self,
+        request: &GgmlAsrExecutionViewRequest<'_>,
+        stages: S,
+        cpu: Option<[GgmlCpuGraphConfig; 2]>,
+        prepare: impl FnOnce(&S::ModelData, &mut S) -> Result<I, S::Error>,
+        encode: impl FnOnce(&mut S::Encoder, &S::ModelData, I) -> Result<A, S::Error> + Send + 'static,
+        decode: impl FnOnce(&mut S::Decoder, &S::ModelData, A) -> Result<O, S::Error> + Send + 'static,
+    ) -> Result<O, S::Error>
+    where
+        I: Send + 'static,
+    {
+        self.execute_job(request, stages, cpu, false, || Ok(prepare), encode, decode)
+    }
+
+    fn execute_job<I, A: Send + 'static, O: Send + 'static, P>(
+        &self,
+        request: &GgmlAsrExecutionViewRequest<'_>,
+        stages: S,
+        cpu: Option<[GgmlCpuGraphConfig; 2]>,
+        release_before_decode: bool,
+        prepare: impl FnOnce() -> Result<P, S::Error>,
+        encode: impl FnOnce(&mut S::Encoder, &S::ModelData, I) -> Result<A, S::Error> + Send + 'static,
+        decode: impl FnOnce(&mut S::Decoder, &S::ModelData, A) -> Result<O, S::Error> + Send + 'static,
+    ) -> Result<O, S::Error>
+    where
+        I: Send + 'static,
+        P: FnOnce(&S::ModelData, &mut S) -> Result<I, S::Error>,
+    {
         let control = &request.execution_context.control;
         check_cancel::<S::Error>(control)?;
         let _cancel = arm_cancel(control);
         let demand = cpu.is_some().then(CpuSessionDemand::preparing);
-        let input = prepare()?;
-        let session = self.checkout_with_scope(
+        let prepare = prepare()?;
+        let (session, input) = self.checkout_with_scope(
             &request.verified_pack,
             request.resolved_runtime,
             stages,
             cpu,
             CpuPermitScope::Session {
-                cpu_lane: request.resolved_runtime.backend()
-                    == crate::ggml_runtime::GgmlCpuGraphBackend::Cpu,
+                cpu_lane: request.resolved_runtime.backend() == GgmlCpuGraphBackend::Cpu,
             },
             release_before_decode,
             Arc::clone(control),
+            prepare,
         )?;
         drop(demand);
         session.run(input, encode, decode)
@@ -329,11 +367,13 @@ where
             stages,
             cpu,
             CpuPermitScope::Operation {
-                cpu_lane: resolved.backend() == crate::ggml_runtime::GgmlCpuGraphBackend::Cpu,
+                cpu_lane: resolved.backend() == GgmlCpuGraphBackend::Cpu,
             },
             false,
             control,
+            |_, _| Ok(()),
         )
+        .map(|(session, ())| session)
     }
 
     /// A file using one combined runtime keeps its batch CPU permit for the job.
@@ -356,7 +396,9 @@ where
             },
             false,
             Arc::clone(control),
+            |_, _| Ok(()),
         )
+        .map(|(session, ())| session)
     }
 
     pub(super) fn session_key(
@@ -376,25 +418,27 @@ where
         )
     }
 
-    fn checkout_with_scope(
+    fn checkout_with_scope<I>(
         &self,
         pack: &VerifiedPack,
         resolved: ResolvedFamilyRuntimeInput,
-        stages: S,
+        mut stages: S,
         cpu: Option<[GgmlCpuGraphConfig; 2]>,
         scope: CpuPermitScope,
         release_before_decode: bool,
         control: Arc<TranscriptionControl>,
-    ) -> Result<ModelSession<S>, S::Error> {
+        prepare: impl FnOnce(&S::ModelData, &mut S) -> Result<I, S::Error>,
+    ) -> Result<(ModelSession<S>, I), S::Error> {
         let _cancel = arm_cancel(&control);
         let proof = pack.preflight();
         let source = &proof.runtime_source;
         if source.current_strong_file_identity() != Some(source.strong_file_identity()) {
             return Err(ownership_error("pack generation changed since preflight"));
         }
+        let backend = resolved.backend();
         let ticket = self
             .models
-            .ticket(source, stages.model_variant())
+            .ticket(source, S::model_variant(backend))
             .map_err(ownership_error)?;
         let sealed = || {
             source.package_probe().format == GgmlPackageFormat::GgufCompatible
@@ -410,20 +454,20 @@ where
             None
         };
         let id = source.content_id();
-        let context = if resolved.backend() == crate::ggml_runtime::GgmlCpuGraphBackend::Cpu {
+        let context = if resolved.backend() == GgmlCpuGraphBackend::Cpu {
             cpu_quote_context(pack.model_architecture(), proof)
         } else {
             PreparedRuntimeQuoteContext {
                 model_architecture: pack.model_architecture(),
                 metadata: &proof.metadata,
                 tensor_index: &proof.tensor_index,
-                backend: resolved.backend(),
+                backend,
             }
         };
         let load = || -> Result<_, S::Error> {
             Ok(LoadedModel {
                 preflight: proof.clone(),
-                weights: stages.load_model_for_stage(proof)?,
+                weights: S::load_model(proof, backend)?,
             })
         };
         let model = if let Some(ticket) = &ticket {
@@ -456,6 +500,9 @@ where
                 .map_or(Ok(()), SealedModelTicket::check)
                 .map_err(ownership_error)
         };
+        check_ticket()?;
+        let input = prepare(&model.weights, &mut stages)?;
+        check_cancel::<S::Error>(&control)?;
         let key = Self::session_key(proof, resolved, &stages, release_before_decode);
         // The split policy keeps neither graph beyond the view. It can load a
         // smaller decoder only after releasing the encoder's device buffers.
@@ -483,9 +530,8 @@ where
                     SystemMemoryAllocationQuote::new("staged model owner", 0, 0)
                         .map_err(ownership_error)
                 } else {
-                    let proof = &model.preflight;
-                    let encoder = stages.encoder_quote(proof)?;
-                    let decoder = stages.decoder_quote(proof)?;
+                    let encoder = stages.encoder_quote(&model)?;
+                    let decoder = stages.decoder_quote(&model)?;
                     if decoder.peak_bytes == 0 {
                         // A unit decoder has no allocation to add or name.
                         return Ok(encoder);
@@ -510,19 +556,17 @@ where
                 }
             },
             move || {
-                let proof = &build_model.preflight;
                 let (encoder, decoder) = if release_before_decode {
                     let encoder = allocate_session(
-                        build_stages.encoder_quote(proof)?,
-                        || build_stages.build_encoder_with_model(proof, &build_model.weights),
+                        build_stages.encoder_quote(&build_model)?,
+                        || build_stages.build_encoder(&build_model),
                         S::encoder_bytes,
                         S::Error::from,
                     )?;
                     (encoder, None)
                 } else {
-                    let encoder =
-                        build_stages.build_encoder_with_model(proof, &build_model.weights)?;
-                    let decoder = build_stages.build_decoder(proof)?;
+                    let encoder = build_stages.build_encoder(&build_model)?;
+                    let decoder = build_stages.build_decoder(&build_model)?;
                     (
                         SystemMemoryOwner::without_allocation(encoder),
                         Some(decoder),
@@ -566,7 +610,7 @@ where
                 "installed pack no longer matches its sealed generation",
             ));
         }
-        Ok(session)
+        Ok((session, input))
     }
 }
 
@@ -611,10 +655,10 @@ impl<S: ModelStages> ModelSession<S> {
                     }
                     return decode(decoder, &model.weights, audio);
                 }
-                let quote = stages.decoder_quote(&model.preflight)?;
+                let quote = stages.decoder_quote(model)?;
                 let mut decoder = allocate_session(
                     quote,
-                    || stages.build_decoder(&model.preflight),
+                    || stages.build_decoder(model),
                     S::decoder_bytes,
                     S::Error::from,
                 )?;
@@ -677,26 +721,34 @@ mod tests {
         type Decoder = ();
         type Error = SessionError;
 
-        fn load_model(proof: &GgufRuntimeSourcePreflight) -> Result<Binding, SessionError> {
+        fn model_variant(backend: GgmlCpuGraphBackend) -> bool {
+            backend == GgmlCpuGraphBackend::Cpu
+        }
+
+        fn load_model(
+            proof: &GgufRuntimeSourcePreflight,
+            _: GgmlCpuGraphBackend,
+        ) -> Result<Binding, SessionError> {
             acquire_sealed_pack_weight_residency(proof.runtime_source(), "binding test")
                 .map(Binding)
                 .map_err(ownership_error)
         }
         fn build_encoder(
             &self,
-            proof: &GgufRuntimeSourcePreflight,
+            model: &LoadedModel<Self::ModelData>,
         ) -> Result<Self::Encoder, SessionError> {
+            let proof = &model.preflight;
             Ok((
                 thread::current().id(),
                 proof.runtime_source().backing_mmap(),
             ))
         }
-        fn build_decoder(&self, _: &GgufRuntimeSourcePreflight) -> Result<(), SessionError> {
+        fn build_decoder(&self, _: &LoadedModel<Self::ModelData>) -> Result<(), SessionError> {
             Ok(())
         }
         fn decoder_quote(
             &self,
-            _: &GgufRuntimeSourcePreflight,
+            _: &LoadedModel<Self::ModelData>,
         ) -> Result<SystemMemoryAllocationQuote, SessionError> {
             SystemMemoryAllocationQuote::new("unit decoder", 0, 0).map_err(ownership_error)
         }
@@ -770,6 +822,16 @@ mod tests {
             executor.checkout(pack, resolved, FixtureStages, cpu, Arc::default())
         };
         let stream = checkout(&pack).unwrap();
+        assert!(
+            executor
+                .ready_model(pack.preflight(), GgmlCpuGraphBackend::Cpu)
+                .is_some()
+        );
+        assert!(
+            executor
+                .ready_model(pack.preflight(), GgmlCpuGraphBackend::Metal)
+                .is_none()
+        );
         let (first, magic) = observe(&stream);
         assert_eq!(&magic, b"GGUF");
         let with_waiting_file = |control: Arc<TranscriptionControl>, action: &mut dyn FnMut()| {
@@ -801,8 +863,9 @@ mod tests {
                             CpuPermitScope::Session { cpu_lane: false },
                             false,
                             control,
+                            |_, _| Ok(()),
                         )
-                        .map(|session| observe(&session).0);
+                        .map(|(session, ())| observe(&session).0);
                     done.send(file).unwrap();
                 });
                 waiting.recv_timeout(WAIT).unwrap();

@@ -62,7 +62,7 @@ use crate::models::mapped_token_embedding::{
 };
 use crate::models::model_executor::{ModelExecutor, ModelSession, ModelStages};
 use crate::models::native_execution_services::session::{
-    SessionError, SessionPoolLimits, SessionRequest, is_sealed_store_source,
+    LoadedModel, SessionError, SessionPoolLimits, SessionRequest, is_sealed_store_source,
 };
 use crate::models::runtime_memory::checked_bytes;
 use crate::models::runtime_preflight::build_runtime_tensor_reader_from_preflight;
@@ -112,11 +112,15 @@ impl ModelStages for GraniteStages {
     type Decoder = Decoder;
     type Error = GraniteSpeechGgmlExecutorError;
 
-    fn load_model(proof: &GgufRuntimeSourcePreflight) -> Result<Self::ModelData, Self::Error> {
+    fn load_model(
+        proof: &GgufRuntimeSourcePreflight,
+        _: crate::ggml_runtime::GgmlCpuGraphBackend,
+    ) -> Result<Self::ModelData, Self::Error> {
         model::Model::load(proof)
     }
 
-    fn build_encoder(&self, proof: &GgufRuntimeSourcePreflight) -> Result<Encoder, Self::Error> {
+    fn build_encoder(&self, model: &LoadedModel<Self::ModelData>) -> Result<Encoder, Self::Error> {
+        let proof = &model.preflight;
         let backend = self.0.backend();
         let encoder_config = parse_encoder_metadata(proof.metadata()).map_err(metadata_error)?;
         let projector_config =
@@ -141,8 +145,9 @@ impl ModelStages for GraniteStages {
 
     fn encoder_quote(
         &self,
-        proof: &GgufRuntimeSourcePreflight,
+        model: &LoadedModel<Self::ModelData>,
     ) -> Result<SystemMemoryAllocationQuote, Self::Error> {
+        let proof = &model.preflight;
         let encoder = parse_encoder_metadata(proof.metadata()).map_err(metadata_error)?;
         let projector = parse_projector_metadata(proof.metadata()).map_err(metadata_error)?;
         let (encoder_peak, encoder_retained) =
@@ -183,7 +188,8 @@ impl ModelStages for GraniteStages {
         .map_err(|e| e.to_string())
     }
 
-    fn build_decoder(&self, proof: &GgufRuntimeSourcePreflight) -> Result<Decoder, Self::Error> {
+    fn build_decoder(&self, model: &LoadedModel<Self::ModelData>) -> Result<Decoder, Self::Error> {
+        let proof = &model.preflight;
         let config = parse_decoder_metadata(proof.metadata()).map_err(metadata_error)?;
         let reader = build_runtime_tensor_reader_from_preflight(proof).map_err(decode_error)?;
         let embed_table = load_mapped_token_embedding_table_from_reader(
@@ -211,8 +217,9 @@ impl ModelStages for GraniteStages {
 
     fn decoder_quote(
         &self,
-        proof: &GgufRuntimeSourcePreflight,
+        model: &LoadedModel<Self::ModelData>,
     ) -> Result<SystemMemoryAllocationQuote, Self::Error> {
+        let proof = &model.preflight;
         let config = parse_decoder_metadata(proof.metadata()).map_err(metadata_error)?;
         let reader = build_runtime_tensor_reader_from_preflight(proof).map_err(decode_error)?;
         let (embedding_peak, embedding_retained) =
@@ -415,7 +422,7 @@ impl GraniteSpeechGgmlExecutor {
         &self,
         input: &GgmlAsrDecoderStatePlanningInput<'_>,
     ) -> Result<GgmlAsrDecoderState, GgmlAsrExecutionError> {
-        let model = self.executor.ready_model(input.preflight);
+        let model = self.executor.ready_model(input.preflight, input.backend);
         let plan = super::capacity::plan_with_model(
             input,
             model.as_deref().map(|loaded| &loaded.weights),
@@ -1077,7 +1084,12 @@ mod tests {
             request.resolved_runtime.backend(),
         )
         .unwrap();
-        assert!(executor.executor.ready_model(input.preflight).is_some());
+        assert!(
+            executor
+                .executor
+                .ready_model(input.preflight, input.backend)
+                .is_some()
+        );
         assert_eq!(
             executor.plan_decoder_state(&input).unwrap(),
             request.decoder_state

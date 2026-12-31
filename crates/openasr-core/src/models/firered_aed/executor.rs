@@ -140,7 +140,10 @@ impl ModelStages for FireRedStages {
     type Decoder = FireRedDecoderGraphRuntime;
     type Error = FireRedAedExecutorError;
 
-    fn load_model(proof: &GgufRuntimeSourcePreflight) -> Result<Self::ModelData, Self::Error> {
+    fn load_model(
+        proof: &GgufRuntimeSourcePreflight,
+        _: crate::ggml_runtime::GgmlCpuGraphBackend,
+    ) -> Result<Self::ModelData, Self::Error> {
         let tokens = proof
             .metadata()
             .get_string_array(TOKENIZER_TOKENS_KEY)
@@ -165,8 +168,9 @@ impl ModelStages for FireRedStages {
 
     fn build_encoder(
         &self,
-        proof: &GgufRuntimeSourcePreflight,
+        model: &LoadedModel<Self::ModelData>,
     ) -> Result<Self::Encoder, Self::Error> {
+        let proof = &model.preflight;
         Ok(FireRedEncoderGraphRuntime::new_from_preflight(
             proof,
             self.metadata,
@@ -176,8 +180,9 @@ impl ModelStages for FireRedStages {
 
     fn build_decoder(
         &self,
-        proof: &GgufRuntimeSourcePreflight,
+        model: &LoadedModel<Self::ModelData>,
     ) -> Result<Self::Decoder, Self::Error> {
+        let proof = &model.preflight;
         Ok(FireRedDecoderGraphRuntime::new(
             proof,
             self.metadata,
@@ -190,8 +195,9 @@ impl ModelStages for FireRedStages {
 
     fn encoder_quote(
         &self,
-        proof: &GgufRuntimeSourcePreflight,
+        model: &LoadedModel<Self::ModelData>,
     ) -> Result<SystemMemoryAllocationQuote, Self::Error> {
+        let proof = &model.preflight;
         FireRedEncoderGraphRuntime::system_memory_quote(
             self.metadata,
             proof.runtime_source().content_id(),
@@ -205,8 +211,9 @@ impl ModelStages for FireRedStages {
 
     fn decoder_quote(
         &self,
-        proof: &GgufRuntimeSourcePreflight,
+        model: &LoadedModel<Self::ModelData>,
     ) -> Result<SystemMemoryAllocationQuote, Self::Error> {
+        let proof = &model.preflight;
         FireRedDecoderGraphRuntime::system_memory_quote(
             self.metadata,
             proof.runtime_source().content_id(),
