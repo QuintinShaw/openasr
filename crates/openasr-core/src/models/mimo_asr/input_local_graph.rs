@@ -263,8 +263,8 @@ struct LayerRuntime {
 pub(crate) struct MimoInputLocalRuntime {
     metadata: MimoInlocalMetadata,
     runner: GgmlCpuGraphRunner,
-    #[allow(dead_code)]
-    loaded_weights: GgmlLoadedWeightContext,
+    // Own the native bindings used by the loaded tensor handles.
+    _loaded_weights: GgmlLoadedWeightContext,
     arena: GgmlStaticTensorArena,
     final_norm: GgmlStaticTensor,
     group_proj: GgmlLoadedTensor,
@@ -480,7 +480,7 @@ impl MimoInputLocalRuntime {
         Ok(Self {
             metadata,
             runner,
-            loaded_weights,
+            _loaded_weights: loaded_weights,
             arena,
             final_norm,
             group_proj,

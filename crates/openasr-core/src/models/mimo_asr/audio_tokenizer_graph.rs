@@ -127,8 +127,8 @@ struct LayerRuntime {
 pub(crate) struct MimoAudiotokEncoderRuntime {
     metadata: MimoAudiotokMetadata,
     runner: GgmlCpuGraphRunner,
-    #[allow(dead_code)]
-    loaded_weights: GgmlLoadedWeightContext,
+    // Own the native bindings used by the loaded tensor handles.
+    _loaded_weights: GgmlLoadedWeightContext,
     arena: GgmlStaticTensorArena,
     conv1_weight: GgmlStaticTensor,
     conv1_bias: GgmlStaticTensor,
@@ -441,7 +441,7 @@ impl MimoAudiotokEncoderRuntime {
         Ok(Self {
             metadata,
             runner,
-            loaded_weights,
+            _loaded_weights: loaded_weights,
             arena,
             conv1_weight,
             conv1_bias,
