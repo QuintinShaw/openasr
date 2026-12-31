@@ -620,9 +620,10 @@ impl WsSession {
     }
 
     pub(crate) async fn emit_capabilities(&mut self) -> Result<(), ()> {
+        let capabilities = self.realtime_capabilities().await?;
         self.emit_event(RealtimeEvent::Lifecycle(
             RealtimeLifecycleEvent::SessionCapabilities(SessionCapabilitiesEvent {
-                capabilities: self.realtime_capabilities(),
+                capabilities,
                 audio_format: RealtimeAudioFormat::pcm16_mono_16khz(),
                 frame_duration_ms: self.frame_duration_ms,
                 frame_byte_len: self.frame_byte_len,
@@ -632,8 +633,25 @@ impl WsSession {
         .await
     }
 
-    fn realtime_capabilities(&self) -> RealtimeBackendCapabilities {
-        realtime_capabilities_for_runtime_and_distribution(&self.runtime, &self.distribution)
+    async fn realtime_capabilities(&mut self) -> Result<RealtimeBackendCapabilities, ()> {
+        let runtime = self.runtime.clone();
+        let distribution = self.distribution.clone();
+        match tokio::task::spawn_blocking(move || {
+            realtime_capabilities_for_runtime_and_distribution(&runtime, &distribution)
+        })
+        .await
+        {
+            Ok(capabilities) => Ok(capabilities),
+            Err(error) => {
+                self.emit_error(
+                    RealtimeErrorCode::BackendCrashed,
+                    &format!("Could not read realtime capabilities: {error}"),
+                    false,
+                )
+                .await?;
+                Err(())
+            }
+        }
     }
 
     /// Stamps a locally-produced event onto the connection sequence and sends.
@@ -1008,7 +1026,7 @@ impl WsSession {
                 return Err(());
             }
         };
-        let capabilities = self.realtime_capabilities();
+        let capabilities = self.realtime_capabilities().await?;
         if start_session_requests_phrase_bias(&session) && !capabilities.phrase_bias.supported {
             let message =
                 realtime_phrase_bias_rejection_message(&self.runtime, capabilities.phrase_bias);

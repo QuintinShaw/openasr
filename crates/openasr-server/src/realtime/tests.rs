@@ -3296,7 +3296,7 @@ async fn boot_attestation_wait_covers_preparation_before_the_inner_warmup_lease(
     assert!(!blocking_waiter.is_finished());
     runtime
         .model_pack_path
-        .set_legacy_binding(Some(PathBuf::from("attested-boot-fixture.oasr")));
+        .set_legacy_binding(Some(PathBuf::from("attested-boot-fixture.oasr")), None);
     let published = runtime.model_pack_path.current_snapshot();
     drop(boot);
     assert_eq!(

@@ -140,6 +140,9 @@ pub fn app_with_runtime_and_distribution_and_launch_options(
     distribution_runtime: DistributionRuntime,
     launch_options: ServerLaunchOptions,
 ) -> Router {
+    // Embedded routers have no serve() startup phase. An invalid binding may
+    // still build a router, but must not be advertised as installed.
+    let _ = runtime.validate();
     let idle_policy = launch_options.idle_unload_after;
     app_with_runtime_and_distribution_and_launch_options_and_idle_controller(
         runtime,
@@ -1434,6 +1437,8 @@ pub struct ActiveRuntimeSlot {
     activation_failpoint: Arc<RwLock<Option<ModelActivationFailpoint>>>,
     #[cfg(test)]
     activation_materialization_gate: Arc<std::sync::Mutex<Option<ActivationMaterializationGate>>>,
+    #[cfg(test)]
+    forbid_served_pack_resolution: Arc<AtomicBool>,
     /// Set when boot warmup could not attest the launch pack. `/health`
     /// surfaces this as `status != "ok"` so a swallowed log is not the only
     /// signal (`openasr serve --model` with no durable V2 used to do that).
@@ -1521,6 +1526,50 @@ struct ActiveRuntimeSlotState {
     /// current while holding `activation_barrier`. This closes the otherwise
     /// possible stale-path admission race across a model activation.
     generation: u64,
+    verified_file: Option<ServedPackFileStamp>,
+}
+
+/// Cheap generation check for health, not a proof for compute admission.
+/// Unix ctime catches in-place changes even when mtime is restored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ServedPackFileStamp {
+    #[cfg(unix)]
+    inode: (u64, u64),
+    #[cfg(unix)]
+    change_time: (i64, i64),
+    #[cfg(unix)]
+    modified_time: (i64, i64),
+    #[cfg(unix)]
+    len: u64,
+    #[cfg(not(unix))]
+    identity: openasr_core::StrongFileIdentity,
+}
+
+impl ServedPackFileStamp {
+    fn read(path: &Path) -> Option<Self> {
+        let metadata = std::fs::metadata(path).ok()?;
+        if !metadata.is_file() {
+            return None;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Some(Self {
+                inode: (metadata.dev(), metadata.ino()),
+                change_time: (metadata.ctime(), metadata.ctime_nsec()),
+                modified_time: (metadata.mtime(), metadata.mtime_nsec()),
+                len: metadata.len(),
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            let file = std::fs::File::open(path).ok()?;
+            let metadata = file.metadata().ok()?;
+            Some(Self {
+                identity: openasr_core::StrongFileIdentity::of_file(&file, &metadata)?,
+            })
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1528,6 +1577,7 @@ pub(crate) struct ActiveRuntimeSnapshot {
     generation: u64,
     path: PathBuf,
     residency_key: idle_activity::NativeRuntimeResidencyKey,
+    verified_file: Option<ServedPackFileStamp>,
 }
 
 pub(crate) struct AdmittedNativeExecution {
@@ -1552,7 +1602,7 @@ impl ActiveRuntimeSnapshot {
 }
 
 /// Served pack whose GGUF metadata currently verifies. Identity surfaces
-/// (`/health`, `/v1/models`, `/v1/models/default`, `/v1/capabilities`,
+/// (`/v1/models`, `/v1/models/default`, `/v1/capabilities`,
 /// compute admission) read this instead of a raw slot path.
 pub(crate) struct ServedNativePack {
     pub snapshot: ActiveRuntimeSnapshot,
@@ -1597,12 +1647,15 @@ impl From<Option<PathBuf>> for ActiveRuntimeSlot {
                 requested_path: path,
                 active,
                 generation: 0,
+                verified_file: None,
             })),
             activation_barrier: Arc::new(RwLock::new(())),
             activation_probe_failpoint: Arc::new(RwLock::new(None)),
             activation_failpoint: Arc::new(RwLock::new(None)),
             #[cfg(test)]
             activation_materialization_gate: Arc::default(),
+            #[cfg(test)]
+            forbid_served_pack_resolution: Arc::default(),
             launch_attestation_failed: Arc::new(AtomicBool::new(false)),
             pending_boot_attestations: Arc::new(AtomicU64::new(0)),
         }
@@ -1622,12 +1675,15 @@ impl ActiveRuntimeSlot {
                 requested_path: path,
                 active: None,
                 generation: 0,
+                verified_file: None,
             })),
             activation_barrier: Arc::new(RwLock::new(())),
             activation_probe_failpoint: Arc::new(RwLock::new(None)),
             activation_failpoint: Arc::new(RwLock::new(None)),
             #[cfg(test)]
             activation_materialization_gate: Arc::default(),
+            #[cfg(test)]
+            forbid_served_pack_resolution: Arc::default(),
             launch_attestation_failed: Arc::new(AtomicBool::new(false)),
             pending_boot_attestations: Arc::new(AtomicU64::new(0)),
         }
@@ -1680,6 +1736,7 @@ impl ActiveRuntimeSlot {
             generation: state.generation,
             path: binding.path.clone(),
             residency_key: binding.residency_key(),
+            verified_file: state.verified_file,
         })
     }
 
@@ -1690,6 +1747,7 @@ impl ActiveRuntimeSlot {
                 generation: state.generation,
                 path: binding.path.clone(),
                 residency_key: binding.residency_key(),
+                verified_file: state.verified_file,
             });
         }
         state
@@ -1699,7 +1757,16 @@ impl ActiveRuntimeSlot {
                 generation: state.generation,
                 path: path.clone(),
                 residency_key: idle_activity::NativeRuntimeResidencyKey::legacy_path(path),
+                verified_file: state.verified_file,
             })
+    }
+
+    fn record_verified_file(&self, snapshot: &ActiveRuntimeSnapshot, stamp: ServedPackFileStamp) {
+        let mut state = self.lock_write();
+        if state.generation == snapshot.generation && state.verified_file == snapshot.verified_file
+        {
+            state.verified_file = Some(stamp);
+        }
     }
 
     fn snapshot_is_current(&self, snapshot: &ActiveRuntimeSnapshot) -> bool {
@@ -1726,12 +1793,17 @@ impl ActiveRuntimeSlot {
     }
 
     #[cfg(test)]
-    fn set_legacy_binding(&self, path: Option<PathBuf>) {
+    fn set_legacy_binding(
+        &self,
+        path: Option<PathBuf>,
+        verified_file: Option<ServedPackFileStamp>,
+    ) {
         let mut state = self.lock_write();
         state.generation = state
             .generation
             .checked_add(1)
             .expect("active runtime generation exhausted");
+        state.verified_file = verified_file;
         state.requested_path = path.clone();
         state.active = path.map(|path| ActiveRuntimeBinding {
             path,
@@ -1739,13 +1811,18 @@ impl ActiveRuntimeSlot {
         });
     }
 
-    fn publish_attested(&self, identity: openasr_core::DefaultModelActivationIdentity) {
+    fn publish_attested(
+        &self,
+        identity: openasr_core::DefaultModelActivationIdentity,
+        verified_file: Option<ServedPackFileStamp>,
+    ) {
         let path = identity.path().to_path_buf();
         let mut state = self.lock_write();
         state.generation = state
             .generation
             .checked_add(1)
             .expect("active runtime generation exhausted");
+        state.verified_file = verified_file;
         state.requested_path = Some(path.clone());
         state.active = Some(ActiveRuntimeBinding {
             path,
@@ -1759,6 +1836,7 @@ impl ActiveRuntimeSlot {
             .generation
             .checked_add(1)
             .expect("active runtime generation exhausted");
+        state.verified_file = None;
         state.requested_path = None;
         state.active = None;
     }
@@ -2019,25 +2097,36 @@ impl ServerRuntime {
         match self.backend {
             BackendKind::Mock => Ok(()),
             BackendKind::Native => {
-                let Some(model_pack_path) = self.model_pack_path.served_pack_path() else {
+                let Some(snapshot) = self.model_pack_path.served_snapshot() else {
                     return Ok(());
                 };
-                let _ = validate_native_runtime_pack(&model_pack_path)?;
+                let stamp = ServedPackFileStamp::read(snapshot.path());
+                let adapter = validate_native_runtime_pack(snapshot.path())?;
+                if let Some(stamp) = stamp
+                    && resolve_verified_native_runtime_model_identity(&adapter, None).is_ok()
+                    && ServedPackFileStamp::read(snapshot.path()) == Some(stamp)
+                {
+                    self.model_pack_path.record_verified_file(&snapshot, stamp);
+                }
                 Ok(())
             }
         }
     }
 
-    /// Whether a native model pack is currently bound (surfaced by `/health` so
-    /// clients can distinguish "daemon not reachable" from "daemon ready, no
-    /// model installed" without racing a separate models-list call). Bound
-    /// means this process has a served identity whose pack currently verifies,
-    /// not that weights are resident.
-    fn has_model_bound(&self) -> bool {
-        match self.backend {
-            BackendKind::Mock => true,
-            BackendKind::Native => self.resolve_served_native_pack().ok().flatten().is_some(),
+    fn health_model_state(&self) -> (bool, bool) {
+        if self.backend == BackendKind::Mock {
+            return (true, true);
         }
+        let Some(snapshot) = self.model_pack_path.served_snapshot() else {
+            return (false, false);
+        };
+        // Do not launch a verifier or wait for backend discovery on a health
+        // probe. A changed/deleted file is unavailable until reverified.
+        let installed = snapshot.verified_file.is_some()
+            && ServedPackFileStamp::read(snapshot.path()) == snapshot.verified_file;
+        let resident =
+            installed && idle_activity::native_model_is_resident(snapshot.residency_key());
+        (installed, resident)
     }
 
     /// Single served-identity gate: `Ok(None)` is an unbound daemon, `Err` is a
@@ -2049,9 +2138,24 @@ impl ServerRuntime {
         let Some(snapshot) = self.model_pack_path.served_snapshot() else {
             return Ok(None);
         };
+        #[cfg(test)]
+        assert!(
+            !self
+                .model_pack_path
+                .forbid_served_pack_resolution
+                .load(Ordering::SeqCst),
+            "health must not enter served pack verification"
+        );
+        let stamp = ServedPackFileStamp::read(snapshot.path());
         let adapter = validate_native_runtime_pack(snapshot.path()).map_err(ApiError::Backend)?;
         let identity = resolve_verified_native_runtime_model_identity(&adapter, None)
             .map_err(ApiError::Backend)?;
+        if let Some(stamp) = stamp
+            && snapshot.verified_file != Some(stamp)
+            && ServedPackFileStamp::read(snapshot.path()) == Some(stamp)
+        {
+            self.model_pack_path.record_verified_file(&snapshot, stamp);
+        }
         Ok(Some(ServedNativePack {
             snapshot,
             identity,
@@ -2086,10 +2190,18 @@ impl ServerRuntime {
                     .to_string(),
             ));
         }
+        let mut verified_file = None;
         if let Some(path) = new_path.as_deref() {
-            let _ = validate_native_runtime_pack(path).map_err(ApiError::Backend)?;
+            let stamp = ServedPackFileStamp::read(path);
+            let adapter = validate_native_runtime_pack(path).map_err(ApiError::Backend)?;
+            if resolve_verified_native_runtime_model_identity(&adapter, None).is_ok()
+                && ServedPackFileStamp::read(path) == stamp
+            {
+                verified_file = stamp;
+            }
         }
-        self.model_pack_path.set_legacy_binding(new_path);
+        self.model_pack_path
+            .set_legacy_binding(new_path, verified_file);
         if !self.native_rebind_blocked() {
             self.native_execution
                 .execution_services()
@@ -2123,9 +2235,11 @@ impl ServerRuntime {
     pub(crate) fn publish_attested_native_model(
         &self,
         identity: openasr_core::DefaultModelActivationIdentity,
+        verified_file: Option<ServedPackFileStamp>,
     ) {
         let previous = self.model_pack_path.active_identity();
-        self.model_pack_path.publish_attested(identity.clone());
+        self.model_pack_path
+            .publish_attested(identity.clone(), verified_file);
         if self.backend == BackendKind::Native
             && let Some(previous) = previous
             && previous.pack_content_id() != identity.pack_content_id()
@@ -2143,16 +2257,6 @@ impl ServerRuntime {
         invalidate_cached_native_realtime_capabilities();
     }
 
-    /// Whether the bound model's runtime is resident right now (surfaced by
-    /// `/health` as `model_resident`, gated on `has_model_bound` -- see the
-    /// call site) so clients can tell "loaded, ready to transcribe
-    /// instantly" apart from "bound but idle-unloaded, the next request pays
-    /// a cold rebuild". `mock` has no runtime to unload -- it is resident
-    /// whenever it is bound. `native`'s residency is the real, process-wide
-    /// idle-unload signal in `idle_activity`, not a guess: it reads `true`
-    /// only after a successful load/decode, and flips back to `false` the
-    /// moment the `idle_unload` reaper evicts the cached runtime, without
-    /// this method reaching into any per-thread cache itself.
     pub(crate) fn runtime_receipt_snapshot(
         &self,
     ) -> openasr_core::runtime_receipts::RuntimeReceiptSnapshot {
@@ -2171,6 +2275,7 @@ impl ServerRuntime {
             .reconcile_live_leases(services.memory_broker())
     }
 
+    #[cfg(test)]
     fn model_is_resident(&self) -> bool {
         match self.backend {
             BackendKind::Mock => true,
@@ -2893,6 +2998,7 @@ async fn health(
     Extension(identity): Extension<ServerHealthIdentity>,
     Extension(distribution): Extension<DistributionContext>,
 ) -> Json<HealthResponse> {
+    let (model_installed, model_resident) = runtime.health_model_state();
     Json(HealthResponse {
         status: if runtime.model_pack_path.launch_attestation_failed() {
             "error"
@@ -2902,8 +3008,8 @@ async fn health(
         server_version: identity.server_version,
         pid: identity.pid,
         instance_token: identity.instance_token.clone(),
-        model_installed: runtime.has_model_bound(),
-        model_resident: runtime.has_model_bound() && runtime.model_is_resident(),
+        model_installed,
+        model_resident,
         native_active_count: idle_activity::native_activity_active_count() as u64,
         idle_seconds: idle_activity::native_activity_idle_seconds(Instant::now()),
         abandoned_worker_count: realtime::abandoned_stuck_worker_count() as u64,
@@ -2917,19 +3023,43 @@ async fn health(
     })
 }
 
-/// Best-effort read of the current "catalog degraded" status for `/health`.
-/// Never fails the response -- an unresolvable `$OPENASR_HOME` or a
-/// stale/missing status file both read as "not degraded" (`None`) rather than
-/// an error, since this is a diagnostic surface, not a trust decision (see
-/// `openasr_core::read_catalog_degraded_status`).
+/// Best-effort diagnostic from the current local marker; never load a catalog
+/// or read an unbounded file on the health path.
 fn catalog_degraded_reason(distribution: &DistributionContext) -> Option<String> {
+    use std::io::Read;
+    const MAX_MARKER_BYTES: u64 = 1024 * 1024;
     let home = distribution.openasr_home().ok()?;
-    openasr_core::read_catalog_degraded_status(home).map(|status| status.reason)
+    let path = openasr_core::default_catalog_degraded_marker_path(home);
+    if !std::fs::symlink_metadata(&path).ok()?.is_file() {
+        return None;
+    }
+    let file = std::fs::File::open(path).ok()?;
+    let mut bytes = Vec::new();
+    if file
+        .take(MAX_MARKER_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()? as u64
+        > MAX_MARKER_BYTES
+    {
+        return None;
+    }
+    serde_json::from_slice::<openasr_core::CatalogDegradedStatus>(&bytes)
+        .ok()
+        .map(|status| status.reason)
 }
 
 async fn models(
     State(runtime): State<ServerRuntime>,
     Extension(distribution): Extension<DistributionContext>,
+) -> Result<Json<ModelsResponse>, ApiError> {
+    tokio::task::spawn_blocking(move || served_models(&runtime, &distribution))
+        .await
+        .map_err(ApiError::BackendJoin)?
+}
+
+fn served_models(
+    runtime: &ServerRuntime,
+    distribution: &DistributionContext,
 ) -> Result<Json<ModelsResponse>, ApiError> {
     let items: Vec<ModelResponse> = match runtime.backend {
         BackendKind::Mock => runtime_registry(None)
@@ -2944,7 +3074,7 @@ async fn models(
                 None => Vec::new(),
                 Some(served) => {
                     let pull = bound_pack_display_pull(
-                        &distribution,
+                        distribution,
                         served.snapshot.path(),
                         &served.identity.model_id,
                     );
@@ -2995,6 +3125,15 @@ async fn capabilities(
     State(runtime): State<ServerRuntime>,
     Extension(distribution): Extension<DistributionContext>,
 ) -> Result<Json<CapabilitiesResponse>, ApiError> {
+    tokio::task::spawn_blocking(move || served_capabilities(&runtime, &distribution))
+        .await
+        .map_err(ApiError::BackendJoin)?
+}
+
+fn served_capabilities(
+    runtime: &ServerRuntime,
+    distribution: &DistributionContext,
+) -> Result<Json<CapabilitiesResponse>, ApiError> {
     let transcription = if runtime.backend == BackendKind::Native {
         match runtime.resolve_served_native_pack()? {
             Some(served) => {
@@ -3008,7 +3147,7 @@ async fn capabilities(
     Ok(Json(CapabilitiesResponse {
         object: "capabilities",
         transcription,
-        realtime: realtime_capabilities_for_runtime_and_distribution(&runtime, &distribution),
+        realtime: realtime_capabilities_for_runtime_and_distribution(runtime, distribution),
     }))
 }
 

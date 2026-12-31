@@ -1928,7 +1928,7 @@ async fn default_model_keeps_canonical_installed_identity_across_attestation_and
         pack.path.clone(),
     )
     .unwrap();
-    runtime.publish_attested_native_model(resolved.facts().identity().clone());
+    runtime.publish_attested_native_model(resolved.facts().identity().clone(), None);
     assert_eq!(
         runtime
             .resolve_served_native_pack()
@@ -2891,7 +2891,7 @@ fn default_model_poll_preserves_pending_when_activation_finishes_during_resoluti
             persist_default_pack(home, &next, QuantPreference::pinned(&next.quant)).unwrap();
             runtime
                 .model_pack_path
-                .set_legacy_binding(Some(next.path.clone()));
+                .set_legacy_binding(Some(next.path.clone()), None);
             policy.cancel_idle_switch();
             Ok(old)
         })
@@ -3017,7 +3017,7 @@ async fn default_activation_releases_idle_residency_before_quote_and_preserves_s
             previous_path.clone(),
         )
         .unwrap();
-        runtime.publish_attested_native_model(resolved.facts().identity().clone());
+        runtime.publish_attested_native_model(resolved.facts().identity().clone(), None);
         let previous_snapshot = runtime.model_pack_path.served_snapshot().unwrap();
         idle_activity::mark_native_model_warm(previous_snapshot.residency_key());
         assert!(runtime.model_is_resident());
@@ -4213,7 +4213,7 @@ fn stale_active_runtime_snapshot_cannot_start_after_republication() {
     // admission authority and must not create an ABA hole.
     runtime
         .model_pack_path
-        .set_legacy_binding(Some(pack.clone()));
+        .set_legacy_binding(Some(pack.clone()), None);
 
     assert!(matches!(
         runtime.acquire_native_execution_for_snapshot(
@@ -5666,6 +5666,45 @@ async fn spawn_ggml_backend_boot_log_joins_injected_probe_summary() {
         message,
         "stage=ggml_backend best_backend=Metal cpu_backend=CPU"
     );
+}
+
+#[tokio::test]
+async fn health_uses_verified_binding_while_device_probe_is_blocked() {
+    let temp = tempfile::tempdir().unwrap();
+    let pack = write_valid_installed_pack_for_test(temp.path(), "moonshine-tiny", "q8_0", "q8");
+    let runtime = rt377_native_runtime(pack.path.clone());
+    let app = rt377_app(runtime.clone(), temp.path());
+    let (entered, probe_entered) = tokio::sync::oneshot::channel();
+    let (release, probe_release) = std::sync::mpsc::channel();
+    let probe = spawn_ggml_backend_boot_log(move || {
+        entered.send(()).unwrap();
+        let _ = probe_release.recv();
+        "test device probe".to_string()
+    });
+    probe_entered.await.unwrap();
+    // In the old implementation this request enters the blocking pack
+    // resolver. Fail at entry instead of relying on a wall-clock timeout.
+    runtime
+        .model_pack_path
+        .forbid_served_pack_resolution
+        .store(true, Ordering::SeqCst);
+    let (status, health) = issue_376_get_json(app.clone(), "/health").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(health["status"], "ok");
+    assert_eq!(health["model_installed"], true);
+    assert_eq!(health["model_resident"], false);
+
+    // Even a same-size in-place corruption invalidates the health snapshot.
+    let mut bytes = std::fs::read(&pack.path).unwrap();
+    bytes[0] ^= 0xff;
+    std::fs::write(&pack.path, bytes).unwrap();
+    let (status, health) = issue_376_get_json(app, "/health").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(health["model_installed"], false);
+    assert_eq!(health["model_resident"], false);
+    assert!(!probe.is_finished());
+    release.send(()).unwrap();
+    probe.await.unwrap();
 }
 
 #[tokio::test]

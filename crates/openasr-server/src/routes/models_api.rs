@@ -31,18 +31,22 @@ pub(crate) async fn default_model(
     State(runtime): State<ServerRuntime>,
     Extension(distribution): Extension<DistributionContext>,
 ) -> Result<Json<DefaultModelResponse>, ApiError> {
-    let home = distribution.openasr_home()?;
-    let response = default_model_response_with_pending_snapshot(&runtime, || {
-        match runtime.resolve_served_native_pack()? {
-            Some(served) => default_model_response_from_served(&home, &served),
-            None => default_model_response(
-                &home,
-                distribution.catalog_source(),
-                runtime.model_pack_path.served_pack_path().as_deref(),
-            ),
-        }
-    })?;
-    Ok(Json(response))
+    tokio::task::spawn_blocking(move || {
+        let home = distribution.openasr_home()?;
+        default_model_response_with_pending_snapshot(&runtime, || {
+            match runtime.resolve_served_native_pack()? {
+                Some(served) => default_model_response_from_served(&home, &served),
+                None => default_model_response(
+                    &home,
+                    distribution.catalog_source(),
+                    runtime.model_pack_path.served_pack_path().as_deref(),
+                ),
+            }
+        })
+        .map(Json)
+    })
+    .await
+    .map_err(ApiError::BackendJoin)?
 }
 
 pub(crate) fn default_model_response_with_pending_snapshot(
@@ -236,6 +240,7 @@ pub(crate) fn activate_default_model_blocking(
     runtime
         .model_pack_path
         .inject_activation_failure(ModelActivationFailpoint::PackVerification)?;
+    let file_stamp = ServedPackFileStamp::read(&pack.path);
     let verified_pack = openasr_core::PackVerifier
         .verify_candidate(openasr_core::PackCandidate::new(pack.path.clone()))
         .map_err(|error| {
@@ -290,6 +295,15 @@ pub(crate) fn activate_default_model_blocking(
         target,
         mode,
         verified_pack: &verified_pack,
+        verified_file: file_stamp.filter(|stamp| {
+            ServedPackFileStamp::read(&pack.path) == Some(*stamp)
+                && openasr_core::native_runtime_model_adapter_for_verified_pack(
+                    verified_pack.clone(),
+                )
+                .is_some_and(|adapter| {
+                    resolve_verified_native_runtime_model_identity(&adapter, None).is_ok()
+                })
+        }),
     };
     let mut attempted = std::collections::HashSet::new();
     let mut pin_lane = false;
@@ -346,6 +360,7 @@ struct NativeActivationContext<'a> {
     target: openasr_core::ExecutionTarget,
     mode: DefaultModelActivationMode,
     verified_pack: &'a openasr_core::VerifiedPack,
+    verified_file: Option<ServedPackFileStamp>,
 }
 
 impl NativeActivationContext<'_> {
@@ -399,7 +414,7 @@ impl NativeActivationContext<'_> {
         // Durable V2 is the commit frontier. Live publication is the non-fallible
         // follow-up: it must not run before persist, and a failed persist must
         // leave the previous live path in place.
-        runtime.publish_attested_native_model(identity.clone());
+        runtime.publish_attested_native_model(identity.clone(), self.verified_file);
         Ok(identity.clone())
     }
 
