@@ -1,7 +1,7 @@
 //! Snapshot re-decode streaming for families without an online decoder state.
 //! Adaptive polls only refresh the display. A separate sample-domain scan finds
-//! long-segment pauses, and only a decode of the exact committed PCM prefix may
-//! retire that audio. Neither skipped polls nor punctuation can move a cut.
+//! sample-domain pauses and bounded fallback cuts. Only a decode of the exact
+//! committed PCM prefix may retire that audio; wall-clock timing cannot move cuts.
 
 use std::time::Instant;
 
@@ -26,36 +26,63 @@ const DEFAULT_TOKEN_INCREMENTAL_WINDOW_MS: u64 = 30_000;
 pub(crate) const STREAMING_PARTIAL_PROMPT_TAIL_WORDS: usize = 32;
 const STREAMING_WARM_UP_AUDIO_MS: usize = 1_000;
 const SAMPLES_PER_MS_16KHZ: usize = 16;
-// Long segments are eligible for a cut, not forced through active speech.
+// Three seconds gives short snapshots enough speech context to avoid turning
+// rhetorical pauses into hallucinated sentences. Both limits are sample based.
+const MIN_SENTENCE_SAMPLES: usize = 3_000 * SAMPLES_PER_MS_16KHZ;
+// Do not strand a very short successor after a speculative sentence cut.
+const SENTENCE_LOOKAHEAD_SAMPLES: usize = 1_800 * SAMPLES_PER_MS_16KHZ;
+const SENTENCE_FOLLOWING_SPEECH_SAMPLES: usize = 1_200 * SAMPLES_PER_MS_16KHZ;
+const UNCOMMITTED_PROBE_INTERVAL_SAMPLES: usize = 5_000 * SAMPLES_PER_MS_16KHZ;
 const MIN_COMMIT_SAMPLES: usize = 12_000 * SAMPLES_PER_MS_16KHZ;
 const ENERGY_BLOCK_SAMPLES: usize = 10 * SAMPLES_PER_MS_16KHZ;
+// A 200 ms valley can be probed for terminal punctuation; unconditional
+// long-segment cuts retain the original 240 ms confirmation requirement.
+const SENTENCE_PAUSE_SAMPLES: usize = 200 * SAMPLES_PER_MS_16KHZ;
 const QUIET_PAUSE_SAMPLES: usize = 240 * SAMPLES_PER_MS_16KHZ;
-// Require both quiet in absolute terms (~-48 dBFS RMS) and a 12 dB drop
-// from the strongest block of this segment. The latter avoids treating a
-// uniformly low-level signal as alternating speech and pauses.
 const QUIET_BLOCK_POWER: i64 = 128 * 128 * ENERGY_BLOCK_SAMPLES as i64;
+const NOISE_FLOOR_BLOCKS: usize = 10;
 
 #[derive(Default)]
 struct CommitPauseScan {
     scanned: usize,
     quiet_samples: usize,
     peak_power: i64,
+    floor_power: Option<i64>,
+    recent_power: [i64; NOISE_FLOOR_BLOCKS],
+    recent_len: usize,
+    recent_index: usize,
+    recent_sum: i64,
     candidate: Option<usize>,
 }
 
 impl CommitPauseScan {
-    /// Visit every complete 10 ms block once, regardless of poll spacing.
-    /// Return the middle of a confirmed quiet span once audio resumes. An
-    /// utterance ending in silence keeps its normal hard-boundary finalize
-    /// and punctuation; there is no reason to split its trailing silence.
     fn next_cut(&mut self, samples: &[i16]) -> Option<usize> {
         for block in samples[self.scanned..].chunks_exact(ENERGY_BLOCK_SAMPLES) {
             self.scanned += ENERGY_BLOCK_SAMPLES;
             let power = block.iter().map(|&s| i64::from(s).pow(2)).sum::<i64>();
             self.peak_power = self.peak_power.max(power);
-            if self.peak_power <= QUIET_BLOCK_POWER
-                || power > QUIET_BLOCK_POWER
-                || power * 16 > self.peak_power
+            if power != 0 {
+                if self.recent_len == NOISE_FLOOR_BLOCKS {
+                    self.recent_sum -= self.recent_power[self.recent_index];
+                } else {
+                    self.recent_len += 1;
+                }
+                self.recent_power[self.recent_index] = power;
+                self.recent_sum += power;
+                self.recent_index = (self.recent_index + 1) % NOISE_FLOOR_BLOCKS;
+                if self.recent_len == NOISE_FLOOR_BLOCKS {
+                    let average = self.recent_sum / NOISE_FLOOR_BLOCKS as i64;
+                    self.floor_power =
+                        Some(self.floor_power.map_or(average, |floor| floor.min(average)));
+                }
+            }
+            // A quiet block must be close to the 100 ms noise floor and at
+            // least 12 dB below the peak. Digital zeros do not lower the floor.
+            let floor = self.floor_power.unwrap_or(power);
+            let threshold = floor.saturating_mul(4).max(QUIET_BLOCK_POWER);
+            if self.peak_power == 0
+                || power > threshold
+                || power.saturating_mul(16) > self.peak_power
             {
                 self.quiet_samples = 0;
                 if let Some(cut) = self.candidate.take() {
@@ -64,15 +91,86 @@ impl CommitPauseScan {
                 continue;
             }
             self.quiet_samples += ENERGY_BLOCK_SAMPLES;
-            if self.quiet_samples >= QUIET_PAUSE_SAMPLES {
-                let cut = self.scanned - QUIET_PAUSE_SAMPLES / 2;
-                if cut >= MIN_COMMIT_SAMPLES {
-                    self.candidate.get_or_insert(cut);
+            if self.quiet_samples >= SENTENCE_PAUSE_SAMPLES {
+                let cut = self.scanned - self.quiet_samples / 2;
+                if cut >= MIN_SENTENCE_SAMPLES
+                    && (cut < MIN_COMMIT_SAMPLES || self.quiet_samples >= QUIET_PAUSE_SAMPLES)
+                {
+                    self.candidate = Some(cut);
                 }
             }
         }
         None
     }
+}
+
+struct PendingPause {
+    cut: usize,
+    scanned: usize,
+    speech: usize,
+}
+
+impl PendingPause {
+    fn new(cut: usize) -> Self {
+        Self {
+            cut,
+            scanned: 0,
+            speech: 0,
+        }
+    }
+
+    fn update_speech(&mut self, samples: &[i16], peak: i64) {
+        for block in samples[self.cut + self.scanned..].chunks_exact(ENERGY_BLOCK_SAMPLES) {
+            let power = block.iter().map(|&s| i64::from(s).pow(2)).sum::<i64>();
+            if power.saturating_mul(16) > peak {
+                self.speech += ENERGY_BLOCK_SAMPLES;
+            }
+            self.scanned += ENERGY_BLOCK_SAMPLES;
+        }
+    }
+}
+
+/// Find the least energetic 40 ms region in the second half of the fixed
+/// prefix. The prefix limit, not the size of a caller's push, fixes the cut.
+fn fallback_cut(samples: &[i16], limit: usize, minimum: usize) -> Option<usize> {
+    let last = limit.min(samples.len().checked_sub(minimum)?);
+    let first = (limit / 2).max(minimum);
+    if first > last {
+        return None;
+    }
+    let width = 4 * ENERGY_BLOCK_SAMPLES;
+    let mut best: Option<(i64, usize)> = None;
+    if limit >= width {
+        for start in (0..=limit - width).step_by(ENERGY_BLOCK_SAMPLES) {
+            let cut = start + width / 2;
+            if cut < first || cut > last {
+                continue;
+            }
+            let power = samples[start..start + width]
+                .iter()
+                .map(|&s| i64::from(s).pow(2))
+                .sum();
+            if best.is_none_or(|(old, _)| power < old) {
+                best = Some((power, cut));
+            }
+        }
+    }
+    // A very short envelope may not contain a full 40 ms energy window.
+    // Compare centered, up-to-2 ms windows instead, normalized at the edges.
+    best.map(|(_, cut)| cut).or_else(|| {
+        let start = first.div_ceil(SAMPLES_PER_MS_16KHZ) * SAMPLES_PER_MS_16KHZ;
+        (start..=last)
+            .step_by(SAMPLES_PER_MS_16KHZ)
+            .min_by_key(|&cut| {
+                let left = cut.saturating_sub(SAMPLES_PER_MS_16KHZ);
+                let right = (cut + SAMPLES_PER_MS_16KHZ).min(limit);
+                let sum = samples[left..right]
+                    .iter()
+                    .map(|&s| i64::from(s).pow(2))
+                    .sum::<i64>();
+                sum / (right - left) as i64
+            })
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -468,6 +566,8 @@ pub(crate) struct IncrementalStreamingTranscriptDriver {
     segment_index: u64,
     buffer: GgmlStreamingAudioBuffer,
     commit_scan: CommitPauseScan,
+    pending_pause: Option<PendingPause>,
+    last_uncommitted_probe: Option<usize>,
     transcribe: Box<StreamingTranscriber>,
     partial_results: bool,
     cadence: PartialDecodeCadence,
@@ -515,6 +615,8 @@ impl IncrementalStreamingTranscriptDriver {
             segment_index: 1,
             buffer: GgmlStreamingAudioBuffer::default(),
             commit_scan: CommitPauseScan::default(),
+            pending_pause: None,
+            last_uncommitted_probe: None,
             transcribe,
             partial_results: true,
             cadence: PartialDecodeCadence::every_frame(),
@@ -593,6 +695,12 @@ impl IncrementalStreamingTranscriptDriver {
             .with_first_decode_min_audio_ms(self.first_partial_audio_ms)
     }
 
+    fn hard_cap_samples(&self) -> usize {
+        let window = (self.window_ms as usize).saturating_mul(SAMPLES_PER_MS_16KHZ);
+        let margin = (window / 10).clamp(SAMPLES_PER_MS_16KHZ, 1_000 * SAMPLES_PER_MS_16KHZ);
+        window.saturating_sub(margin).max(SAMPLES_PER_MS_16KHZ)
+    }
+
     fn driver_failed(&self, reason: impl Into<String>) -> GgmlAsrExecutionError {
         GgmlAsrExecutionError::ExecutorFailed {
             executor_id: self.executor_id,
@@ -655,6 +763,8 @@ impl IncrementalStreamingTranscriptDriver {
     fn reset_current_utterance(&mut self) {
         self.buffer.clear();
         self.commit_scan = CommitPauseScan::default();
+        self.pending_pause = None;
+        self.last_uncommitted_probe = None;
         self.revisions.reset_utterance();
         self.cadence = self.new_cadence();
         self.prompt_context.clear();
@@ -752,18 +862,79 @@ impl IncrementalStreamingTranscriptDriver {
     fn settle_audio_prefixes(
         &mut self,
     ) -> Result<Vec<GgmlAsrStreamingTranscriptUpdate>, GgmlAsrExecutionError> {
-        if !self.partial_results || self.revisions.final_emitted {
+        if self.revisions.final_emitted {
             return Ok(Vec::new());
         }
         let mut updates = Vec::new();
-        while let Some(cut) = self.commit_scan.next_cut(self.buffer.samples()) {
-            // Do not retire audio the resident executor would have clipped
-            // off the beginning of a too-long prefix. The existing terminal
-            // handling of a stream beyond its invocation envelope is separate.
-            if (cut / SAMPLES_PER_MS_16KHZ) as u64 > self.window_ms {
+        // Leave 10%, capped at one second, for frame-size and planning margins.
+        let cap = self.hard_cap_samples();
+        loop {
+            let available = self.buffer.sample_count().min(cap);
+            let mut pending = self.pending_pause.take().or_else(|| {
+                self.commit_scan
+                    .next_cut(&self.buffer.samples()[..available])
+                    .map(PendingPause::new)
+            });
+            if !self.partial_results && pending.as_ref().is_some_and(|p| p.cut < MIN_COMMIT_SAMPLES)
+            {
+                continue;
+            }
+            let minimum = self.minimum_encodable_samples.unwrap_or(0);
+            let short_tail = pending.as_mut().is_some_and(|p| {
+                if p.cut < MIN_COMMIT_SAMPLES {
+                    // Evaluate the early candidate only through the 12-second
+                    // boundary, even when polling is sparse. Otherwise an old
+                    // unresolved pause can hide a later long-segment pause.
+                    let horizon = self.buffer.sample_count().min(MIN_COMMIT_SAMPLES);
+                    p.update_speech(
+                        &self.buffer.samples()[..horizon],
+                        self.commit_scan.peak_power,
+                    );
+                    horizon - p.cut < minimum.max(SENTENCE_LOOKAHEAD_SAMPLES)
+                        || p.speech < SENTENCE_FOLLOWING_SPEECH_SAMPLES
+                } else {
+                    self.buffer.sample_count() - p.cut < minimum
+                }
+            });
+            if short_tail
+                && self.buffer.sample_count() >= MIN_COMMIT_SAMPLES
+                && pending.as_ref().is_some_and(|p| p.cut < MIN_COMMIT_SAMPLES)
+            {
+                continue;
+            }
+            if short_tail && self.buffer.sample_count() < cap {
+                self.pending_pause = pending;
                 break;
             }
+            let forced = (pending.is_none() || short_tail) && self.buffer.sample_count() >= cap;
+            let cut = match pending {
+                Some(p) if !short_tail => p.cut,
+                _ if forced => {
+                    let minimum = self
+                        .minimum_encodable_samples
+                        .unwrap_or(0)
+                        .div_ceil(SAMPLES_PER_MS_16KHZ)
+                        * SAMPLES_PER_MS_16KHZ;
+                    fallback_cut(self.buffer.samples(), cap, minimum).ok_or_else(|| {
+                        self.driver_failed("streaming window cannot retain the encoder minimum on both sides of a cut")
+                    })?
+                }
+                _ => break,
+            };
+            if !forced
+                && cut < MIN_COMMIT_SAMPLES
+                && self.last_uncommitted_probe.is_some_and(|last| {
+                    cut.saturating_sub(last) < UNCOMMITTED_PROBE_INTERVAL_SAMPLES
+                })
+            {
+                continue;
+            }
             if self.minimum_encodable_samples.is_some_and(|min| cut < min) {
+                if forced {
+                    return Err(
+                        self.driver_failed("streaming window is shorter than the encoder minimum")
+                    );
+                }
                 continue;
             }
             let audio = self.buffer.prepared_audio_prefix(cut);
@@ -778,14 +949,27 @@ impl IncrementalStreamingTranscriptDriver {
                 self.buffer.end_ms().unwrap_or(0),
                 started.elapsed().as_millis() as u64,
             );
+            let text = text.trim();
+            let sentence_end = text
+                .chars()
+                .last()
+                .is_some_and(|c| matches!(c, '.' | '!' | '?' | '。' | '！' | '？'));
+            if !forced && cut < MIN_COMMIT_SAMPLES && !sentence_end {
+                self.last_uncommitted_probe = Some(cut);
+                continue;
+            }
             let start_ms = self.buffer.start_ms().unwrap_or(0);
             let end_ms = start_ms + (cut / SAMPLES_PER_MS_16KHZ) as u64;
-            if let Some(update) = self.emit_segment_final(text.trim(), start_ms, end_ms) {
+            if let Some(update) = self.emit_segment_final(text, start_ms, end_ms) {
                 updates.push(update);
-                self.buffer.drain_before(end_ms);
-                self.finalize_reuse = None;
-                self.commit_scan = CommitPauseScan::default();
             }
+            // Even an empty transcription decoded this prefix and must not pin
+            // the buffer forever (e.g. continuous silence with VAD disabled).
+            self.buffer.drain_before(end_ms);
+            self.finalize_reuse = None;
+            self.commit_scan = CommitPauseScan::default();
+            self.pending_pause = None;
+            self.last_uncommitted_probe = None;
         }
         Ok(updates)
     }
@@ -808,7 +992,12 @@ impl GgmlAsrStreamingTranscriptDriver for IncrementalStreamingTranscriptDriver {
         self.buffer
             .push_frame(frame)
             .map_err(|error| self.map_timeline_error(error))?;
-        Ok(Vec::new())
+        // Polling is optional, so enforce the bound on input as well.
+        if self.buffer.sample_count() >= self.hard_cap_samples() {
+            self.settle_audio_prefixes()
+        } else {
+            Ok(Vec::new())
+        }
     }
 
     fn poll_updates(
@@ -1107,13 +1296,16 @@ mod tests {
                 decode_ok(windowed_transcription(audio))
             }),
         )
-        .with_partial_window_ms(40)
+        // Keep this prompt-only fixture below the forced-commit window.
+        .with_partial_window_ms(1_000)
         .with_partial_prompt_tail_words(Some(STREAMING_PARTIAL_PROMPT_TAIL_WORDS));
 
         for i in 1..=3 {
             driver.push_audio(vframe(i, (i - 1) * 20)).unwrap();
             let _ = driver.poll_updates().unwrap();
         }
+        // Exercise the terminal decode rather than its unchanged-snapshot cache.
+        driver.finalize_reuse = None;
         let final_ = driver.finish_updates().unwrap();
         assert_eq!(text_of(&final_[0]), ("w0 w1 w2", 3, true));
 
@@ -1141,7 +1333,7 @@ mod tests {
                 decode_ok(windowed_transcription(audio))
             }),
         )
-        .with_partial_window_ms(40);
+        .with_partial_window_ms(1_000);
 
         for i in 1..=3 {
             driver.push_audio(vframe(i, (i - 1) * 20)).unwrap();
