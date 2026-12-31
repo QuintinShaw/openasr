@@ -3685,19 +3685,15 @@ fn pull_preserves_existing_default_selection() {
         pack.to_str().expect("pack path"),
     ];
 
-    openasr_with_home(home.path()).args(args).assert().success();
-    let installed = openasr_core::list_installed_packs(home.path())
-        .expect("load installed pack after local pull")
-        .into_iter()
-        .next()
-        .expect("local pull must install a pack");
     openasr_core::save_config(home.path(), &openasr_core::OpenAsrConfig::default()).unwrap();
-    openasr_core::default_selection::persist(
-        home.path(),
-        &installed,
-        openasr_core::QuantPreference::pinned(&installed.quant),
-    )
-    .unwrap();
+    install_whisper_runtime_pack_with_v2(home.path());
+    let selection = || {
+        openasr_core::default_selection::read_active_model_selection_v2(home.path())
+            .unwrap()
+            .unwrap()
+    };
+    let before = selection();
+    assert_eq!(before.model_id.as_deref(), Some("whisper-runtime"));
 
     let config_before = std::fs::read(home.path().join("config.json"))
         .expect("read configured default before pull");
@@ -3705,6 +3701,13 @@ fn pull_preserves_existing_default_selection() {
         .expect("read default pointer before pull");
 
     openasr_with_home(home.path()).args(args).assert().success();
+    assert!(
+        openasr_core::list_installed_packs(home.path())
+            .unwrap()
+            .iter()
+            .any(|pack| pack.model_id == "moonshine-tiny")
+    );
+    assert_eq!(selection(), before, "pull must preserve the active default");
 
     assert_eq!(
         std::fs::read(home.path().join("config.json")).expect("read configured default after pull"),

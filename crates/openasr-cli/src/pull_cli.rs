@@ -716,28 +716,6 @@ mod tests {
     }
 
     #[test]
-    fn pull_cli_is_selection_writer_free() {
-        let source = include_str!("pull_cli.rs");
-        let source = source
-            .split("#[cfg(test)]")
-            .next()
-            .expect("pull_cli.rs must contain a test module boundary");
-        for forbidden in [
-            concat!("default_selection", "::", "persist"),
-            concat!("default_selection", "::", "clear"),
-            concat!("save_default_", "model_selection"),
-            concat!("persist_default_", "pack_pointer"),
-            concat!("save_config", "_document"),
-            concat!("save", "_config"),
-        ] {
-            assert!(
-                !source.contains(forbidden),
-                "pull_cli.rs must not call selection writer {forbidden}"
-            );
-        }
-    }
-
-    #[test]
     fn restricted_pull_requires_explicit_acceptance_even_for_local_import() {
         let mut resolved = resolved_pull(LicenseClass::Noncommercial);
         let download_error = ensure_explicit_pull_license_acceptance(&resolved, false)
