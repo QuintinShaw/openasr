@@ -433,6 +433,8 @@ fn verify_passes_on_an_intact_store_and_names_a_corrupt_object() {
     let object = object_content_path(home.path(), &digest);
     set_writable(&object);
     fs::write(&object, b"corrupted-pack-byte").unwrap();
+    crate::content_store::seal_object(&object).unwrap();
+    assert!(fs::metadata(&object).unwrap().permissions().readonly());
 
     let verification = verify_model_store(home.path()).unwrap();
     assert!(!verification.is_ok());

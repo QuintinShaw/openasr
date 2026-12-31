@@ -36,7 +36,7 @@ Verify the [pack](format/OASR_PACKAGE_CONTRACT_V1.md) before dispatch. The [arch
 ### Session invariants
 
 - A cooperatively canceled request leaves the runtime usable for the next request. Reusable sessions reset request-scoped compute state rather than rebuilding shared weights. This is not a guarantee that every mutable checkout survives cancellation: Cohere's CPU candidate rollback retires that checkout and reuses the prepared model on retry.
-- Sealed cold loads take a generation ticket before checking the identity of the held file against the sealed store. Eviction revokes the ticket and fences stale in-flight publication; an old builder cannot make its generation resident again. A cache hit is not a substitute for checking the requesting alias.
+- Installation verifies the full digest before sealing an object read-only. Cold and warm execution check the held file's strong identity against the named sealed object under the configured model store; they do not reread the whole pack. A generation ticket fences stale publication on eviction. A cache hit does not authorize a replaced mapping. `openasr model-pack verify` rereads and hashes installed objects, even when already sealed.
 - Weight accounting deduplicates only handles proven to share the same mapping. Equal content IDs alone do not let two independent mappings or device allocations share a charge.
 - Backend plugin schema 4 retains `ggml_revision` in the descriptor for older readers. ABI compatibility uses the compiled `ggml_host_surface_sha256`; the revision is provenance, not the compatibility key.
 

@@ -12,7 +12,8 @@ use crate::models::ggml_asr_executor::GgmlAsrExecutionViewRequest;
 use crate::models::native_execution_services::session::{
     CpuSessionDemand, LoadedModel, SealedModelCache, SealedModelCacheError, SealedModelTicket,
     Session, SessionError, SessionPool, SessionPoolLimits, SessionRequest, Stage,
-    acquire_sealed_pack_weight_residency, allocate_session, is_sealed_store_source,
+    acquire_sealed_pack_weight_residency, allocate_session, installed_source_generation_matches,
+    is_sealed_store_source,
 };
 use crate::models::native_execution_services::{
     ExecutionLaneKey, current_execution_lane_key, selection_evidence_requested,
@@ -48,14 +49,6 @@ impl<F> CpuModel<F> {
     }
 }
 
-fn authenticate_sealed_generation(source: &crate::GgmlRuntimeSource) -> Result<(), String> {
-    // No catalog allowlist: authenticate the held bytes once per cold binding.
-    if source.freshly_hashed_content_id() != source.content_id() {
-        return Err("sealed pack digest mismatch".into());
-    }
-    Ok(())
-}
-
 fn is_sealed_gguf(source: &crate::GgmlRuntimeSource) -> bool {
     source.package_probe().format == GgmlPackageFormat::GgufCompatible
         && is_sealed_store_source(source)
@@ -64,7 +57,11 @@ fn is_sealed_gguf(source: &crate::GgmlRuntimeSource) -> bool {
 impl<F: CpuSessionLabels> CpuModel<F> {
     fn load(proof: &GgufRuntimeSourcePreflight) -> Result<Self, String> {
         let source = &proof.runtime_source;
-        authenticate_sealed_generation(source)?;
+        // Installation authenticated the bytes; reject a stale generation
+        // rather than rehashing a sealed mapping on cold load.
+        if !is_sealed_gguf(source) {
+            return Err("installed pack no longer matches its sealed generation".into());
+        }
         let weights = acquire_sealed_pack_weight_residency(source, F::RESIDENCY)?;
         Ok(Self {
             binding: LoadedModel {
@@ -156,6 +153,9 @@ impl<F: CpuSessionLabels, R: 'static> SealedCpuCache<F, R> {
         let source = &pack.preflight().runtime_source;
         let ticket = self.models.ticket(source, ()).map_err(|e| e.to_string())?;
         let qualified = pack.model_architecture() == F::ARCHITECTURE && is_sealed_gguf(source);
+        if !qualified && !installed_source_generation_matches(source) {
+            return Err("installed pack no longer matches its sealed generation".into());
+        }
         let result = ticket.check().map_err(|e| e.to_string()).and_then(|()| {
             if qualified {
                 checkout(&ticket).map(Some)
@@ -166,6 +166,9 @@ impl<F: CpuSessionLabels, R: 'static> SealedCpuCache<F, R> {
         // A queued hot checkout skips the cold quote. Fall back locally if
         // eviction invalidated the ticket without canceling the request.
         let checked = ticket.check();
+        if qualified && !is_sealed_gguf(source) {
+            return Err("installed pack no longer matches its sealed generation".into());
+        }
         if checked == Err(SealedModelCacheError::Evicted) && !control.is_canceled() {
             return Ok(None);
         }
@@ -238,7 +241,7 @@ impl<F: CpuSessionLabels, R: 'static> SealedCpuCache<F, R> {
             request.resolved_runtime.reuse_mode(),
         );
         let owner = Arc::clone(model);
-        self.sessions.checkout_session(
+        let session = self.sessions.checkout_session(
             key,
             SessionRequest {
                 content_id: source.content_id(),
@@ -260,7 +263,12 @@ impl<F: CpuSessionLabels, R: 'static> SealedCpuCache<F, R> {
             },
             |state| Ok(state.retained),
             |e| e.to_string(),
-        )
+        )?;
+        ticket.check().map_err(|e| e.to_string())?;
+        if !is_sealed_gguf(source) {
+            return Err("installed pack no longer matches its sealed generation".into());
+        }
+        Ok(session)
     }
 }
 
@@ -394,7 +402,15 @@ where
         let demand = cpu.is_some().then(CpuSessionDemand::preparing);
         let input = prepare()?;
         let ticket = self.models.ticket(source, ()).map_err(ownership_error)?;
-        let ticket = is_sealed_gguf(source).then_some(ticket);
+        let ticket = if is_sealed_gguf(source) {
+            Some(ticket)
+        } else if !installed_source_generation_matches(source) {
+            return Err(ownership_error(
+                "installed pack no longer matches its sealed generation",
+            ));
+        } else {
+            None
+        };
         let context = PreparedRuntimeQuoteContext {
             model_architecture: request.verified_pack.model_architecture(),
             metadata: &proof.metadata,
@@ -412,10 +428,7 @@ where
                 ticket,
                 || control.is_canceled(),
                 context,
-                || {
-                    authenticate_sealed_generation(source).map_err(ownership_error)?;
-                    load()
-                },
+                load,
                 ownership_error,
                 ownership_error,
             )?
@@ -528,6 +541,11 @@ where
         )?;
         drop(demand);
         check_ticket()?;
+        if ticket.is_some() && !is_sealed_gguf(source) {
+            return Err(ownership_error(
+                "installed pack no longer matches its sealed generation",
+            ));
+        }
         let audio = session
             .run(Stage::Encoder, move |state| {
                 let encoded = encode(state.encoder.as_mut().expect("checked-out encoder"), input);

@@ -29,6 +29,18 @@ pub(crate) fn is_sealed_store_source(source: &crate::GgmlRuntimeSource) -> bool 
             .is_some_and(|root| matches_sealed_generation(&root, source, &id))
 }
 
+/// Reject a replaced installed object without confusing it with an unchanged
+/// object whose permissions required the unsealed, hash-verifying path.
+pub(crate) fn installed_source_generation_matches(source: &crate::GgmlRuntimeSource) -> bool {
+    if !crate::content_store::is_content_addressed_object_path(source.path()) {
+        return true;
+    }
+    crate::content_store::open_pack_file(source.path(), true)
+        .ok()
+        .and_then(|file| crate::StrongFileIdentity::of_file(&file, &file.metadata().ok()?))
+        == Some(source.strong_file_identity())
+}
+
 pub(crate) fn matches_sealed_generation(
     root: &std::path::Path,
     source: &crate::GgmlRuntimeSource,

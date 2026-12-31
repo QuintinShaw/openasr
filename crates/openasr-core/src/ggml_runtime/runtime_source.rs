@@ -355,10 +355,8 @@ impl GgmlRuntimeSource {
         .map(|digest| format!("sha256:{digest}"))
     }
 
-    /// Hash the exact held mapping without consulting the process identity
-    /// memo. Use this when verifying the current bytes of a held mapping rather
-    /// than relying on unchanged file metadata. Large immutable model
-    /// packs should continue to use [`Self::content_id`].
+    /// Test oracle: hash the held bytes without consulting the identity memo.
+    #[cfg(test)]
     pub(crate) fn freshly_hashed_content_id(&self) -> String {
         format!("sha256:{}", hex::encode(Sha256::digest(&self.mmap[..])))
     }

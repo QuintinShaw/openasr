@@ -71,15 +71,6 @@ fn sealed_sessions_reject_loose_and_replaced_files_and_isolate_cancellation() {
     assert_eq!(broker.pack_weight_residency_live_count(), 0);
     let root = crate::content_store::default_models_root().unwrap();
     assert!(!root.exists());
-    let wrong = crate::content_store::object_path(&root, &"0".repeat(64)).unwrap();
-    fs::create_dir_all(wrong.parent().unwrap()).unwrap();
-    fs::copy(&direct, &wrong).unwrap();
-    crate::content_store::seal_object(&wrong).unwrap();
-    assert_eq!(
-        prepare_model(&pack(&wrong)).err().as_deref(),
-        Some("sealed pack digest mismatch")
-    );
-    assert_eq!(broker.pack_weight_residency_live_count(), 0);
     let object =
         crate::content_store::object_path(&root, id.strip_prefix("sha256:").unwrap()).unwrap();
     fs::create_dir_all(object.parent().unwrap()).unwrap();
@@ -97,7 +88,10 @@ fn sealed_sessions_reject_loose_and_replaced_files_and_isolate_cancellation() {
             .as_deref(),
         Some(id.as_str())
     );
-    assert!(prepare_model(&stale).unwrap().is_none());
+    assert_eq!(
+        prepare_model(&stale).err().as_deref(),
+        Some("installed pack no longer matches its sealed generation")
+    );
     let current = pack(&object);
     for action in [WaitAction::Cancel, WaitAction::Evict, WaitAction::Clear] {
         check_cold_waiter(&cache, &current, action);
@@ -126,7 +120,10 @@ fn sealed_sessions_reject_loose_and_replaced_files_and_isolate_cancellation() {
         &prepare_model(&current).unwrap().unwrap()
     ));
     assert_eq!(broker.pack_weight_residency_live_count(), 1);
-    assert!(prepare_model(&stale).unwrap().is_none());
+    assert_eq!(
+        prepare_model(&stale).err().as_deref(),
+        Some("installed pack no longer matches its sealed generation")
+    );
     // Use a real per-utterance stream with the admitted synthetic binding,
     // not the multi-gigabyte encoder. Exercise the same budget and actor pool.
     let pool = SessionPool::new("nemotron-test", limits);
