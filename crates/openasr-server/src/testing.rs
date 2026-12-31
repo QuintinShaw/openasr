@@ -44,23 +44,22 @@ pub struct LoopbackTlsServer {
 }
 
 impl LoopbackTlsServer {
-    /// Wait for real handler admission, not an assumed upload/TLS duration.
-    /// The loopback fixture starts with no other file tasks.
     pub async fn wait_for_running_file_job(&self) {
-        tokio::time::timeout(Duration::from_secs(2), async {
-            while self
-                .runtime
-                .native_execution
-                .remote_policy()
-                .file_running()
-                .is_none()
-            {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .expect("first loopback file request must enter the running slot");
+        wait_for_running_file_job(&self.runtime).await;
     }
+}
+
+/// Wait for real handler admission, not an assumed upload/TLS duration.
+/// The caller starts with no other file tasks.
+pub(crate) async fn wait_for_running_file_job(runtime: &ServerRuntime) {
+    let policy = runtime.native_execution.remote_policy();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while policy.file_running().is_none() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("first file request must enter the running slot");
 }
 
 impl Drop for LoopbackTlsServer {

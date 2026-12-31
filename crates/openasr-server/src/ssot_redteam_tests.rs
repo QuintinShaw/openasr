@@ -1124,7 +1124,7 @@ async fn ssot_22_stream_file_jobs_are_cancellable() {
     let _delay =
         openasr_core::testing::MockTranscribeDelayGuard::new(std::time::Duration::from_secs(2));
     let runtime = ServerRuntime::default();
-    let app = policy_app(runtime, home);
+    let app = policy_app(runtime.clone(), home);
     let (content_type, body) = sample_multipart(Some("stream-cancel"), true);
     let streamed = tokio::spawn({
         let app = app.clone();
@@ -1141,7 +1141,7 @@ async fn ssot_22_stream_file_jobs_are_cancellable() {
             .unwrap()
         }
     });
-    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    crate::testing::wait_for_running_file_job(&runtime).await;
     let cancel = app
         .oneshot(
             Request::builder()
@@ -1619,7 +1619,7 @@ async fn device_can_cancel_its_own_file_job() {
             .await
         })
     };
-    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    server.wait_for_running_file_job().await;
     let cancel = https_request(
         server.addr,
         "POST",
