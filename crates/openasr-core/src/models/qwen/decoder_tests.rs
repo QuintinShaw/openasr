@@ -61,6 +61,8 @@ fn metadata_only_decoder_fixture(
     let k_weight_name = names.attn_k_weight.clone();
     let mut spec = TinyGgufFixtureSpec::new(BTreeMap::new())
         .with_tensor_shape(super::tensor_names::TOKEN_EMBD_WEIGHT, [16_u64, 32_u64])
+        .with_tensor_shape(super::tensor_names::OUTPUT_NORM_WEIGHT, [16_u64])
+        .with_tensor_shape(super::tensor_names::OUTPUT_WEIGHT, [16_u64, 32_u64])
         .with_tensor_shape(names.attn_norm_weight, [16_u64])
         .with_tensor_shape(names.attn_q_weight, [16_u64, 16_u64])
         .with_tensor_shape(k_weight_name.clone(), [16_u64, 16_u64])
@@ -267,6 +269,120 @@ fn fresh_single_slot_matches_host_kv_across_chunks() {
         .run_fresh_slot(&mut next, id, 0, &data[..32 * d], false, 1_000_000.0)
         .unwrap();
     assert_eq!(select(&first.hidden), expected[0]);
+}
+
+#[test]
+fn serial_session_recovers_from_cancel_and_compute_failure() {
+    use crate::ggml_runtime::{AutoGpuPolicy, RequestBackendPreference};
+    use crate::models::seq2seq_greedy_decode::{
+        Seq2SeqGreedyDecodeError, Seq2SeqGreedyDecodeStepExecutor, Seq2SeqGreedyDecodeStepInput,
+    };
+    use crate::nn::causal_lm::{
+        LlmKvCacheCapacity, LlmPromptTokenInput, LlmSerialPrefill, SerialDecodeOptions,
+        SerialDecodeSession,
+    };
+    let (_temp, source, metadata) = metadata_only_decoder_fixture(false);
+    let reader = GgufTensorDataReader::from_runtime_source(&source).unwrap();
+    let plan = QwenWholeDecoderPlan::for_qwen3_asr(&reader, metadata).unwrap();
+    let preflight = crate::models::runtime_preflight::load_runtime_source_metadata_and_tensor_index_from_source(&source).unwrap();
+    let runtime = ResolvedFamilyRuntimeInput::resolve(
+        Some(RequestBackendPreference::CpuOnly),
+        AutoGpuPolicy::AllBackends,
+    );
+    let embedding =
+        super::token_embedding::load_qwen3_token_embedding_table_from_reader(&reader, metadata)
+            .unwrap();
+    let head = super::load_qwen3_llm_logits_head_from_reader(
+        &reader,
+        &source,
+        metadata,
+        GgmlCpuGraphBackend::Cpu,
+    )
+    .unwrap();
+    let mut logits = head.new_runtime(GgmlCpuGraphBackend::Cpu).unwrap();
+    let prompt = [2, 4, 3];
+    let first = Seq2SeqGreedyDecodeStepInput {
+        initial_prompt_tokens: &prompt,
+        generated_tokens: &[],
+        step_index: 0,
+    };
+    let next = Seq2SeqGreedyDecodeStepInput {
+        initial_prompt_tokens: &prompt,
+        generated_tokens: &[1],
+        step_index: 1,
+    };
+    let active = crate::TranscriptionControl::new();
+    let canceled = crate::TranscriptionControl::new();
+    canceled.request_cancel();
+    for (runtime, prefill) in [
+        (runtime, LlmSerialPrefill::Whole),
+        (
+            runtime.for_serial_cpu_resident_kv(),
+            LlmSerialPrefill::Resident,
+        ),
+    ] {
+        let mut decoder =
+            LlmWholeDecoderGraphExecutor::new_from_plan_with_preflight(&plan, &preflight, runtime)
+                .unwrap();
+        macro_rules! start {
+            ($control:expr) => {
+                SerialDecodeSession::new(
+                    &mut decoder,
+                    &head,
+                    &mut logits,
+                    &embedding,
+                    LlmPromptTokenInput {
+                        token_ids: prompt.to_vec(),
+                        audio_rows: vec![0.25; metadata.llm_d_model],
+                        audio_positions: vec![1],
+                    },
+                    LlmKvCacheCapacity::new(8, 32).unwrap(),
+                    $control,
+                    SerialDecodeOptions {
+                        rope_theta: 1_000_000.0,
+                        prefill,
+                        allow_top1: false,
+                        profile: None,
+                    },
+                )
+                .unwrap()
+            };
+        }
+        {
+            let mut session = start!(&canceled);
+            assert!(matches!(
+                session.decode_step_logits(first.clone()),
+                Err(Seq2SeqGreedyDecodeError::Canceled)
+            ));
+        }
+        decoder.release_session_scoped_buffers();
+        let first_logits = {
+            let mut session = start!(&active);
+            let expected = session.decode_step_logits(first.clone()).unwrap();
+            crate::ggml_runtime::install_test_graph_compute_status_override(
+                crate::ggml_runtime::ffi::GGML_STATUS_FAILED,
+            );
+            assert!(matches!(
+                session.decode_step_logits(next.clone()),
+                Err(Seq2SeqGreedyDecodeError::DecoderStepFailed { .. })
+            ));
+            expected
+        };
+        decoder.release_session_scoped_buffers();
+        let mut session = start!(&active);
+        assert_eq!(
+            session.decode_step_logits(first.clone()).unwrap(),
+            first_logits
+        );
+        assert_eq!(
+            session
+                .decode_step_logits(next.clone())
+                .unwrap()
+                .logits
+                .len(),
+            metadata.vocab_size
+        );
+    }
 }
 
 #[test]
