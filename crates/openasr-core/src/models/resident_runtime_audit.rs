@@ -279,10 +279,6 @@ const LEASE_CONSTRUCTION_INVENTORY: &[(&str, &str)] = &[
         "try_allocate_transaction",
     ),
     (
-        "models/nemotron_streaming/executor.rs",
-        "try_allocate_transaction",
-    ),
-    (
         "models/parakeet_tdt/executor.rs",
         "try_allocate_transaction",
     ),
@@ -455,10 +451,6 @@ fn resident_inventory_set() -> BTreeSet<(String, String, String)> {
         (
             "models/granite_speech/executor.rs",
             "GraniteSpeechPreparedRuntimePool",
-        ),
-        (
-            "models/nemotron_streaming/executor.rs",
-            "NemotronStreamingRuntimePool",
         ),
         ("models/parakeet_tdt/executor.rs", "ParakeetTdtRuntimePool"),
         (
@@ -941,7 +933,7 @@ fn k2_registered_families_reference_a_resident_cache() {
     let models_dir = models_dir();
     let shared = ProductionSyntax::collect(&models_dir.join("model_executor.rs"));
     assert!(shared.references_identifier(OFFLINE_SESSION_POOL));
-    assert!(shared.calls_or_invokes_method("checkout_session"));
+    assert!(shared.calls_or_invokes_method("checkout_session_scoped"));
     for family in registered_ggml_executor_families() {
         let family_dir = models_dir.join(&family);
         let mut rs_files = Vec::new();

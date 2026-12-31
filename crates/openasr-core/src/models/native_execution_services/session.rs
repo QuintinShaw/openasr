@@ -407,7 +407,7 @@ impl CpuSessionPermit<'static> {
         max_sessions: usize,
         encoder: GgmlCpuGraphConfig,
         decoder: GgmlCpuGraphConfig,
-        control: &crate::TranscriptionControl,
+        canceled: impl Fn() -> bool,
     ) -> Result<Self, SessionError> {
         let budget = ProcessCpuThreadBudget::process();
         let requested = request_inference_threads_override().unwrap_or_else(|| {
@@ -419,7 +419,7 @@ impl CpuSessionPermit<'static> {
                 encoder.n_threads.max(decoder.n_threads).unwrap_or(4)
             }
         });
-        budget.acquire(model, max_sessions, requested, || control.is_canceled())
+        budget.acquire(model, max_sessions, requested, canceled)
     }
 
     /// Install on the dispatching thread only while publishing an actor job.
@@ -519,10 +519,26 @@ pub(crate) fn allocate_session<R, E>(
     })
 }
 
+pub(crate) enum CpuPermitScope {
+    // Existing pools without a long-lived checkout keep their admission order.
+    LegacySession,
+    Session,
+    Operation,
+}
+
+enum CpuAdmission {
+    Reserved(CpuSessionPermit<'static>, [GgmlCpuGraphConfig; 2]),
+    PerOperation {
+        content_id: String,
+        max_sessions: usize,
+        configs: [GgmlCpuGraphConfig; 2],
+    },
+}
+
 pub(crate) struct Session<K: Clone + Eq + Hash + Send + 'static, R: 'static> {
-    // Return (or synchronously retire) the checkout before reopening the slot.
+    // Return (or synchronously retire) the checkout before reopening the CPU slot.
     checkout: SessionCheckout<K, R>,
-    cpu: Option<(CpuSessionPermit<'static>, [GgmlCpuGraphConfig; 2])>,
+    cpu: Option<CpuAdmission>,
 }
 
 impl<K: Clone + Eq + Hash + Send + 'static, R: 'static> SessionPool<K, R> {
@@ -535,19 +551,51 @@ impl<K: Clone + Eq + Hash + Send + 'static, R: 'static> SessionPool<K, R> {
         measure: fn(&R) -> Result<u64, String>,
         map: fn(SessionError) -> E,
     ) -> Result<Session<K, R>, E> {
+        self.checkout_session_scoped(
+            key,
+            request,
+            CpuPermitScope::LegacySession,
+            || Ok(()),
+            quote,
+            build,
+            measure,
+            map,
+        )
+    }
+
+    pub(crate) fn checkout_session_scoped<E: Send + 'static>(
+        &self,
+        key: K,
+        request: SessionRequest<'_>,
+        scope: CpuPermitScope,
+        check: impl Fn() -> Result<(), E>,
+        quote: impl FnOnce() -> Result<SystemMemoryAllocationQuote, E>,
+        build: impl FnOnce() -> Result<R, E> + Send + 'static,
+        measure: fn(&R) -> Result<u64, String>,
+        map: fn(SessionError) -> E,
+    ) -> Result<Session<K, R>, E> {
         let SessionRequest {
             content_id,
             control,
             cpu,
             max_sessions,
         } = request;
-        let cpu = cpu
-            .map(|[encoder, decoder]| {
-                CpuSessionPermit::acquire(content_id, max_sessions, encoder, decoder, control)
+        let canceled =
+            || control.is_canceled() || crate::ggml_runtime::thread_job_cancel_requested();
+        let acquire = || {
+            cpu.map(|[encoder, decoder]| {
+                CpuSessionPermit::acquire(content_id, max_sessions, encoder, decoder, canceled)
                     .map(|permit| (permit, [encoder, decoder]))
                     .map_err(map)
             })
-            .transpose()?;
+            .transpose()
+        };
+        let mut permit = if matches!(scope, CpuPermitScope::LegacySession) {
+            acquire()?
+        } else {
+            None
+        };
+        let mut build_threads = None;
         // A direct executor caller can supply a control without an enclosing
         // backend job scope. Keep the pool wait and cold build cancelable too.
         let _cancel = crate::ggml_runtime::thread_job_cancel_flag()
@@ -557,15 +605,40 @@ impl<K: Clone + Eq + Hash + Send + 'static, R: 'static> SessionPool<K, R> {
             key,
             None,
             max_sessions,
+            check,
             || {
-                // Only a cold owner needs a construction quote. The pool
-                // limits retained state; the broker also admits build scratch.
+                // Reserve the owner slot before taking a CPU permit. Otherwise a
+                // waiter can hold the threads that the checked-out stream needs
+                // to make progress and eventually return the slot.
                 let quote = quote()?;
+                if !matches!(scope, CpuPermitScope::LegacySession) {
+                    permit = acquire()?;
+                }
+                if matches!(scope, CpuPermitScope::Operation) {
+                    build_threads = permit.as_ref().map(|(p, cfg)| p.stage(Stage::Encoder, cfg));
+                }
                 Ok((quote.retained_bytes, quote))
             },
             move |quote| allocate_session(quote, build, measure, map),
             map,
         )?;
+        drop(build_threads);
+        let cpu = match scope {
+            CpuPermitScope::Session | CpuPermitScope::LegacySession => {
+                if permit.is_none() && matches!(scope, CpuPermitScope::Session) {
+                    permit = acquire()?;
+                }
+                permit.map(|(p, cfg)| CpuAdmission::Reserved(p, cfg))
+            }
+            CpuPermitScope::Operation => {
+                drop(permit);
+                cpu.map(|configs| CpuAdmission::PerOperation {
+                    content_id: content_id.to_owned(),
+                    max_sessions,
+                    configs,
+                })
+            }
+        };
         Ok(Session { checkout, cpu })
     }
 }
@@ -576,15 +649,35 @@ impl<K: Clone + Eq + Hash + Send + 'static, R: 'static> Session<K, R> {
         stage: Stage,
         op: impl FnOnce(&mut R) -> Result<O, E> + Send + 'static,
     ) -> Result<Result<O, E>, SessionError> {
-        let _threads = self
-            .cpu
-            .as_ref()
-            .map(|(permit, configs)| permit.stage(stage, configs));
+        let job_permit;
+        let _threads = match &self.cpu {
+            None => None,
+            Some(CpuAdmission::Reserved(permit, configs)) => Some(permit.stage(stage, configs)),
+            Some(CpuAdmission::PerOperation {
+                content_id,
+                max_sessions,
+                configs,
+            }) => {
+                let [encoder, decoder] = *configs;
+                job_permit = CpuSessionPermit::acquire(
+                    content_id,
+                    *max_sessions,
+                    encoder,
+                    decoder,
+                    crate::ggml_runtime::thread_job_cancel_requested,
+                )?;
+                Some(job_permit.stage(stage, configs))
+            }
+        };
         let result = self.checkout.call_mut_fallible(op);
         if !matches!(result, Ok(Ok(_))) {
             self.checkout.join_if_terminated();
         }
         result
+    }
+
+    pub(crate) fn discard_on_return(&mut self) {
+        self.checkout.discard_on_return();
     }
 }
 
@@ -857,6 +950,102 @@ mod tests {
     }
 
     #[test]
+    fn a_long_checkout_reserves_cpu_only_during_each_operation() {
+        const MODEL: &str = "operation-cpu-scope-test";
+        let services = test_native_execution_services();
+        let _root = install_native_execution_services(&services);
+        let pool = SessionPool::new(MODEL, SessionPoolLimits::new(1, 1024, 1));
+        let control = crate::TranscriptionControl::new();
+        let stream = pool
+            .checkout_session_scoped(
+                (),
+                SessionRequest {
+                    content_id: MODEL,
+                    control: &control,
+                    cpu: Some([GgmlCpuGraphConfig::conservative_default(); 2]),
+                    max_sessions: 1,
+                },
+                CpuPermitScope::Operation,
+                || Ok(()),
+                || Ok(SystemMemoryAllocationQuote::new(MODEL, 0, 0).unwrap()),
+                || Ok(std::thread::current().id()),
+                |_| Ok(0),
+                |error| error,
+            )
+            .unwrap();
+        let can_take_model_slot = || {
+            let calls = Cell::new(0);
+            ProcessCpuThreadBudget::process()
+                .acquire(MODEL, 1, 1, || {
+                    calls.set(calls.get() + 1);
+                    calls.get() > 1
+                })
+                .is_ok()
+        };
+        assert!(can_take_model_slot(), "an idle stream owns no CPU permit");
+        std::thread::scope(|scope| {
+            let cancel = Arc::new(crate::TranscriptionControl::new());
+            let file_control = Arc::clone(&cancel);
+            let (entered, waiting) = mpsc::channel();
+            let pool = &pool;
+            let services = &services;
+            let file = scope.spawn(move || {
+                let _root = install_native_execution_services(services);
+                NEXT_CHECKOUT_WAIT.set(Some(entered));
+                pool.checkout_session_scoped(
+                    (),
+                    SessionRequest {
+                        content_id: MODEL,
+                        control: &file_control,
+                        cpu: Some([GgmlCpuGraphConfig::conservative_default(); 2]),
+                        max_sessions: 1,
+                    },
+                    CpuPermitScope::Session,
+                    || Ok(()),
+                    || unreachable!("the file is waiting for the stream's owner"),
+                    || unreachable!(),
+                    |_| Ok(0),
+                    |error| error,
+                )
+            });
+            let available = waiting
+                .recv_timeout(Duration::from_secs(5))
+                .map(|()| can_take_model_slot());
+            cancel.request_cancel();
+            assert!(file.join().unwrap().is_err());
+            assert!(
+                available.unwrap(),
+                "an owner waiter cannot hold the stream's CPU permit"
+            );
+        });
+        let mut stream = stream;
+        for _ in 0..2 {
+            let (entered, waiting) = mpsc::channel();
+            let (resume, barrier) = mpsc::channel();
+            let services = Arc::clone(&services);
+            let job = std::thread::spawn(move || {
+                let _root = install_native_execution_services(&services);
+                let _threads = install_request_inference_threads_override(Some(1));
+                stream
+                    .run(Stage::Encoder, move |owner| {
+                        assert_eq!(*owner, std::thread::current().id());
+                        assert_eq!(request_inference_threads_override(), Some(1));
+                        entered.send(()).unwrap();
+                        barrier.recv_timeout(Duration::from_secs(5))
+                    })
+                    .unwrap()
+                    .unwrap();
+                stream
+            });
+            waiting.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert!(!can_take_model_slot(), "an in-flight push reserves CPU");
+            resume.send(()).unwrap();
+            stream = job.join().unwrap();
+            assert!(can_take_model_slot(), "returning from push releases CPU");
+        }
+    }
+
+    #[test]
     fn a_journal_cannot_release_a_failed_session_before_owner_destruction() {
         struct BlockingOwner(mpsc::Sender<()>, mpsc::Receiver<()>);
         impl Drop for BlockingOwner {
@@ -1097,6 +1286,7 @@ mod pool {
 
     #[cfg(test)]
     thread_local! {
+        pub(crate) static NEXT_CHECKOUT_WAIT: std::cell::Cell<Option<mpsc::Sender<()>>> = const { std::cell::Cell::new(None) };
         // Let a test cancel an in-flight command only after its peer is queued.
         pub(crate) static NEXT_SUBMISSION: std::cell::Cell<Option<mpsc::Sender<thread::ThreadId>>> = const { std::cell::Cell::new(None) };
     }
@@ -1424,6 +1614,12 @@ mod pool {
         }
     }
 
+    impl<K: Clone + Eq + Hash + Send + 'static, R: 'static> SessionCheckout<K, R> {
+        pub(super) fn discard_on_return(&mut self) {
+            self.lease.as_mut().expect("live checkout").retain = false;
+        }
+    }
+
     impl<K: Clone + Eq + Hash + Send + 'static, R: 'static> Drop for SessionCheckout<K, R> {
         fn drop(&mut self) {
             if let Some(lease) = self.lease.take() {
@@ -1486,6 +1682,7 @@ mod pool {
                 }
             }
             drop(state);
+            self.0.wake.notify_all();
             self.0.retire(victims);
         }
 
@@ -1502,7 +1699,7 @@ mod pool {
             build: impl FnOnce(A) -> Result<SystemMemoryOwner<R>, E> + Send + 'static,
             map: impl Fn(Error) -> E,
         ) -> Result<SessionCheckout<K, R>, E> {
-            self.checkout_bounded(key, None, usize::MAX, quote, build, map)
+            self.checkout_bounded(key, None, usize::MAX, || Ok(()), quote, build, map)
         }
 
         pub(crate) fn checkout_or_try_build_with_owner_receipt<
@@ -1516,7 +1713,7 @@ mod pool {
             build: impl FnOnce(A) -> Result<SystemMemoryOwner<R>, E> + Send + 'static,
             map: impl Fn(Error) -> E,
         ) -> Result<SessionCheckout<K, R>, E> {
-            self.checkout_bounded(key, owner, usize::MAX, quote, build, map)
+            self.checkout_bounded(key, owner, usize::MAX, || Ok(()), quote, build, map)
         }
 
         /// `max_instances` can narrow the pool limit for one placement, never widen it.
@@ -1525,6 +1722,7 @@ mod pool {
             key: K,
             owner: Option<RuntimeOwnerDescriptor>,
             max_instances: usize,
+            check: impl Fn() -> Result<(), E>,
             quote: impl FnOnce() -> Result<(u64, A), E>,
             build: impl FnOnce(A) -> Result<SystemMemoryOwner<R>, E> + Send + 'static,
             map: impl Fn(Error) -> E,
@@ -1540,6 +1738,7 @@ mod pool {
             };
             let poisoned = |_| map(Error::CachePoisoned);
             let (generation, idle) = loop {
+                check()?;
                 if cancel
                     .as_ref()
                     .is_some_and(|flag| flag.load(Ordering::Acquire))
@@ -1580,6 +1779,10 @@ mod pool {
                     entry.instances += 1;
                     entry.building = true;
                     break (generation, None);
+                }
+                #[cfg(test)]
+                if let Some(signal) = NEXT_CHECKOUT_WAIT.take() {
+                    let _ = signal.send(());
                 }
                 // Flipping the cancellation atomic does not signal the condvar.
                 if cancel.is_some() {
@@ -1934,6 +2137,7 @@ mod pool {
                     "k",
                     None,
                     max,
+                    || Ok(()),
                     || Ok((8, ())),
                     |()| {
                         Ok(SystemMemoryOwner::with_committed_requested_bytes_for_test(

@@ -4,22 +4,25 @@ use std::sync::Arc;
 
 use crate::ggml_runtime::{
     GgmlCpuGraphConfig, GgmlDecodeReuseMode, GgmlNativeGqaCapability, GgufRuntimeSourcePreflight,
-    ResolvedFamilyRuntimeInput,
+    ResolvedFamilyRuntimeInput, thread_job_cancel_flag, thread_job_cancel_requested,
 };
 use crate::models::ggml_asr_executor::GgmlAsrExecutionViewRequest;
 use crate::models::native_execution_services::session::{
-    CpuSessionDemand, LoadedModel, SealedModelCache, SealedModelTicket, SessionError, SessionPool,
-    SessionPoolLimits, SessionRequest, Stage, allocate_session,
+    CpuPermitScope, CpuSessionDemand, LoadedModel, SealedModelCache, SealedModelTicket, Session,
+    SessionError, SessionPool, SessionPoolLimits, SessionRequest, Stage, allocate_session,
     installed_source_generation_matches, is_sealed_store_source,
 };
-use crate::models::native_execution_services::{ExecutionLaneKey, current_execution_lane_key};
+use crate::models::native_execution_services::{
+    ExecutionLaneKey, current_execution_lane, current_execution_lane_key,
+};
+use crate::models::pack_verifier::VerifiedPack;
 use crate::models::prepared_runtime_cache::{
     HostNeutralPreparedRuntime, PreparedRuntimeCache, PreparedRuntimeHandle,
     PreparedRuntimeQuoteContext,
 };
 use crate::models::runtime_cache_coordinator::PackContentKey;
 use crate::models::system_memory_owner::{SystemMemoryAllocationQuote, SystemMemoryOwner};
-use crate::{GgmlPackageFormat, StrongFileIdentity};
+use crate::{GgmlPackageFormat, StrongFileIdentity, TranscriptionControl};
 
 /// Family-specific graph construction. Native buffers are admitted by ggml;
 /// the decoder quote is for Rust-owned graph and projection memory only.
@@ -98,6 +101,29 @@ struct StageOwner<S: ModelStages> {
 
 type StagePool<S> = SessionPool<StagesKey, StageOwner<S>>;
 
+pub(crate) struct ModelSession<S: ModelStages> {
+    session: Session<StagesKey, StageOwner<S>>,
+    stages: Arc<S>,
+    resolved: ResolvedFamilyRuntimeInput,
+    release_before_decode: bool,
+    control: Arc<TranscriptionControl>,
+    // A long-lived borrow keeps using the verified, open generation even if
+    // its name is removed or replaced. Never publish that stale actor idle.
+    sealed_binding: Option<PreparedRuntimeHandle<LoadedModel<S::ModelData>>>,
+}
+
+impl<S: ModelStages> Drop for ModelSession<S> {
+    fn drop(&mut self) {
+        if self
+            .sealed_binding
+            .as_ref()
+            .is_some_and(|model| !is_sealed_store_source(&model.preflight.runtime_source))
+        {
+            self.session.discard_on_return();
+        }
+    }
+}
+
 /// One checkout owns both stages on the same native thread. Graphs on the
 /// same lane bind the same open model: the native weight cache coalesces them
 /// on that thread. Local sources use the same admission and execution, but
@@ -114,6 +140,22 @@ fn ownership_error<E: From<SessionError>>(reason: impl ToString) -> E {
         reason: reason.to_string(),
     }
     .into()
+}
+
+fn check_cancel<E: From<SessionError>>(control: &TranscriptionControl) -> Result<(), E> {
+    if control.is_canceled() || thread_job_cancel_requested() {
+        Err(ownership_error("transcription canceled"))
+    } else {
+        Ok(())
+    }
+}
+
+fn arm_cancel(
+    control: &TranscriptionControl,
+) -> Option<crate::ggml_runtime::InheritedJobCancelGuard> {
+    thread_job_cancel_flag()
+        .is_none()
+        .then(|| crate::ggml_runtime::InheritedJobCancelGuard::arm(&control.cancel_flag()))
 }
 
 impl<S: ModelStages> ModelExecutor<S>
@@ -160,22 +202,64 @@ where
         I: Send + 'static,
     {
         let control = &request.execution_context.control;
-        let resolved = request.resolved_runtime;
-        let proof = request.runtime_source_preflight();
-        let source = &proof.runtime_source;
-        let check_cancel = || {
-            if control.is_canceled() {
-                Err(ownership_error("transcription canceled"))
-            } else {
-                Ok(())
-            }
-        };
-        check_cancel()?;
-        let _cancel = crate::ggml_runtime::thread_job_cancel_flag()
-            .is_none()
-            .then(|| crate::ggml_runtime::InheritedJobCancelGuard::arm(&control.cancel_flag()));
+        check_cancel::<S::Error>(control)?;
+        let _cancel = arm_cancel(control);
         let demand = cpu.is_some().then(CpuSessionDemand::preparing);
         let input = prepare()?;
+        let session = self.checkout_with_scope(
+            &request.verified_pack,
+            request.resolved_runtime,
+            stages,
+            cpu,
+            CpuPermitScope::Session,
+            release_before_decode,
+            Arc::clone(control),
+        )?;
+        drop(demand);
+        session.run(input, encode, decode)
+    }
+
+    /// Pin one owner across calls. CPU admission is for cold build and each
+    /// submitted job, not the lifetime of the checkout. The caller installs
+    /// the same resolved lane and its job context on every submission.
+    pub(crate) fn checkout(
+        &self,
+        pack: &VerifiedPack,
+        resolved: ResolvedFamilyRuntimeInput,
+        stages: S,
+        cpu: Option<[GgmlCpuGraphConfig; 2]>,
+        control: Arc<TranscriptionControl>,
+    ) -> Result<ModelSession<S>, S::Error> {
+        check_cancel::<S::Error>(&control)?;
+        if current_execution_lane().is_some_and(|lane| lane.backend() != resolved.backend()) {
+            return Err(ownership_error(
+                "runtime lane disagrees with resolved backend",
+            ));
+        }
+        self.checkout_with_scope(
+            pack,
+            resolved,
+            stages,
+            cpu,
+            CpuPermitScope::Operation,
+            false,
+            control,
+        )
+    }
+
+    fn checkout_with_scope(
+        &self,
+        pack: &VerifiedPack,
+        resolved: ResolvedFamilyRuntimeInput,
+        stages: S,
+        cpu: Option<[GgmlCpuGraphConfig; 2]>,
+        scope: CpuPermitScope,
+        release_before_decode: bool,
+        control: Arc<TranscriptionControl>,
+    ) -> Result<ModelSession<S>, S::Error> {
+        let _cancel = arm_cancel(&control);
+        let proof = pack.preflight();
+        let source = &proof.runtime_source;
         if source.current_strong_file_identity() != Some(source.strong_file_identity()) {
             return Err(ownership_error("pack generation changed since preflight"));
         }
@@ -195,7 +279,7 @@ where
         };
         let id = source.content_id();
         let context = PreparedRuntimeQuoteContext {
-            model_architecture: request.verified_pack.model_architecture(),
+            model_architecture: pack.model_architecture(),
             metadata: &proof.metadata,
             tensor_index: &proof.tensor_index,
             backend: resolved.backend(),
@@ -209,7 +293,7 @@ where
         let model = if let Some(ticket) = &ticket {
             self.models.get_or_try_insert_with(
                 ticket,
-                || control.is_canceled(),
+                || control.is_canceled() || thread_job_cancel_requested(),
                 context,
                 // Installation authenticated this exact sealed generation. The
                 // ticket fences eviction; complete re-verification belongs to verify.
@@ -229,7 +313,7 @@ where
                 " cache=local",
             )?
         };
-        check_cancel()?;
+        check_cancel::<S::Error>(&control)?;
         let check_ticket = || -> Result<(), S::Error> {
             ticket
                 .as_ref()
@@ -252,14 +336,17 @@ where
         };
         let stages = Arc::new(stages);
         let (build_stages, build_model) = (Arc::clone(&stages), Arc::clone(&model));
-        let session = pool.checkout_session(
+        let long_lived = matches!(scope, CpuPermitScope::Operation);
+        let session = pool.checkout_session_scoped(
             key,
             SessionRequest {
                 content_id: id,
-                control,
+                control: &control,
                 cpu,
                 max_sessions: self.max_sessions.min(stages.max_sessions()),
             },
+            scope,
+            check_ticket,
             || {
                 check_ticket()?;
                 if release_before_decode {
@@ -269,6 +356,10 @@ where
                     let proof = &model.preflight;
                     let encoder = stages.encoder_quote(proof)?;
                     let decoder = stages.decoder_quote(proof)?;
+                    if long_lived && decoder.peak_bytes == 0 {
+                        // A unit decoder has no allocation to add or name.
+                        return Ok(encoder);
+                    }
                     // Only the retained encoder overlaps decoder construction.
                     let overlap = encoder
                         .retained_bytes
@@ -324,27 +415,63 @@ where
             },
             S::Error::from,
         )?;
-        drop(demand);
-        check_ticket()?;
+        let mut session = ModelSession {
+            session,
+            stages,
+            resolved,
+            release_before_decode,
+            control,
+            sealed_binding: (long_lived && ticket.is_some()).then_some(model),
+        };
+        if let Err(error) = check_ticket() {
+            session.session.discard_on_return();
+            return Err(error);
+        }
         // An external replacement need not go through the service's eviction
         // fence. Recheck the named sealed generation after waiting for a lease.
         if ticket.is_some() && !sealed() {
+            session.session.discard_on_return();
             return Err(ownership_error(
                 "installed pack no longer matches its sealed generation",
             ));
         }
-        let audio = session
+        Ok(session)
+    }
+}
+
+impl<S: ModelStages> ModelSession<S> {
+    /// Run a complete job on a combined runtime, or an encoder-only job,
+    /// without dispatching a placeholder decoder operation.
+    pub(crate) fn run_encoder<O: Send + 'static>(
+        &self,
+        op: impl FnOnce(&mut S::Encoder, &S::ModelData) -> Result<O, S::Error> + Send + 'static,
+    ) -> Result<O, S::Error> {
+        let _cancel = arm_cancel(&self.control);
+        check_cancel::<S::Error>(&self.control)?;
+        let release_before_decode = self.release_before_decode;
+        self.session
             .run(Stage::Encoder, move |state| {
                 let encoder = state.encoder.as_mut().expect("checked-out encoder");
-                let encoded = encode(encoder, &state.model.weights, input);
+                let result = op(encoder, &state.model.weights);
                 if release_before_decode {
                     drop(state.encoder.take());
                 }
-                encoded
+                result
             })
-            .map_err(S::Error::from)??;
-        check_cancel()?;
-        session
+            .map_err(S::Error::from)?
+    }
+
+    pub(crate) fn run<I: Send + 'static, A: Send + 'static, O: Send + 'static>(
+        &self,
+        input: I,
+        encode: impl FnOnce(&mut S::Encoder, &S::ModelData, I) -> Result<A, S::Error> + Send + 'static,
+        decode: impl FnOnce(&mut S::Decoder, &S::ModelData, A) -> Result<O, S::Error> + Send + 'static,
+    ) -> Result<O, S::Error> {
+        let _cancel = arm_cancel(&self.control);
+        let audio = self.run_encoder(move |encoder, model| encode(encoder, model, input))?;
+        check_cancel::<S::Error>(&self.control)?;
+        let (resolved, stages) = (self.resolved, Arc::clone(&self.stages));
+        self.session
             .run(Stage::Decoder, move |state| {
                 let model = &state.model;
                 if let Some(decoder) = &mut state.decoder {
@@ -368,10 +495,226 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::graph_identity;
-    use crate::ggml_runtime::{
-        AutoGpuPolicy, GgmlDecodeOutputContract, ResolvedFamilyRuntimeInput,
+    use super::*;
+    use crate::ggml_runtime::{AutoGpuPolicy, GgmlDecodeOutputContract};
+    use crate::models::native_execution_services::session::{
+        NEXT_CHECKOUT_WAIT, acquire_sealed_pack_weight_residency,
     };
+    use crate::models::native_execution_services::{
+        ActivationReservationContext, install_activation_reservation_context,
+        install_native_execution_services, test_native_execution_services,
+    };
+    use crate::models::prepared_runtime_cache::SystemMemoryMaterialization;
+    use crate::models::system_memory_owner::SystemMemoryOwnerError;
+    use crate::testing::{TinyGgufFixtureSpec, write_tiny_gguf_runtime_source};
+    use std::{fs, path::Path, sync::mpsc, thread, time::Duration};
+
+    const WAIT: Duration = Duration::from_secs(5);
+    const ARCH: &str = crate::arch::NEMOTRON_STREAMING_GGML_ARCHITECTURE_ID;
+
+    struct Binding(crate::device::pack_weight_residency::PackWeightResidencyHandle);
+
+    impl SystemMemoryMaterialization for LoadedModel<Binding> {
+        fn retained_system_memory_bytes(&self) -> Result<u64, String> {
+            let proof = &self.preflight;
+            Self::binding_bytes(
+                proof.metadata(),
+                proof.tensor_index(),
+                proof.runtime_source().content_id(),
+            )
+        }
+    }
+
+    impl HostNeutralPreparedRuntime for LoadedModel<Binding> {
+        const RETAINS_SOURCE_MAPPING: bool = true;
+
+        fn system_memory_quote(
+            context: PreparedRuntimeQuoteContext<'_>,
+            id: &str,
+        ) -> Result<SystemMemoryAllocationQuote, SystemMemoryOwnerError> {
+            let bytes = Self::binding_bytes(context.metadata, context.tensor_index, id)
+                .map_err(|e| SystemMemoryOwnerError::capacity_failure("binding test", e))?;
+            SystemMemoryAllocationQuote::new("binding test", bytes, bytes)
+        }
+    }
+
+    struct FixtureStages;
+
+    impl ModelStages for FixtureStages {
+        type ModelData = Binding;
+        type Encoder = (thread::ThreadId, Arc<memmap2::Mmap>);
+        type Decoder = ();
+        type Error = SessionError;
+
+        fn load_model(proof: &GgufRuntimeSourcePreflight) -> Result<Binding, SessionError> {
+            acquire_sealed_pack_weight_residency(proof.runtime_source(), "binding test")
+                .map(Binding)
+                .map_err(ownership_error)
+        }
+        fn build_encoder(
+            &self,
+            proof: &GgufRuntimeSourcePreflight,
+        ) -> Result<Self::Encoder, SessionError> {
+            Ok((
+                thread::current().id(),
+                proof.runtime_source().backing_mmap(),
+            ))
+        }
+        fn build_decoder(&self, _: &GgufRuntimeSourcePreflight) -> Result<(), SessionError> {
+            Ok(())
+        }
+        fn decoder_quote(
+            &self,
+            _: &GgufRuntimeSourcePreflight,
+        ) -> Result<SystemMemoryAllocationQuote, SessionError> {
+            SystemMemoryAllocationQuote::new("unit decoder", 0, 0).map_err(ownership_error)
+        }
+        fn decoder_bytes(_: &()) -> Result<u64, String> {
+            Ok(0)
+        }
+    }
+
+    fn fixture_pack(path: &Path) -> VerifiedPack {
+        let source = crate::validate_ggml_runtime_source_path(path).unwrap();
+        VerifiedPack::from_unverified_preflight_for_test(
+            GgufRuntimeSourcePreflight::from_runtime_source(&source).unwrap(),
+            ARCH,
+        )
+    }
+
+    fn observe(session: &ModelSession<FixtureStages>) -> (thread::ThreadId, [u8; 4]) {
+        session
+            .run_encoder(|(owner, mapping), Binding(_residency)| {
+                assert_eq!(*owner, thread::current().id());
+                Ok((*owner, mapping[..4].try_into().unwrap()))
+            })
+            .unwrap()
+    }
+
+    // A subprocess keeps the content store independent of the user's and
+    // of other tests. The tiny fixture exercises real mappings and admission.
+    #[test]
+    fn long_checkout_pins_generation_waits_and_returns_to_the_shared_pool() {
+        const FIXTURE_CHILD: &str = "OPENASR_TEST_MODEL_EXECUTOR_STORE";
+        if std::env::var_os(FIXTURE_CHILD).is_none() {
+            let home = tempfile::tempdir().unwrap();
+            assert!(
+                std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", thread::current().name().unwrap(), "--nocapture"])
+                    .env("OPENASR_HOME", home.path())
+                    .env_remove("OPENASR_MODELS_DIR")
+                    .env(FIXTURE_CHILD, "1")
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            return;
+        }
+        let services = test_native_execution_services();
+        let _root = install_native_execution_services(&services);
+        let cohort = ActivationReservationContext::mint();
+        let _cohort = install_activation_reservation_context(Some(cohort));
+        let dir = tempfile::tempdir().unwrap();
+        let loose = dir.path().join("fixture.oasr");
+        write_tiny_gguf_runtime_source(
+            &loose,
+            &TinyGgufFixtureSpec::new(Default::default()).with_tensor_shape("test", vec![8]),
+        )
+        .unwrap();
+        let loose_pack = fixture_pack(&loose);
+        let root = crate::content_store::default_models_root().unwrap();
+        let digest = loose_pack.content_id().strip_prefix("sha256:").unwrap();
+        let object = crate::content_store::object_path(&root, digest).unwrap();
+        fs::create_dir_all(object.parent().unwrap()).unwrap();
+        let install = || {
+            fs::copy(&loose, &object).unwrap();
+            crate::content_store::seal_object(&object).unwrap();
+            fixture_pack(&object)
+        };
+        let pack = install();
+        let executor = ModelExecutor::new("long-checkout-test", SessionPoolLimits::new(1, 1024, 1));
+        let resolved = ResolvedFamilyRuntimeInput::resolve(None, AutoGpuPolicy::Never);
+        let cpu = Some([GgmlCpuGraphConfig::conservative_default(); 2]);
+        let checkout = |pack: &VerifiedPack| {
+            executor.checkout(pack, resolved, FixtureStages, cpu, Arc::default())
+        };
+        let stream = checkout(&pack).unwrap();
+        let (first, magic) = observe(&stream);
+        assert_eq!(&magic, b"GGUF");
+        let with_waiting_file = |control: Arc<TranscriptionControl>, action: &mut dyn FnMut()| {
+            struct CancelOnExit(Arc<TranscriptionControl>);
+            impl Drop for CancelOnExit {
+                fn drop(&mut self) {
+                    self.0.request_cancel();
+                }
+            }
+            let cancel_on_exit = CancelOnExit(Arc::clone(&control));
+            let (wait, waiting) = mpsc::channel();
+            let (done, result) = mpsc::channel();
+            let executor = &executor;
+            let pack = &pack;
+            let services = &services;
+            thread::scope(|scope| {
+                let _cancel_on_exit = cancel_on_exit;
+                scope.spawn(move || {
+                    let _root = install_native_execution_services(services);
+                    let _cohort = install_activation_reservation_context(Some(cohort));
+                    NEXT_CHECKOUT_WAIT.set(Some(wait));
+                    let file = executor
+                        .checkout_with_scope(
+                            pack,
+                            resolved,
+                            FixtureStages,
+                            cpu,
+                            CpuPermitScope::Session,
+                            false,
+                            control,
+                        )
+                        .map(|session| observe(&session).0);
+                    done.send(file).unwrap();
+                });
+                waiting.recv_timeout(WAIT).unwrap();
+                assert!(result.try_recv().is_err());
+                action();
+                result.recv_timeout(WAIT).unwrap()
+            })
+        };
+        let cancel = Arc::new(TranscriptionControl::new());
+        let error =
+            with_waiting_file(Arc::clone(&cancel), &mut || cancel.request_cancel()).unwrap_err();
+        assert!(error.to_string().contains("canceled"));
+        let mut stream = Some(stream);
+        // The lease is published on drop and wakes the waiter with the same actor.
+        let file = with_waiting_file(Arc::default(), &mut || drop(stream.take())).unwrap();
+        assert_eq!(file, first);
+
+        let stream = checkout(&pack).unwrap();
+        let error = with_waiting_file(Arc::default(), &mut || executor.evict(pack.content_id()))
+            .unwrap_err();
+        assert!(error.to_string().contains("evicted"));
+        assert_eq!(observe(&stream), (first, magic));
+        drop(stream);
+        assert_eq!(executor.resident.usage_for_test().0, 0);
+
+        let stream = checkout(&pack).unwrap();
+        let pinned = observe(&stream);
+        // Replace with the same bytes at the same name but a different inode.
+        fs::rename(&object, object.with_extension("previous")).unwrap();
+        let replacement = install();
+        assert_eq!(pack.content_id(), replacement.content_id());
+        assert!(checkout(&pack).is_err());
+        let replacement_stream = checkout(&replacement).unwrap();
+        assert_ne!(observe(&replacement_stream).0, pinned.0);
+        assert_eq!(observe(&stream), pinned);
+        drop(stream);
+        assert_eq!(executor.resident.usage_for_test().0, 0);
+
+        assert!(crate::content_store::remove_object(&root, digest).unwrap() > 0);
+        assert!(checkout(&replacement).is_err());
+        assert_eq!(observe(&replacement_stream).1, magic);
+        drop(replacement_stream);
+        assert_eq!(executor.resident.usage_for_test().0, 0);
+    }
 
     #[test]
     fn only_selectable_output_is_left_out_of_the_session_identity() {

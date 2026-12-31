@@ -1,16 +1,18 @@
 //! File and live audio use the same RNNT stream implementation.
 //! Predictor state and acoustic history are always local to an utterance.
 
-mod cpu;
+use std::sync::Arc;
 
-use crate::NativeAsrSession;
 use crate::api::backend::{Transcription, WordTimestamp};
 use crate::arch::{
     NEMOTRON_STREAMING_EXECUTOR_COMPONENT_ID as FILE,
     NEMOTRON_STREAMING_GGML_ADAPTER_ID as ADAPTER,
     NEMOTRON_STREAMING_SESSION_COMPONENT_ID as SESSION,
 };
-use crate::ggml_runtime::{GgmlCpuGraphBackend, GgufRuntimeSourcePreflight};
+use crate::device::pack_weight_residency::PackWeightResidencyHandle;
+use crate::ggml_runtime::{
+    GgmlCpuGraphBackend, GgmlCpuGraphConfig, GgufRuntimeSourcePreflight, ResolvedFamilyRuntimeInput,
+};
 use crate::models::frame_sync_streaming_driver::FrameSyncStreamingTranscriptDriver;
 use crate::models::ggml_asr_executor::{
     GgmlAsrDecoderStateContract, GgmlAsrExecutionError, GgmlAsrExecutionResult,
@@ -18,31 +20,120 @@ use crate::models::ggml_asr_executor::{
     GgmlAsrViewExecutor,
 };
 use crate::models::ggml_streaming_session::GgmlAsrStreamingTranscriptSession;
+use crate::models::model_executor::{ModelExecutor, ModelSession, ModelStages};
 use crate::models::native_execution_services::session::{
-    SessionCheckout, SessionPool, SessionPoolLimits,
+    LoadedModel, SessionError, SessionPoolLimits, SessionRequest,
+    acquire_sealed_pack_weight_residency, is_sealed_store_source,
 };
-use crate::models::native_execution_services::{ExecutionLaneKey, install_resolved_execution_lane};
-use crate::models::runtime_cache_coordinator::PackContentKey;
+use crate::models::prepared_runtime_cache::{
+    HostNeutralPreparedRuntime, PreparedRuntimeQuoteContext, SystemMemoryMaterialization,
+};
 use crate::models::sentencepiece_word_timestamps::{
     TimedSentencePieceToken, assemble_sentencepiece_word_timestamps,
 };
-use crate::models::system_memory_owner::{
-    SystemMemoryAllocationOutcome, SystemMemoryAllocationTransactionError, SystemMemoryOwner,
-};
+use crate::models::system_memory_owner::{SystemMemoryAllocationQuote, SystemMemoryOwnerError};
+use crate::{NativeAsrSession, TranscriptionControl};
 
 use super::runtime::{Runtime, Stream};
 use super::streaming_decoder::IncrementalDecoder;
 use super::tokenizer;
 
-type RuntimeKey = (PackContentKey, ExecutionLaneKey);
-type NemotronStreamingRuntimePool = SessionPool<RuntimeKey, Runtime>;
-pub(super) type RuntimeActor = SessionCheckout<RuntimeKey, Runtime>;
+pub(super) type RuntimeSession = ModelSession<NemotronStages>;
 
-const MAX_SESSIONS: usize = 4;
+#[derive(Debug, thiserror::Error)]
+pub(super) enum NemotronError {
+    #[error("{0}")]
+    Runtime(String),
+    #[error(transparent)]
+    Session(#[from] SessionError),
+}
+
+impl From<String> for NemotronError {
+    fn from(reason: String) -> Self {
+        Self::Runtime(reason)
+    }
+}
+
+pub(super) struct NemotronModel {
+    _residency: Option<PackWeightResidencyHandle>,
+}
+
+impl HostNeutralPreparedRuntime for LoadedModel<NemotronModel> {
+    const RETAINS_SOURCE_MAPPING: bool = true;
+
+    fn system_memory_quote(
+        context: PreparedRuntimeQuoteContext<'_>,
+        id: &str,
+    ) -> Result<SystemMemoryAllocationQuote, SystemMemoryOwnerError> {
+        let bytes =
+            Self::binding_bytes(context.metadata, context.tensor_index, id).map_err(|reason| {
+                SystemMemoryOwnerError::capacity_failure("nemotron binding", reason)
+            })?;
+        SystemMemoryAllocationQuote::new(format!("nemotron-binding:{id}"), bytes, bytes)
+    }
+}
+
+impl SystemMemoryMaterialization for LoadedModel<NemotronModel> {
+    fn retained_system_memory_bytes(&self) -> Result<u64, String> {
+        let proof = &self.preflight;
+        Self::binding_bytes(
+            proof.metadata(),
+            proof.tensor_index(),
+            proof.runtime_source().content_id(),
+        )
+    }
+}
+
+pub(super) struct NemotronStages(GgmlCpuGraphBackend);
+
+impl ModelStages for NemotronStages {
+    type ModelData = NemotronModel;
+    type Encoder = Runtime;
+    type Decoder = ();
+    type Error = NemotronError;
+
+    fn load_model(proof: &GgufRuntimeSourcePreflight) -> Result<Self::ModelData, Self::Error> {
+        let source = proof.runtime_source();
+        let _residency = is_sealed_store_source(source)
+            .then(|| acquire_sealed_pack_weight_residency(source, "nemotron_streaming_residency"))
+            .transpose()?;
+        Ok(NemotronModel { _residency })
+    }
+
+    fn build_encoder(&self, proof: &GgufRuntimeSourcePreflight) -> Result<Runtime, Self::Error> {
+        Ok(Runtime::new(proof, self.0, None)?)
+    }
+
+    fn encoder_quote(
+        &self,
+        proof: &GgufRuntimeSourcePreflight,
+    ) -> Result<SystemMemoryAllocationQuote, Self::Error> {
+        Ok(Runtime::memory_quote(proof)?)
+    }
+
+    fn encoder_bytes(runtime: &Runtime) -> Result<u64, String> {
+        runtime.retained_system_memory_bytes()
+    }
+
+    fn build_decoder(&self, _: &GgufRuntimeSourcePreflight) -> Result<(), Self::Error> {
+        Ok(())
+    }
+
+    fn decoder_quote(
+        &self,
+        _: &GgufRuntimeSourcePreflight,
+    ) -> Result<SystemMemoryAllocationQuote, Self::Error> {
+        SystemMemoryAllocationQuote::new("unit decoder", 0, 0)
+            .map_err(|err| NemotronError::Runtime(err.to_string()))
+    }
+
+    fn decoder_bytes(_: &()) -> Result<u64, String> {
+        Ok(0)
+    }
+}
 
 pub(crate) struct NemotronStreamingGgmlExecutor {
-    runtime_pool: NemotronStreamingRuntimePool,
-    cpu: cpu::CpuCache,
+    executor: ModelExecutor<NemotronStages>,
 }
 
 impl Default for NemotronStreamingGgmlExecutor {
@@ -50,55 +141,30 @@ impl Default for NemotronStreamingGgmlExecutor {
         let limits = SessionPoolLimits::new(
             4,
             crate::host::host_available_memory_bytes().unwrap_or(u64::MAX),
-            MAX_SESSIONS,
+            4,
         );
         Self {
-            cpu: cpu::CpuCache::new(limits),
-            runtime_pool: SessionPool::new("openasr-nemotron-streaming-owner", limits),
+            executor: ModelExecutor::new("openasr-nemotron-streaming-owner", limits),
         }
     }
 }
 
 impl NemotronStreamingGgmlExecutor {
     pub(crate) fn evict_prepared_runtime_content_id(&self, pack_content_id: &str) {
-        self.cpu.evict(pack_content_id);
-        self.runtime_pool
-            .evict_where(|(key, _)| key.pack_content_id == pack_content_id);
+        self.executor.evict(pack_content_id);
     }
 
     fn checkout(
         &self,
-        preflight: &GgufRuntimeSourcePreflight,
-        backend: GgmlCpuGraphBackend,
-        lane: &ExecutionLaneKey,
-    ) -> Result<RuntimeActor, String> {
-        if lane.backend() != backend {
-            return Err("Nemotron streaming lane disagrees with resolved backend".into());
-        }
-        let _lane = install_resolved_execution_lane(lane.clone());
-        let key = (
-            PackContentKey::for_runtime_source(&preflight.runtime_source),
-            lane.clone(),
-        );
-        self.runtime_pool.checkout_or_try_build_with(
-            key,
-            || {
-                let quote = Runtime::memory_quote(preflight)?;
-                Ok((quote.retained_bytes, (preflight.clone(), quote)))
-            },
-            move |(source, quote)| match SystemMemoryOwner::try_allocate_transaction(quote, || {
-                let runtime = Runtime::new(&source, backend, None)?;
-                let retained = runtime.retained_system_memory_bytes()?;
-                Ok(SystemMemoryAllocationOutcome::new(
-                    runtime, retained, retained,
-                ))
-            }) {
-                Ok(owner) => Ok(owner),
-                Err(SystemMemoryAllocationTransactionError::Allocation(reason)) => Err(reason),
-                Err(SystemMemoryAllocationTransactionError::Capacity(err)) => Err(err.to_string()),
-            },
-            |err| err.to_string(),
-        )
+        pack: &crate::models::pack_verifier::VerifiedPack,
+        resolved: ResolvedFamilyRuntimeInput,
+        control: Arc<TranscriptionControl>,
+    ) -> Result<RuntimeSession, NemotronError> {
+        let backend = resolved.backend();
+        let config = GgmlCpuGraphConfig::runtime_default_for_resolved_backend(backend);
+        let cpu = SessionRequest::cpu_stages(backend, config, config, resolved.reuse_mode());
+        self.executor
+            .checkout(pack, resolved, NemotronStages(backend), cpu, control)
     }
 }
 
@@ -156,8 +222,7 @@ fn aligned_words(
 
 impl GgmlAsrViewExecutor for NemotronStreamingGgmlExecutor {
     fn unload_idle_state(&self) {
-        self.cpu.clear();
-        self.runtime_pool.clear();
+        self.executor.clear();
     }
     fn evict_prepared_runtime_content_id(&self, pack_content_id: &str) {
         NemotronStreamingGgmlExecutor::evict_prepared_runtime_content_id(self, pack_content_id);
@@ -181,81 +246,57 @@ impl GgmlAsrViewExecutor for NemotronStreamingGgmlExecutor {
         check_request(FILE, &request.selected_family, &request.request_options)?;
         let fail = |reason: String| GgmlAsrExecutionError::executor_failed(FILE, ADAPTER, reason);
         let mut stream = Stream::new(request.request_options.language.as_deref()).map_err(fail)?;
-        let lane = request
-            .execution_context
-            .native_execution_lane()
-            .ok_or_else(|| fail("missing Nemotron streaming execution lane".into()))?;
-        let backend = request.resolved_runtime.backend();
-        if lane.backend() != backend {
-            return Err(fail(
-                "Nemotron streaming lane disagrees with resolved backend".into(),
-            ));
-        }
-        let _lane = install_resolved_execution_lane(lane.clone());
         let samples = request.prepared_audio.samples_f32.to_vec();
         let timestamps = request.request_options.word_timestamps;
-        let control = std::sync::Arc::clone(&request.execution_context.control);
+        let control = Arc::clone(&request.execution_context.control);
+        let session = self
+            .checkout(
+                &request.verified_pack,
+                request.resolved_runtime,
+                Arc::clone(&control),
+            )
+            .map_err(|error| fail(error.to_string()))?;
         let progress = request
             .execution_context
             .decode_work_progress_observer()
             .cloned();
-        let transcribe = move |runtime: &mut Runtime| -> Result<Transcription, String> {
-            let canceled = || control.is_canceled();
-            let mut completed = 0;
-            for chunk in samples.chunks(5120) {
-                stream.push(runtime, chunk, false, &canceled)?;
-                completed += chunk.len();
-                if completed < samples.len()
-                    && let Some(observer) = &progress
-                {
-                    observer.report(completed, samples.len());
+        let transcription = session
+            .run_encoder(move |runtime, _| {
+                let canceled = || control.is_canceled();
+                let mut completed = 0;
+                for chunk in samples.chunks(5120) {
+                    stream.push(runtime, chunk, false, &canceled)?;
+                    completed += chunk.len();
+                    if completed < samples.len()
+                        && let Some(observer) = &progress
+                    {
+                        observer.report(completed, samples.len());
+                    }
                 }
-            }
-            stream.push(runtime, &[], true, &canceled)?;
-            let text = tokenizer::decode(&runtime.tokens, &stream.ids)?;
-            let duration = samples.len() as f32 / 16_000.0;
-            let words = if timestamps {
-                aligned_words(
-                    &runtime.tokens,
-                    &stream.ids,
-                    &stream.frames,
-                    &stream.probabilities,
-                    duration,
-                )?
-            } else {
-                Vec::new()
-            };
-            if !samples.is_empty()
-                && let Some(observer) = progress
-            {
-                observer.report(samples.len(), samples.len());
-            }
-            Ok(Transcription::segment_if_nonempty(
-                text, duration, words, None,
-            ))
-        };
-        let cpu_session = cpu::checkout(&self.cpu, request).map_err(fail)?;
-        let transcription = if let Some(session) = cpu_session {
-            session.run(
-                crate::models::native_execution_services::session::Stage::Encoder,
-                move |state| transcribe(&mut state.runtime),
-            )
-        } else {
-            // A loose CPU pack must not leave a mapped actor in the live pool.
-            let local;
-            let owner = if backend == GgmlCpuGraphBackend::Cpu {
-                local = Self::default();
-                &local
-            } else {
-                self
-            };
-            owner
-                .checkout(request.runtime_source_preflight(), backend, lane)
-                .map_err(fail)?
-                .call_mut_fallible(transcribe)
-        }
-        .map_err(|err| fail(err.to_string()))?
-        .map_err(fail)?;
+                stream.push(runtime, &[], true, &canceled)?;
+                let text = tokenizer::decode(&runtime.tokens, &stream.ids)?;
+                let duration = samples.len() as f32 / 16_000.0;
+                let words = if timestamps {
+                    aligned_words(
+                        &runtime.tokens,
+                        &stream.ids,
+                        &stream.frames,
+                        &stream.probabilities,
+                        duration,
+                    )?
+                } else {
+                    Vec::new()
+                };
+                if !samples.is_empty()
+                    && let Some(observer) = progress
+                {
+                    observer.report(samples.len(), samples.len());
+                }
+                Ok(Transcription::segment_if_nonempty(
+                    text, duration, words, None,
+                ))
+            })
+            .map_err(|error| fail(error.to_string()))?;
         Ok(GgmlAsrExecutionResult {
             transcription,
             carry_context: None,
@@ -276,14 +317,14 @@ impl GgmlAsrStreamingExecutor for NemotronStreamingGgmlExecutor {
         let fail =
             |reason: String| GgmlAsrExecutionError::executor_failed(SESSION, ADAPTER, reason);
         let stream = Stream::new(request.request_options.language.as_deref()).map_err(fail)?;
-        let actor = self
+        let session = self
             .checkout(
-                request.runtime_source_preflight(),
-                request.resolved_runtime.backend(),
-                &request.execution_lane,
+                &request.verified_pack,
+                request.resolved_runtime,
+                Arc::new(TranscriptionControl::detached()),
             )
-            .map_err(fail)?;
-        let decoder = IncrementalDecoder::new(request, actor, stream);
+            .map_err(|error| fail(error.to_string()))?;
+        let decoder = IncrementalDecoder::new(request, session, stream);
         let suffix = &request.session_context.session_id.0;
         let driver = FrameSyncStreamingTranscriptDriver::new(
             SESSION,
@@ -298,8 +339,7 @@ impl GgmlAsrStreamingExecutor for NemotronStreamingGgmlExecutor {
         )?))
     }
     fn unload_idle_state(&self) {
-        self.cpu.clear();
-        self.runtime_pool.clear();
+        self.executor.clear();
     }
 }
 
