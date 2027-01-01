@@ -424,5 +424,90 @@
         }
       }
     }
+  },
+  "0.3.1": {
+    "source": "0.3.0",
+    "source_commit": "18dfd8632770d34fd01f6e35f3ee3aa5711e58e0",
+    "review": {
+      "inputs_sha256": "e5d9569301c449e8193339d216706f8125c376203207943b73583e871fde88ad",
+      "host_abi": "50ab402e2d0f54c9bb4595162e1c1a79be74dfd9c0dcc792488c09224bb7f08c",
+      "runs": {
+        "cuda": {
+          "receipt": {
+            "inputs_sha256": "e5d9569301c449e8193339d216706f8125c376203207943b73583e871fde88ad",
+            "source_commit": "18dfd8632770d34fd01f6e35f3ee3aa5711e58e0",
+            "target": "0.3.1",
+            "backend_id": "cuda-windows-x86_64-50ab402e2d0f-sm_86",
+            "files": {
+              "plugin": "0aa5bdc74132d1181c715b7c11d070ab835f7022b8d8e41f22ca32e04b3a14b1",
+              "archive": "b6076960c919c6b31adc7e194c38406529cb1759525f45196039bb43c67c2520"
+            },
+            "device": "NVIDIA GeForce RTX 3060",
+            "driver": "13.3.0",
+            "tested_exe_sha256": "e117646117355c9349d0f1bf47212620cf1ef3af3d91a5a4dd396820d17a9cbb",
+            "transcript_sha256": "c3d6020f49a0762c0ffe655f3ba99ee0131325bfea9ff68aed8ad096350db99f",
+            "log_sha256": "60e708596d24047c2fb3af60dfbaf59c484322c9e46def0d0f1ad91834fc4029",
+            "checks": [
+              "load",
+              "local-check",
+              "transcribe",
+              "reuse-installed",
+              "reject-tamper"
+            ]
+          },
+          "sha256": "2e62dc651652d632e71d62ad93fc57c482b97adead63f2bdd924b09d77ab1dea"
+        },
+        "hip": {
+          "receipt": {
+            "inputs_sha256": "e5d9569301c449e8193339d216706f8125c376203207943b73583e871fde88ad",
+            "source_commit": "18dfd8632770d34fd01f6e35f3ee3aa5711e58e0",
+            "target": "0.3.1",
+            "backend_id": "hip-windows-x86_64-50ab402e2d0f-gfx1200",
+            "files": {
+              "plugin": "a1c68209dcbdadfa63011da4cd3b382e4704a65fb7c7c46bfdd9abfb2f75891b",
+              "archive": "3715ddbe841d99d3d464c6f048cc572b0e7cb3e75fd6a94e06cd85f31f932d8c"
+            },
+            "device": "AMD Radeon RX 9060 XT",
+            "driver": "7.1.51",
+            "tested_exe_sha256": "e117646117355c9349d0f1bf47212620cf1ef3af3d91a5a4dd396820d17a9cbb",
+            "transcript_sha256": "c3d6020f49a0762c0ffe655f3ba99ee0131325bfea9ff68aed8ad096350db99f",
+            "log_sha256": "e033bc8dd0f3407eea76a1f66982fa352b9d94c84546d4cb55d25b4c76b8ec2c",
+            "checks": [
+              "load",
+              "local-check",
+              "transcribe",
+              "reuse-installed",
+              "reject-tamper"
+            ]
+          },
+          "sha256": "592226f6e131ac202a6bca809899ccbcaeb84d5aee2d64421771180c9f0fbb8d"
+        },
+        "vulkan": {
+          "receipt": {
+            "inputs_sha256": "e5d9569301c449e8193339d216706f8125c376203207943b73583e871fde88ad",
+            "source_commit": "18dfd8632770d34fd01f6e35f3ee3aa5711e58e0",
+            "target": "0.3.1",
+            "backend_id": "vulkan-windows-x86_64-50ab402e2d0f-generic",
+            "files": {
+              "plugin": "809d3737fe2356956e1107c063f86a8d13fcbed5c976885b847e0d9ff300bb39",
+              "archive": "85db5c49f739d6523ef236a04bb59daa0cc447b49a717c212dcece521dbd5697"
+            },
+            "device": "AMD Radeon RX 9060 XT",
+            "driver": "32.0.32031.5009",
+            "tested_exe_sha256": "e117646117355c9349d0f1bf47212620cf1ef3af3d91a5a4dd396820d17a9cbb",
+            "transcript_sha256": "c3d6020f49a0762c0ffe655f3ba99ee0131325bfea9ff68aed8ad096350db99f",
+            "log_sha256": "8201e17dcb0406b311f6a5c79965e1f3da9f58eb2ced2ce4579d954c780fb5bf",
+            "checks": [
+              "load",
+              "local-check",
+              "transcribe",
+              "reuse-installed",
+              "reject-tamper"
+            ]
+          },
+          "sha256": "e8820808ef1f8bd3c3dd6c5049f98a2eef8358b7a6aaf5756eb7fe0b3df4ca0e"
+        }
+      }
+    }
   }
 }
