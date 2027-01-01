@@ -16,7 +16,7 @@
 //! rather than a silent drop.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::VerifiedPack;
 use crate::arch::OpenAsrArchitectureRegistry;
@@ -32,6 +32,7 @@ use crate::models::pack_quant::PackQuant;
 use crate::nn::half::f32_to_f16_bits;
 use crate::nn::wav2vec2::fold_pos_conv_weight_norm;
 
+use super::language_table::validate_omnilingual_llm_language_codes;
 use super::{FIXTURE_MODEL_ARCHITECTURE, FIXTURE_TENSOR_QUANTIZATION_CONTRACT};
 
 const POS_CONV_WEIGHT_G: &str = "encoder_frontend.pos_encoder.conv.weight_g";
@@ -606,6 +607,26 @@ fn runtime_metadata(
         (config.hidden / config.pos_in_per_group.max(1)) as u32,
     );
     metadata
+}
+
+/// Read the JSON array emitted by the tooling step and validate it.
+pub(crate) fn read_omnilingual_llm_language_codes(
+    path: &Path,
+) -> Result<Vec<String>, LocalSourceImportError> {
+    let bytes = std::fs::read(path).map_err(|error| {
+        validate_error(format!(
+            "omnilingual-llm language table cannot read '{}': {error}",
+            path.display()
+        ))
+    })?;
+    let codes: Vec<String> = serde_json::from_slice(&bytes).map_err(|error| {
+        validate_error(format!(
+            "omnilingual-llm language table '{}' is not a JSON string array: {error}",
+            path.display()
+        ))
+    })?;
+    validate_omnilingual_llm_language_codes(&codes).map_err(validate_error)?;
+    Ok(codes)
 }
 
 /// Convert an encoder-subset safetensors file into a verified pack through

@@ -13,7 +13,6 @@
 //! metadata.
 
 use std::collections::BTreeMap;
-use std::path::Path;
 
 use crate::ggml_runtime::{GgufMetadata, GgufWriteValue};
 use crate::models::language::normalize_language;
@@ -27,26 +26,6 @@ const OMNILINGUAL_LLM_LANGUAGE_TABLE_FAMILY: &str = "omnilingual-llm";
 /// Embedding row used when the request has no language, a blank language, or
 /// a code that is not in the imported table.
 pub(crate) const OMNILINGUAL_LLM_LANGUAGE_FALLBACK_ROW: u32 = 0;
-
-/// Read the JSON array emitted by the tooling step and validate it.
-pub(crate) fn read_omnilingual_llm_language_codes(
-    path: &Path,
-) -> Result<Vec<String>, LocalSourceImportError> {
-    let bytes = std::fs::read(path).map_err(|error| {
-        validate_error(format!(
-            "omnilingual-llm language table cannot read '{}': {error}",
-            path.display()
-        ))
-    })?;
-    let codes: Vec<String> = serde_json::from_slice(&bytes).map_err(|error| {
-        validate_error(format!(
-            "omnilingual-llm language table '{}' is not a JSON string array: {error}",
-            path.display()
-        ))
-    })?;
-    validate_omnilingual_llm_language_codes(&codes).map_err(validate_error)?;
-    Ok(codes)
-}
 
 /// Validate a language-code list in index order: non-empty, trimmed,
 /// non-empty strings, and unique after case folding (the runtime lookup is
@@ -142,6 +121,7 @@ impl OmnilingualLlmLanguageTable {
 mod tests {
     use super::*;
     use crate::ggml_runtime::GgufMetadataValue;
+    use crate::models::omnilingual_llm::package_import::read_omnilingual_llm_language_codes;
     use std::path::PathBuf;
 
     fn codes(items: &[&str]) -> Vec<String> {
