@@ -438,7 +438,7 @@ mod tests {
             (
                 "golden_prompt_lid_marker.npy",
                 16512,
-                "914498f22bffb91dbf4110fb5bf0529624750f402b796bd6678042d531434612",
+                "1728205460ff1bfe1376eeca5bc54a0ef6a9e793551719bdf12ddd50d47f6cb1",
                 "<f4",
                 vec![4096],
             ),
@@ -459,7 +459,7 @@ mod tests {
             (
                 "golden_decoder_first_step_logits.npy",
                 41280,
-                "05c326e81c2ff91c59982395ae474d71288fd8f737666d18101c67ef28c47ebd",
+                "38c0af7106c1ee5b4a1e34aa27b9006e4667c8b232784113d8b089bcfd13d749",
                 "<f4",
                 vec![10288],
             ),
