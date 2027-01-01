@@ -326,38 +326,6 @@ pub(crate) fn encode_sentencepiece_phrase_bias_tokens(
     Ok((!token_ids.is_empty()).then_some(token_ids))
 }
 
-pub(crate) fn encode_character_ctc_phrase_bias_tokens(
-    phrase: &str,
-    token_to_id: &BTreeMap<String, u32>,
-    word_delimiter: &str,
-    uppercase: bool,
-    tokenizer_name: &str,
-) -> Result<Option<Vec<u32>>, String> {
-    let normalized = phrase.split_whitespace().collect::<Vec<_>>().join(" ");
-    if normalized.is_empty() {
-        return Ok(None);
-    }
-
-    let mut ids = Vec::new();
-    for ch in normalized.chars() {
-        if ch == ' ' {
-            ids.push(*token_to_id.get(word_delimiter).ok_or_else(|| {
-                format!("{tokenizer_name} tokenizer is missing word delimiter token")
-            })?);
-            continue;
-        }
-        let token = if uppercase {
-            ch.to_uppercase().collect::<String>()
-        } else {
-            ch.to_string()
-        };
-        ids.push(*token_to_id.get(&token).ok_or_else(|| {
-            format!("{tokenizer_name} tokenizer cannot encode phrase-bias character")
-        })?);
-    }
-    Ok((!ids.is_empty()).then_some(ids))
-}
-
 fn encode_exact_subpieces(piece: &str, token_to_id: &BTreeMap<String, u32>) -> Option<Vec<u32>> {
     let mut ids = Vec::new();
     let mut cursor = 0usize;
@@ -483,38 +451,6 @@ mod tests {
         let error =
             encode_sentencepiece_phrase_bias_tokens("open zzz", &token_to_id, "test").unwrap_err();
         assert!(error.contains("cannot encode"));
-    }
-
-    #[test]
-    fn character_ctc_encoder_maps_chars_delimiter_and_uppercases() {
-        let token_to_id = vocab(&[("H", 1), ("I", 2), ("|", 3)]);
-        let ids = encode_character_ctc_phrase_bias_tokens("hi", &token_to_id, "|", true, "test")
-            .unwrap()
-            .unwrap();
-        assert_eq!(ids, vec![1, 2]);
-
-        let spaced =
-            encode_character_ctc_phrase_bias_tokens("h i", &token_to_id, "|", true, "test")
-                .unwrap()
-                .unwrap();
-        assert_eq!(spaced, vec![1, 3, 2]);
-    }
-
-    #[test]
-    fn character_ctc_encoder_errors_on_missing_delimiter_or_char() {
-        let no_delim = vocab(&[("H", 1), ("I", 2)]);
-        assert!(
-            encode_character_ctc_phrase_bias_tokens("h i", &no_delim, "|", true, "test")
-                .unwrap_err()
-                .contains("word delimiter")
-        );
-
-        let missing_char = vocab(&[("H", 1), ("|", 3)]);
-        assert!(
-            encode_character_ctc_phrase_bias_tokens("hx", &missing_char, "|", true, "test")
-                .unwrap_err()
-                .contains("cannot encode")
-        );
     }
 
     #[test]

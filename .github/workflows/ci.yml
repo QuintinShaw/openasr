@@ -49,7 +49,6 @@ jobs:
       skip_ios: ${{ steps.diff.outputs.skip_ios }}
       skip_windows: ${{ steps.diff.outputs.skip_windows }}
       delivery_only: ${{ steps.diff.outputs.delivery_only }}
-      no_core: ${{ steps.diff.outputs.no_core }}
       apple: ${{ steps.apple.outputs.runner }}
     steps:
       # The local dispatcher renews a short lease. New runs use hosted Macs
@@ -88,13 +87,6 @@ jobs:
           decisions=$(bash .github/ci/platforms.sh) || exit 0
           printf '%s\n' "$decisions" >> "$GITHUB_OUTPUT"
 
-  parity:
-    needs: inputs
-    if: github.event_name == 'pull_request' && github.base_ref == 'main' && needs.inputs.outputs.no_core != 'true'
-    uses: ./.github/workflows/serve-batch-parity.yml
-    secrets:
-      HF_TOKEN: ${{ secrets.HF_TOKEN }}
-
   # Split from a single ~356s "Rust workspace gate" job into two parallel jobs
   # (lint / test) so PR wall-clock is max(lint, test) instead of their sum.
   # Each job gets its own rust-cache shared-key so they restore/save
@@ -131,8 +123,6 @@ jobs:
         run: cargo xtask family export-inventory --check
       - name: Catalog drift gate
         run: tooling/publish-model/scripts/regenerate_all.sh --check
-      - name: Catalog consistency gate
-        run: python3 tooling/publish-model/scripts/check_catalog_consistency.py
       - name: Check measured evidence for new or changed public models
         if: github.event_name == 'pull_request'
         run: |
@@ -143,17 +133,16 @@ jobs:
         if: github.event_name == 'pull_request'
         run: |
           git show HEAD^1:model-registry/catalog.public.json > "$RUNNER_TEMP/previous-catalog.json"
-          if ! python3 tooling/release-manifest/backend_catalog.py verify-compatibility \
+          python3 tooling/release-manifest/backend_catalog.py verify-compatibility \
             --previous "$RUNNER_TEMP/previous-catalog.json" \
-            --candidate model-registry/catalog.public.json; then
-            bash scripts/gate-backend-catalog-compatibility.sh verify-recovery HEAD^1
-          fi
+            --candidate model-registry/catalog.public.json
       - name: GPU weight placement gate
         run: scripts/gpu-weight-placement-gate.sh
       - name: Verify preinstalled Python test dependencies
         run: python3 -c 'import numpy; print(numpy.__version__)'
       - name: Public source hygiene gate
         run: python3 tooling/check_public_source_hygiene.py
+      # GateCliTest runs check_catalog_consistency.py on the committed registry.
       - name: Python helper gates
         run: |
           python3 -m unittest discover -s tooling/publish-model/scripts -p '*_test.py'
@@ -207,10 +196,6 @@ jobs:
           cargo fmt --check --manifest-path tooling/system-audio-check/Cargo.toml
           cargo test --locked --manifest-path tooling/system-audio-check/Cargo.toml -- --nocapture
           cargo check --locked --manifest-path tooling/system-audio-check/Cargo.toml --target x86_64-pc-windows-msvc
-      - name: Golden diff gate
-        run: cargo test -p openasr-core golden_diff -- --nocapture
-      - name: Catalog signature gate
-        run: cargo test -p openasr-core bundled_catalog_signature_verifies_committed_catalog_and_epoch -- --nocapture
       - uses: taiki-e/install-action@nextest
       - name: Workspace tests
         run: cargo nextest run --workspace

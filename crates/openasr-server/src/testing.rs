@@ -44,23 +44,39 @@ pub struct LoopbackTlsServer {
 }
 
 impl LoopbackTlsServer {
-    /// Wait for real handler admission, not an assumed upload/TLS duration.
-    /// The loopback fixture starts with no other file tasks.
     pub async fn wait_for_running_file_job(&self) {
+        wait_for_running_file_job(&self.runtime).await;
+    }
+
+    pub async fn wait_for_no_running_file_job(&self) {
         tokio::time::timeout(Duration::from_secs(2), async {
             while self
                 .runtime
                 .native_execution
                 .remote_policy()
                 .file_running()
-                .is_none()
+                .is_some()
+                || self.runtime.native_execution.has_active_sessions()
             {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         })
         .await
-        .expect("first loopback file request must enter the running slot");
+        .expect("aborted loopback file request must release its running slot");
     }
+}
+
+/// Wait for real handler admission, not an assumed upload/TLS duration.
+/// The caller starts with no other file tasks.
+pub(crate) async fn wait_for_running_file_job(runtime: &ServerRuntime) {
+    let policy = runtime.native_execution.remote_policy();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while policy.file_running().is_none() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("first file request must enter the running slot");
 }
 
 impl Drop for LoopbackTlsServer {
@@ -164,6 +180,11 @@ async fn spawn_loopback_pairing_server_with_sans_and_catalog_url(
     subject_alt_names: &[String],
     catalog_url: Option<String>,
 ) -> LoopbackTlsServer {
+    let prepare_home = home.to_path_buf();
+    tokio::task::spawn_blocking(move || openasr_core::prepare_user_data(&prepare_home))
+        .await
+        .unwrap()
+        .unwrap();
     let identity = self_signed_tls_identity(subject_alt_names).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();

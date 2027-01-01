@@ -85,9 +85,7 @@ pub fn bind_real_family_evidence(
             reason: "runtime execution projection is missing",
         });
     }
-    let Some(diagnostics) = diagnostic.decode_diagnostics.as_ref() else {
-        return Err(ShortAudioReceiptError::DecodeDiagnosticsMissing);
-    };
+    let diagnostics = &diagnostic.decode_diagnostics;
     if diagnostics.reuse_mode != binding.graph_mode {
         return Err(ShortAudioReceiptError::RealFamilyEvidenceIncomplete {
             reason: "decode graph mode does not match the evidence binding",
@@ -351,15 +349,16 @@ mod tests {
     use super::*;
     use crate::{
         SHORT_AUDIO_RECEIPT_DEFAULT_SCOPE, SHORT_AUDIO_RECEIPT_MEASUREMENT_WALL_CLOCK,
-        SHORT_AUDIO_RECEIPT_SCHEMA, ShortAudioExecutionProjection, ShortAudioLeaseReconciliation,
-        ShortAudioOutputPlanKind, ShortAudioReceiptAudio, ShortAudioReceiptDecodeDiagnostics,
-        ShortAudioReceiptMetrics, ShortAudioReceiptOutputPlan, ShortAudioReceiptPack,
-        ShortAudioReceiptRun, ShortAudioReceiptTranscript, ShortAudioTiePolicy,
+        SHORT_AUDIO_RECEIPT_SCHEMA, ShortAudioOutputPlanKind, ShortAudioReceiptAudio,
+        ShortAudioReceiptDecodeDiagnostics, ShortAudioReceiptMetrics, ShortAudioReceiptOutputPlan,
+        ShortAudioReceiptPack, ShortAudioReceiptRun, ShortAudioReceiptTranscript,
+        ShortAudioTiePolicy,
         ggml_runtime::{
             GGML_GRAPH_LIFECYCLE_SCHEMA, GgmlActualDeviceFacts, GgmlCaptureExecutableChange,
             GgmlCaptureObservationPhase, GgmlExecutionPlacementSummary, GgmlGraphLifecycleEvent,
             GgmlGraphLifecycleSnapshot,
         },
+        short_audio_receipt::qualifying_execution,
     };
     use std::collections::BTreeMap;
 
@@ -372,34 +371,6 @@ mod tests {
             label: label.to_string(),
             sha256: sha(digest),
             size_bytes: Some(16),
-        }
-    }
-
-    fn qualifying_execution() -> ShortAudioExecutionProjection {
-        ShortAudioExecutionProjection {
-            request_attempt_id: Some(
-                crate::RequestAttemptId::parse("0123456789abcdef0123456789abcdef").expect("id"),
-            ),
-            request_attempt_conflicted: false,
-            candidate_attempt_ids: Vec::new(),
-            lanes: Vec::new(),
-            memory_domains: Vec::new(),
-            live_lease_reconciliation: ShortAudioLeaseReconciliation::Matched,
-            reconciliation_reason: None,
-            live_state_complete: true,
-            live_state_reason: None,
-            event_history_complete: true,
-            event_history_reason: None,
-            dropped_events: 0,
-            phase_duration_micros: BTreeMap::from([
-                ("upload-ingest".to_string(), 1),
-                ("decode-normalize".to_string(), 1),
-                ("admission-wait".to_string(), 1),
-                ("compute".to_string(), 1),
-            ]),
-            timing_complete: true,
-            terminal: Some("succeeded".to_string()),
-            request_receipt_complete: true,
         }
     }
 
@@ -508,7 +479,7 @@ mod tests {
             metrics: ShortAudioReceiptMetrics {
                 wer_or_cer: None,
                 rtf_samples: vec![0.4],
-                rtf_median: None,
+                rtf_median: Some(0.4),
                 ttft_s: None,
                 peak_rss_bytes: Some(1024),
                 peak_rss_before_model_bytes: Some(640),
@@ -545,14 +516,14 @@ mod tests {
             execution: Some(qualifying_execution()),
             scope: SHORT_AUDIO_RECEIPT_DEFAULT_SCOPE.to_string(),
             notes: vec!["decode_stop=stop_token".to_string()],
-            decode_diagnostics: Some(ShortAudioReceiptDecodeDiagnostics {
+            decode_diagnostics: ShortAudioReceiptDecodeDiagnostics {
                 output_plan: ShortAudioReceiptOutputPlan::FullLogits,
                 reuse_mode: ShortAudioReceiptReuseMode::FreshGraph,
-                capability_evidence_revision: Some(1),
+                capability_evidence_revision: 1,
                 steps: Vec::new(),
                 first_divergence: None,
                 encoder_decoder_splits: Vec::new(),
-            }),
+            },
         }
     }
 

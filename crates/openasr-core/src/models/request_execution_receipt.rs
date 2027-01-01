@@ -922,21 +922,6 @@ impl NativeExecutionReceiptCollector {
         }
     }
 
-    #[allow(dead_code)]
-    pub(crate) fn abort_decode_step(&self, step_index: usize) {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if state
-            .active_decode_step
-            .take()
-            .is_some_and(|active| active.step_index != step_index)
-        {
-            state.trace_binding_invalid = true;
-        }
-    }
-
     pub fn record_token(&self, step_index: usize, token_id: u32, is_eot: bool) {
         let compute = {
             let mut state = self

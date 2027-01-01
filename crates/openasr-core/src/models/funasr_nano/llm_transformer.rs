@@ -4,7 +4,7 @@ use crate::ggml_runtime::{GgmlCpuGraphBackend, GgufTensorDataReader, ResolvedFam
 use crate::nn::causal_lm::audio_decoder::{
     AudioDecoderError, AudioDecoderMetadata, QwenAudioDecoder,
 };
-use crate::nn::causal_lm::{QwenDecoderContractGeometry, quoted_qwen_decoder_system_memory_bytes};
+use crate::nn::causal_lm::quoted_qwen_decoder_system_memory_bytes;
 #[cfg(test)]
 use crate::nn::causal_lm::{QwenWholeDecoderPlan, load_qwen_decoder_tail_from_contract};
 
@@ -35,18 +35,9 @@ pub(crate) type FunasrNanoDecoderRuntime = QwenAudioDecoder<FunasrNanoDecoderMet
 impl AudioDecoderMetadata for FunasrNanoDecoderMetadata {
     const FAMILY: &'static str = "funasr-nano";
     const COMPONENT: &'static str = "funasr-nano decoder";
-    const HOST_KV_LABEL: &'static str = "funasr-nano.decoder.self-kv.host";
-
-    fn geometry(&self) -> QwenDecoderContractGeometry {
-        super::runtime_contract::funasr_nano_qwen_decoder_geometry(self)
-    }
 
     fn rope_theta(&self) -> f32 {
         FUNASR_NANO_ROPE_THETA
-    }
-
-    fn kv_write_error(layer: usize, position: usize, reason: String) -> String {
-        format!("layer {layer} token {position} write failed: {reason}")
     }
 }
 
@@ -57,10 +48,7 @@ impl FunasrNanoDecoderRuntime {
         resolved_runtime: ResolvedFamilyRuntimeInput,
     ) -> Result<Self, AudioDecoderError> {
         let contract = funasr_nano_qwen_decoder_contract(&metadata).map_err(|error| {
-            AudioDecoderError::TensorReadFailed(
-                FunasrNanoDecoderMetadata::COMPONENT,
-                error.to_string(),
-            )
+            AudioDecoderError::TensorRead(FunasrNanoDecoderMetadata::COMPONENT, error.to_string())
         })?;
         Self::from_contract(
             preflight,
@@ -178,7 +166,18 @@ mod trace_tests {
     /// combo pack because the whole-decoder graph materializer enumerates every
     /// pack tensor (not only decoder contract names).
     #[test]
-    fn combo_pack_decoder_new_from_preflight_succeeds() {
+    fn combo_pack_decoder_preserves_budget_and_cancellation() {
+        use crate::api::backend::{TranscriptionControl, WorkProgressObserver};
+        use crate::models::decode_policy_component_registry::{
+            BuiltinSeq2SeqDecodePolicyConfigInput, run_builtin_seq2seq_decode_policy,
+        };
+        use crate::models::seq2seq_greedy_decode::{
+            Seq2SeqGreedyDecodeError, Seq2SeqGreedyDecodeResult, Seq2SeqGreedyDecodeStepExecutor,
+            Seq2SeqGreedyDecodeStepInput, Seq2SeqGreedyDecodeStopReason,
+        };
+        use crate::nn::causal_lm::{LlmKvCacheCapacity, LlmPromptTokenInput};
+        use std::sync::Arc;
+
         let temp = tempfile::tempdir().expect("temp dir");
         let path = temp.path().join("funasr-nano-combo-decoder.oasr");
         let spec = TinyGgufFixtureSpec::funasr_nano_oasr_v1_runtime_ready("funasr-nano-combo");
@@ -191,8 +190,73 @@ mod trace_tests {
             Some(crate::ggml_runtime::RequestBackendPreference::CpuOnly),
             crate::ggml_runtime::AutoGpuPolicy::AllBackends,
         );
-        FunasrNanoDecoderRuntime::new_from_preflight(&preflight, decoder, resolved_runtime)
-            .expect("combo pack must load through whole-decoder weight context");
+        let vocab_size = decoder.vocab_size;
+        let mut decoder =
+            FunasrNanoDecoderRuntime::new_from_preflight(&preflight, decoder, resolved_runtime)
+                .expect("combo pack must load through whole-decoder weight context");
+        let prompt = LlmPromptTokenInput {
+            token_ids: vec![3, 4],
+            audio_rows: Vec::new(),
+            audio_positions: Vec::new(),
+        };
+        let capacity = LlmKvCacheCapacity::new(4, 4).unwrap();
+        let ready = Arc::new(TranscriptionControl::new());
+        let mut steps = decoder
+            .serial_session(prompt.clone(), capacity, &ready)
+            .unwrap();
+        let first = steps
+            .decode_step_logits(Seq2SeqGreedyDecodeStepInput {
+                initial_prompt_tokens: &prompt.token_ids,
+                generated_tokens: &[],
+                step_index: 0,
+            })
+            .unwrap();
+        // Keep EOT outside the maximum plateau so one token necessarily
+        // exhausts the budget, irrespective of the tiny pack's token choice.
+        let eot_token_id = first
+            .logits
+            .iter()
+            .position(|score| first.logits.iter().any(|other| other > score))
+            .unwrap_or(vocab_size - 1) as u32;
+        let mut run = |limit, control: &Arc<TranscriptionControl>, observer| {
+            let mut steps = decoder
+                .serial_session(prompt.clone(), capacity, control)
+                .unwrap();
+            run_builtin_seq2seq_decode_policy(
+                crate::arch::FUNASR_NANO_DECODE_POLICY_ID,
+                &BuiltinSeq2SeqDecodePolicyConfigInput {
+                    initial_prompt_tokens: prompt.token_ids.clone(),
+                    eot_token_id,
+                    vocab_size,
+                    max_generated_tokens: limit,
+                },
+                &(),
+                None,
+                &mut steps,
+                &|_| Ok(String::new()),
+                control,
+                observer,
+                None,
+            )
+        };
+        let cap_prefix = |result: Result<Seq2SeqGreedyDecodeResult, Seq2SeqGreedyDecodeError>| {
+            let result = result.expect("the cap preserves a valid prefix");
+            assert_eq!(
+                result.stop_reason,
+                Seq2SeqGreedyDecodeStopReason::BudgetExhausted
+            );
+            assert_eq!(result.generated_tokens.len(), 1);
+            result.generated_tokens[0]
+        };
+        let expected = cap_prefix(run(1, &ready, None));
+        let canceled = Arc::new(TranscriptionControl::new());
+        let cancel = Arc::clone(&canceled);
+        let observer = WorkProgressObserver::new(move |_, _| cancel.request_cancel());
+        assert!(matches!(
+            run(2, &canceled, Some(&observer)),
+            Err(Seq2SeqGreedyDecodeError::Canceled)
+        ));
+        assert_eq!(cap_prefix(run(1, &ready, None)), expected);
     }
 
     /// Missing a decoder-contract tensor still fails closed through the real

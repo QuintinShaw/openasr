@@ -1,8 +1,7 @@
 //! Shared FastConformer admission tensor contract: the single enumeration of
 //! every encoder tensor the dw-striding subsampling prelude + conformer stack
 //! consumes, parameterized by the family geometry and the checkpoint's
-//! bias-presence. Both `parakeet_ctc` (biases on disk) and `parakeet_tdt`
-//! (bias-free checkpoint) build their runtime tensor
+//! projection-bias presence, so pack validation follows the checkpoint geometry.
 //! contract on this list plus their own tail, so the encoder half of the
 //! admission validator cannot drift from the shared loader/graph either way.
 //!
@@ -46,7 +45,7 @@ pub(crate) struct FastConformerContractGeometry {
     /// metadata's `subsampling_channels`).
     pub subsampling_channels: usize,
     /// `true` when the checkpoint ships every attention/conv/FFN bias tensor
-    /// (parakeet-ctc); `false` when projections omit biases and the
+    /// `false` when projections omit biases and the
     /// pack must NOT carry them (parakeet-tdt-0.6b-v3's bias-free conversion).
     pub bias_present: bool,
 }

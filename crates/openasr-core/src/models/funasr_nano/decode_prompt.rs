@@ -11,7 +11,7 @@
 //! output frame (`n_aud`, the low-frame-rate-truncated audio-token count),
 //! standing in for the audio embeddings the executor splices in afterward --
 //! the exact same contiguous-span shape as qwen3-asr's `<|audio_pad|>` run, so
-//! this reuses `crate::nn::causal_lm::Qwen3AsrDecodePrompt` /
+//! this reuses `crate::nn::causal_lm::LlmDecodePrompt` /
 //! `build_qwen3_prompt_embeddings_with_audio_splice` directly (mirrors
 //! `firered_llm::decode_prompt`). The placeholder token id is irrelevant to the
 //! forward pass -- its embedding is overwritten by the spliced audio rows -- so
@@ -19,7 +19,7 @@
 
 use thiserror::Error;
 
-use crate::nn::causal_lm::Qwen3AsrDecodePrompt;
+use crate::nn::causal_lm::LlmDecodePrompt;
 
 use super::tokenizer::FunasrNanoTokenizer;
 
@@ -42,7 +42,7 @@ pub(crate) enum FunasrNanoDecodePromptError {
 pub(crate) fn build_funasr_nano_decode_prompt(
     tokenizer: &FunasrNanoTokenizer,
     audio_frame_count: usize,
-) -> Result<Qwen3AsrDecodePrompt, FunasrNanoDecodePromptError> {
+) -> Result<LlmDecodePrompt, FunasrNanoDecodePromptError> {
     if audio_frame_count == 0 {
         return Err(FunasrNanoDecodePromptError::EmptyAudioFrames);
     }
@@ -68,7 +68,7 @@ pub(crate) fn build_funasr_nano_decode_prompt(
         audio_frame_count,
     ));
     token_ids.extend(suffix_ids.iter().copied());
-    Ok(Qwen3AsrDecodePrompt {
+    Ok(LlmDecodePrompt {
         token_ids,
         audio_pad_start_index,
         audio_pad_count: audio_frame_count,

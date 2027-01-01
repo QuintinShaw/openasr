@@ -4,16 +4,15 @@
 //! `dolphin/model.py`'s `decode()` insertion point (arXiv:2305.12493, deep
 //! contextual biasing). Two stages, mirroring the upstream module exactly:
 //!
-//!  1. **Context extractor** ([`encode_hotword_context_embeddings`]): each hotword
+//!  1. **Context extractor** ([`encode_hotword_context_embeddings_ggml`]): each hotword
 //!     phrase (as a char-token id sequence, plus a mandatory leading "no-bias"
 //!     `[0]` entry the upstream always prepends) runs through a 2-layer
 //!     bidirectional LSTM over its own char embeddings; the last forward/backward
 //!     hidden+cell states concat to a 3072-dim vector, then `context_encoder`
 //!     (`Linear(3072, 768)` + `LayerNorm(768)`) projects it to one 768-dim context
 //!     row. Production executes the recurrent cell algebra as a dynamically
-//!     unrolled ggml graph on the selected backend; the scalar Rust path remains
-//!     the numerical oracle used by tests. Rank-2 recurrent/context weights and
-//!     the lookup table stay in their pack-native representation.
+//!     unrolled ggml graph on the selected backend. Rank-2 recurrent/context
+//!     weights and the lookup table stay in their pack-native representation.
 //!  2. **Biasing fusion** ([`apply_hotword_deep_biasing`]): a small ggml graph --
 //!     plain (non-rel-pos) multi-head cross-attention (`biasing_layer`, query =
 //!     encoder frames, key/value = the context rows) + `combiner` linear +
@@ -37,8 +36,6 @@
 //! no trained per-phrase weight in this mechanism, so inventing one from the
 //! generic logit-boost `boost` field would fabricate semantics upstream doesn't
 //! have. The phrase *list* is the only signal this family's phrase bias honors.
-
-#![allow(dead_code)]
 
 use crate::ggml_runtime::{
     GgmlCpuGraphBackend, GgmlCpuGraphBuilder, GgmlCpuGraphConfig, GgmlCpuGraphError,
@@ -66,7 +63,6 @@ pub(crate) const CONTEXT_MODULE_WORD_EMBEDDING_TENSOR_NAME: &str =
 /// `context_module.*` embedding/hidden width (== the encoder `d_model`).
 pub(crate) const HOTWORD_EMBED_DIM: usize = 768;
 /// `_BLSTM`'s `nn.LSTM(..., num_layers=2, bidirectional=True)`.
-const HOTWORD_LSTM_LAYERS: usize = 2;
 /// `context_encoder`'s input width: `cat(last_h_bwd, last_h_fwd, last_c_bwd, last_c_fwd)`.
 const HOTWORD_CONTEXT_STATE_DIM: usize = HOTWORD_EMBED_DIM * 4;
 /// `HotwordEncoder(attention_heads=4, ...)` (`train.yaml`'s `context_module_conf`
@@ -125,252 +121,6 @@ fn fetch<'p>(
 }
 
 // --- Stage 1: pure-Rust BiLSTM context extractor + context_encoder ---------
-
-/// One direction's `nn.LSTM` weights for one layer (PyTorch layout: `w_ih`/`w_hh`
-/// rows ordered as the four gates `[i, f, g, o]`, each `hidden`-wide).
-struct LstmDirectionWeights<'p> {
-    w_ih: &'p [f32],
-    w_hh: &'p [f32],
-    b_ih: &'p [f32],
-    b_hh: &'p [f32],
-}
-
-fn fetch_lstm_direction<'p>(
-    provider: &'p dyn DolphinWeightProvider,
-    layer: usize,
-    reverse: bool,
-    input_size: usize,
-    hidden: usize,
-) -> Result<LstmDirectionWeights<'p>, DolphinHotwordError> {
-    let suffix = if reverse { "_reverse" } else { "" };
-    let p =
-        |field: &str| format!("context_module.context_extractor.sen_rnn.{field}_l{layer}{suffix}");
-    Ok(LstmDirectionWeights {
-        w_ih: fetch(provider, &p("weight_ih"), 4 * hidden * input_size)?,
-        w_hh: fetch(provider, &p("weight_hh"), 4 * hidden * hidden)?,
-        b_ih: fetch(provider, &p("bias_ih"), 4 * hidden)?,
-        b_hh: fetch(provider, &p("bias_hh"), 4 * hidden)?,
-    })
-}
-
-#[inline]
-fn sigmoid(x: f32) -> f32 {
-    if x >= 0.0 {
-        1.0 / (1.0 + (-x).exp())
-    } else {
-        let e = x.exp();
-        e / (1.0 + e)
-    }
-}
-
-/// One `LSTMCell` step: `gates = W_ih @ x + b_ih + W_hh @ h_prev + b_hh`, split
-/// into the four `hidden`-wide gates in PyTorch order `[i, f, g, o]`.
-fn lstm_cell_step(
-    x: &[f32],
-    h_prev: &[f32],
-    c_prev: &[f32],
-    weights: &LstmDirectionWeights,
-    hidden: usize,
-) -> (Vec<f32>, Vec<f32>) {
-    let input_size = x.len();
-    let mut gates = vec![0.0f32; 4 * hidden];
-    for (row, gate) in gates.iter_mut().enumerate() {
-        let wi = &weights.w_ih[row * input_size..(row + 1) * input_size];
-        let wh = &weights.w_hh[row * hidden..(row + 1) * hidden];
-        let mut acc = weights.b_ih[row] + weights.b_hh[row];
-        for (k, &xv) in x.iter().enumerate() {
-            acc += wi[k] * xv;
-        }
-        for (k, &hv) in h_prev.iter().enumerate() {
-            acc += wh[k] * hv;
-        }
-        *gate = acc;
-    }
-    let mut h = vec![0.0f32; hidden];
-    let mut c = vec![0.0f32; hidden];
-    for n in 0..hidden {
-        let i = sigmoid(gates[n]);
-        let f = sigmoid(gates[hidden + n]);
-        let g = gates[2 * hidden + n].tanh();
-        let o = sigmoid(gates[3 * hidden + n]);
-        let cn = f * c_prev[n] + i * g;
-        c[n] = cn;
-        h[n] = o * cn.tanh();
-    }
-    (h, c)
-}
-
-/// Run one direction of one LSTM layer over `inputs` (`[t][input_size]`, time
-/// order). Returns `(last_h, last_c, outputs_in_time_order)`; the "last" state is
-/// whichever end of the sequence that direction finishes on (t=T-1 forward,
-/// t=0 backward) -- exactly PyTorch's per-direction final `h_n`/`c_n`.
-fn lstm_layer_forward(
-    inputs: &[Vec<f32>],
-    weights: &LstmDirectionWeights,
-    hidden: usize,
-    reverse: bool,
-) -> (Vec<f32>, Vec<f32>, Vec<Vec<f32>>) {
-    let t = inputs.len();
-    let mut h = vec![0.0f32; hidden];
-    let mut c = vec![0.0f32; hidden];
-    let mut outputs = vec![Vec::new(); t];
-    let order: Box<dyn Iterator<Item = usize>> = if reverse {
-        Box::new((0..t).rev())
-    } else {
-        Box::new(0..t)
-    };
-    for idx in order {
-        let (nh, nc) = lstm_cell_step(&inputs[idx], &h, &c, weights, hidden);
-        h = nh;
-        c = nc;
-        outputs[idx] = h.clone();
-    }
-    (h, c, outputs)
-}
-
-fn embed_row(embed_table: &[f32], dim: usize, token_id: u32) -> Vec<f32> {
-    let row = token_id as usize * dim;
-    embed_table[row..row + dim].to_vec()
-}
-
-/// The upstream `_BLSTM.forward` state for one hotword phrase: embed each char
-/// token, run the 2-layer bidirectional LSTM, and concat
-/// `[last_h_bwd, last_h_fwd, last_c_bwd, last_c_fwd]` (PyTorch's `h_n`/`c_n`
-/// layout puts the last layer's backward direction at index `-1`, forward at
-/// `-2`).
-fn bilstm_context_state(
-    provider: &dyn DolphinWeightProvider,
-    embed_table: &[f32],
-    token_ids: &[u32],
-) -> Result<[f32; HOTWORD_CONTEXT_STATE_DIM], DolphinHotwordError> {
-    let d = HOTWORD_EMBED_DIM;
-    let layer0_fwd = fetch_lstm_direction(provider, 0, false, d, d)?;
-    let layer0_bwd = fetch_lstm_direction(provider, 0, true, d, d)?;
-    let layer1_fwd = fetch_lstm_direction(provider, 1, false, 2 * d, d)?;
-    let layer1_bwd = fetch_lstm_direction(provider, 1, true, 2 * d, d)?;
-
-    let embedded: Vec<Vec<f32>> = token_ids
-        .iter()
-        .map(|&id| embed_row(embed_table, d, id))
-        .collect();
-
-    let (_, _, fwd0_seq) = lstm_layer_forward(&embedded, &layer0_fwd, d, false);
-    let (_, _, bwd0_seq) = lstm_layer_forward(&embedded, &layer0_bwd, d, true);
-    let layer1_input: Vec<Vec<f32>> = fwd0_seq
-        .iter()
-        .zip(bwd0_seq.iter())
-        .map(|(f, b)| {
-            let mut row = Vec::with_capacity(2 * d);
-            row.extend_from_slice(f);
-            row.extend_from_slice(b);
-            row
-        })
-        .collect();
-
-    let (fwd1_h, fwd1_c, _) = lstm_layer_forward(&layer1_input, &layer1_fwd, d, false);
-    let (bwd1_h, bwd1_c, _) = lstm_layer_forward(&layer1_input, &layer1_bwd, d, true);
-
-    let mut state = [0.0f32; HOTWORD_CONTEXT_STATE_DIM];
-    state[0..d].copy_from_slice(&bwd1_h);
-    state[d..2 * d].copy_from_slice(&fwd1_h);
-    state[2 * d..3 * d].copy_from_slice(&bwd1_c);
-    state[3 * d..4 * d].copy_from_slice(&fwd1_c);
-    Ok(state)
-}
-
-/// `context_encoder`: `Linear(3072, 768)` + `LayerNorm(768)`, applied
-/// per-row (batch-independent over the trailing 768/3072 dim, exactly like
-/// PyTorch's `nn.Sequential(Linear, LayerNorm)` over a `(rows, 3072)` batch).
-fn context_encoder_project(
-    state: &[f32; HOTWORD_CONTEXT_STATE_DIM],
-    linear_w: &[f32],
-    linear_b: &[f32],
-    ln_w: &[f32],
-    ln_b: &[f32],
-) -> [f32; HOTWORD_EMBED_DIM] {
-    let d_out = HOTWORD_EMBED_DIM;
-    let d_in = HOTWORD_CONTEXT_STATE_DIM;
-    let mut projected = [0.0f32; HOTWORD_EMBED_DIM];
-    for (o, slot) in projected.iter_mut().enumerate() {
-        let w = &linear_w[o * d_in..(o + 1) * d_in];
-        let mut acc = linear_b[o];
-        for (k, &x) in state.iter().enumerate() {
-            acc += w[k] * x;
-        }
-        *slot = acc;
-    }
-    let mean = projected.iter().sum::<f32>() / d_out as f32;
-    let var = projected.iter().map(|v| (v - mean).powi(2)).sum::<f32>() / d_out as f32;
-    let inv_std = 1.0 / (var + HOTWORD_LAYER_NORM_EPS).sqrt();
-    let mut out = [0.0f32; HOTWORD_EMBED_DIM];
-    for i in 0..d_out {
-        out[i] = (projected[i] - mean) * inv_std * ln_w[i] + ln_b[i];
-    }
-    out
-}
-
-/// Build the `[rows, 768]` context embedding matrix (row-major, 768 innermost)
-/// for `hotword_token_ids` (each entry is one phrase's char-token ids). Prepends
-/// the upstream's mandatory `[0]` no-bias entry, so `rows == hotword_token_ids.len() + 1`.
-/// Every phrase must be non-empty (the no-bias entry is supplied internally).
-pub(crate) fn encode_hotword_context_embeddings(
-    provider: &dyn DolphinWeightProvider,
-    hotword_token_ids: &[Vec<u32>],
-) -> Result<Vec<f32>, DolphinHotwordError> {
-    let d = HOTWORD_EMBED_DIM;
-    let vocab_embed = provider
-        .tensor(CONTEXT_MODULE_WORD_EMBEDDING_TENSOR_NAME)
-        .ok_or_else(|| DolphinHotwordError::MissingWeight {
-            name: CONTEXT_MODULE_WORD_EMBEDDING_TENSOR_NAME.to_string(),
-        })?;
-    if !vocab_embed.len().is_multiple_of(d) {
-        return Err(DolphinHotwordError::Shape {
-            reason: format!(
-                "word_embedding.weight has {} values, not a multiple of {d}",
-                vocab_embed.len()
-            ),
-        });
-    }
-    let vocab_size = vocab_embed.len() / d;
-
-    let linear_w = fetch(
-        provider,
-        "context_module.context_encoder.0.weight",
-        d * HOTWORD_CONTEXT_STATE_DIM,
-    )?;
-    let linear_b = fetch(provider, "context_module.context_encoder.0.bias", d)?;
-    let ln_w = fetch(provider, "context_module.context_encoder.1.weight", d)?;
-    let ln_b = fetch(provider, "context_module.context_encoder.1.bias", d)?;
-
-    let mut phrases: Vec<&[u32]> = Vec::with_capacity(hotword_token_ids.len() + 1);
-    let no_bias = [HOTWORD_NO_BIAS_TOKEN_ID];
-    phrases.push(&no_bias);
-    for tokens in hotword_token_ids {
-        if tokens.is_empty() {
-            return Err(DolphinHotwordError::Shape {
-                reason: "hotword phrase produced zero tokens".to_string(),
-            });
-        }
-        for &id in tokens {
-            if id as usize >= vocab_size {
-                return Err(DolphinHotwordError::Shape {
-                    reason: format!("hotword token id {id} is out of vocab range {vocab_size}"),
-                });
-            }
-        }
-        phrases.push(tokens.as_slice());
-    }
-
-    let mut out = Vec::with_capacity(phrases.len() * d);
-    for tokens in &phrases {
-        let state = bilstm_context_state(provider, vocab_embed, tokens)?;
-        let row = context_encoder_project(&state, linear_w, linear_b, ln_w, ln_b);
-        out.extend_from_slice(&row);
-    }
-    Ok(out)
-}
-
-// --- Phrase -> char-token-id tokenization -----------------------------------
 
 /// Char-level tokenizer for hotword phrases: upstream always splits hotwords
 /// per-char (`transcribe.py`: "For hotwords, always use char-level splitting --
@@ -680,8 +430,7 @@ fn lstm_direction_graph<'a>(
     Ok((h, c, outputs))
 }
 
-/// Production hotword context extractor. The scalar implementation above is
-/// retained as a test oracle; every neural op here runs through the selected
+/// Native hotword context extractor. Every neural op runs through the selected
 /// ggml backend, including embedding lookup, both BiLSTM layers, projection,
 /// and LayerNorm.
 pub(crate) fn encode_hotword_context_embeddings_ggml(
@@ -890,7 +639,7 @@ fn linear<'a>(
 ///
 /// `encoder_out` is `[frames, d_model]` frame-major (matches the encoder graph's
 /// output layout); `context_emb` is `[rows, d_model]` row-major (the output of
-/// [`encode_hotword_context_embeddings`]). Returns the fused `[frames, d_model]`
+/// [`encode_hotword_context_embeddings_ggml`]). Returns the fused `[frames, d_model]`
 /// encoder output, the same layout, for the decoder's `attention_rescoring`
 /// input -- CTC keeps using the unbiased `encoder_out` upstream also feeds it
 /// (see the module docs).
@@ -1147,7 +896,7 @@ mod tests {
             vocab * d,
             1.0,
         );
-        for layer in 0..HOTWORD_LSTM_LAYERS {
+        for layer in 0..2 {
             let input_size = if layer == 0 { d } else { 2 * d };
             for reverse in [false, true] {
                 let suffix = if reverse { "_reverse" } else { "" };
@@ -1225,42 +974,28 @@ mod tests {
     fn context_embeddings_prepend_the_no_bias_row_and_shape_correctly() {
         let provider = fixture_provider(64);
         let phrases = vec![vec![3u32, 4, 5], vec![10u32]];
-        let emb = encode_hotword_context_embeddings(&provider, &phrases).expect("embeddings");
+        let emb = encode_hotword_context_embeddings_ggml(
+            &provider,
+            &phrases,
+            64,
+            GgmlCpuGraphBackend::Cpu,
+        )
+        .expect("embeddings");
         assert_eq!(emb.len(), (phrases.len() + 1) * HOTWORD_EMBED_DIM);
     }
 
     #[test]
-    fn ggml_context_embeddings_match_the_scalar_oracle_on_cpu() {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    fn metal_hotword_pipeline_matches_cpu_and_computes_only_on_metal() {
         let provider = fixture_provider(16);
-        let phrases = vec![vec![3u32, 4, 5]];
-        let expected =
-            encode_hotword_context_embeddings(&provider, &phrases).expect("scalar embeddings");
-        let actual = encode_hotword_context_embeddings_ggml(
+        let phrases = vec![vec![3u32]];
+        let expected = encode_hotword_context_embeddings_ggml(
             &provider,
             &phrases,
             16,
             GgmlCpuGraphBackend::Cpu,
         )
-        .expect("ggml embeddings");
-        assert_eq!(actual.len(), expected.len());
-        let max_abs = actual
-            .iter()
-            .zip(&expected)
-            .map(|(actual, expected)| (actual - expected).abs())
-            .fold(0.0f32, f32::max);
-        assert!(
-            max_abs <= 1.0e-3,
-            "ggml/scalar hotword context max_abs={max_abs}"
-        );
-    }
-
-    #[test]
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    fn metal_hotword_pipeline_matches_scalar_and_computes_only_on_metal() {
-        let provider = fixture_provider(16);
-        let phrases = vec![vec![3u32]];
-        let expected =
-            encode_hotword_context_embeddings(&provider, &phrases).expect("scalar embeddings");
+        .expect("CPU embeddings");
         let frames = 2;
         let encoder_out = (0..frames * HOTWORD_EMBED_DIM)
             .map(|index| (index as f32 * 0.01).sin())
@@ -1272,7 +1007,7 @@ mod tests {
             &expected,
             GgmlCpuGraphBackend::Cpu,
         )
-        .expect("scalar/CPU fusion");
+        .expect("CPU fusion");
         let telemetry = crate::ggml_runtime::GgmlExecutionTelemetryCollector::new();
         let guard = telemetry.install();
         let actual = encode_hotword_context_embeddings_ggml(
@@ -1299,7 +1034,7 @@ mod tests {
             .fold(0.0f32, f32::max);
         assert!(
             max_abs <= 5.0e-3,
-            "Metal/scalar hotword context max_abs={max_abs}"
+            "Metal/CPU hotword context max_abs={max_abs}"
         );
         let fused_max_abs = actual_fused
             .iter()
@@ -1328,7 +1063,13 @@ mod tests {
     fn context_embeddings_reject_out_of_vocab_token() {
         let provider = fixture_provider(4);
         let phrases = vec![vec![100u32]];
-        let error = encode_hotword_context_embeddings(&provider, &phrases).unwrap_err();
+        let error = encode_hotword_context_embeddings_ggml(
+            &provider,
+            &phrases,
+            4,
+            GgmlCpuGraphBackend::Cpu,
+        )
+        .unwrap_err();
         assert!(matches!(error, DolphinHotwordError::Shape { .. }));
     }
 
@@ -1336,7 +1077,13 @@ mod tests {
     fn context_embeddings_reject_empty_phrase() {
         let provider = fixture_provider(64);
         let phrases = vec![Vec::new()];
-        let error = encode_hotword_context_embeddings(&provider, &phrases).unwrap_err();
+        let error = encode_hotword_context_embeddings_ggml(
+            &provider,
+            &phrases,
+            64,
+            GgmlCpuGraphBackend::Cpu,
+        )
+        .unwrap_err();
         assert!(matches!(error, DolphinHotwordError::Shape { .. }));
     }
 
@@ -1347,8 +1094,13 @@ mod tests {
         let d = HOTWORD_EMBED_DIM;
         let encoder_out: Vec<f32> = (0..frames * d).map(|i| (i as f32 * 0.01).sin()).collect();
         let phrases = vec![vec![3u32, 4, 5]];
-        let context_emb =
-            encode_hotword_context_embeddings(&provider, &phrases).expect("embeddings");
+        let context_emb = encode_hotword_context_embeddings_ggml(
+            &provider,
+            &phrases,
+            64,
+            GgmlCpuGraphBackend::Cpu,
+        )
+        .expect("embeddings");
         let fused = apply_hotword_deep_biasing(
             &provider,
             &encoder_out,

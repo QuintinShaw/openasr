@@ -1,32 +1,14 @@
-//! mimo-asr dedicated executor: mel [`mel_frontend`] -> the P2.0 blood-lesson
-//! audio-tokenizer encoder [`audio_tokenizer_graph`] (skip@L3, conv1 stride 1
-//! / conv2 stride 2) -> [`rvq`] (first 8 codebooks, residual argmin) -> 8-way
-//! embedding sum + 6L input-local transformer + group downcast
-//! [`input_local_graph`] -> ChatML/`<|sosp|>`/`<|eosp|>` splice
-//! ([`decode_prompt`] + `crate::nn::causal_lm::build_qwen3_prompt_embeddings_with_audio_splice`)
-//! -> 36L Qwen2 [`llm_transformer`] prefill/decode, driven through the ONE
-//! shared greedy decode loop
-//! (`decode_policy_component_registry::run_builtin_seq2seq_decode_policy`) --
-//! never a hand-rolled argmax loop (the repo's
-//! `model-integration-shared-driver` invariant).
+//! MiMo ASR frontend, audio tokenizer/RVQ, input-local transformer, and decode policy.
 
-#![allow(dead_code)]
-
-mod cpu;
-use crate::models::native_execution_services::session::Stage;
-use cpu::Tokenizer;
 use std::sync::Arc;
 
 use thiserror::Error;
 
-use crate::NativeAsrError;
 use crate::NativeAsrSession;
 use crate::api::backend::Transcription;
 use crate::arch::MIMO_ASR_DECODE_POLICY_ID;
-use crate::device::execution_route::ExecutionProvider;
 use crate::ggml_runtime::{
-    GgmlCpuGraphBackend, GgmlDecodeOutputPlan, GgmlNativeGqaCapability, RequestBackendPreference,
-    ResolvedFamilyRuntimeInput,
+    GgmlCpuGraphConfig, GgufRuntimeSourcePreflight, ResolvedFamilyRuntimeInput,
 };
 use crate::models::decode_policy_component_registry::{
     BuiltinSeq2SeqDecodePolicyConfigInput, run_builtin_seq2seq_decode_policy,
@@ -38,19 +20,18 @@ use crate::models::ggml_asr_executor::{
 use crate::models::incremental_streaming_driver::{
     STREAMING_PARTIAL_TUNING_HEAVY_SNAPSHOT, build_seq2seq_streaming_session,
 };
-use crate::models::native_execution_services::session::{SessionCheckout, SessionPool};
-use crate::models::native_execution_services::session::{SessionError, SessionPoolLimits};
-use crate::models::native_execution_services::{ExecutionLaneKey, current_execution_lane_key};
-use crate::models::runtime_cache_coordinator::PackContentKey;
-use crate::models::runtime_memory::{checked_bytes, pool_quote, transaction_error};
+use crate::models::model_executor::{FileCpuTeam, ModelExecutor, ModelStages};
+use crate::models::native_execution_services::session::{
+    LoadedModel, SessionError, SessionPoolLimits,
+};
+use crate::models::prepared_runtime_cache::{
+    HostNeutralPreparedRuntime, PreparedRuntimeQuoteContext, SystemMemoryMaterialization,
+};
+use crate::models::runtime_memory::checked_bytes;
 use crate::models::runtime_preflight::build_runtime_tensor_reader_from_preflight;
 use crate::models::seq2seq_greedy_decode::{Seq2SeqGreedyDecodeError, Seq2SeqGreedyDecodeResult};
-use crate::models::system_memory_owner::{
-    SystemMemoryAllocationOutcome, SystemMemoryAllocationQuote, SystemMemoryOwner,
-};
-use crate::nn::causal_lm::{
-    Qwen3AsrKvCacheCapacity, Qwen3AsrKvCacheCapacityError, Qwen3AsrPromptTokenInput,
-};
+use crate::models::system_memory_owner::{SystemMemoryAllocationQuote, SystemMemoryOwnerError};
+use crate::nn::causal_lm::{LlmKvCacheCapacity, LlmKvCacheCapacityError, LlmPromptTokenInput};
 
 use super::audio_tokenizer_graph::{MimoAudiotokEncoderOutput, MimoAudiotokEncoderRuntime};
 use super::decode_prompt::build_mimo_asr_decode_prompt;
@@ -108,7 +89,7 @@ enum MimoAsrExecutorError {
     #[error("mimo-asr decoder-state capacity contract failed: {source}")]
     DecoderStateCapacity {
         #[source]
-        source: Qwen3AsrKvCacheCapacityError,
+        source: LlmKvCacheCapacityError,
     },
     #[error("mimo-asr backbone decoder failed: {reason}")]
     DecoderFailed { reason: String },
@@ -118,109 +99,70 @@ enum MimoAsrExecutorError {
     RuntimeOwnershipFailed { stage: &'static str, reason: String },
 }
 
-/// Everything mimo-asr materializes from a pack that does NOT depend on the
-/// per-request audio: all three graph runtimes (audio-tokenizer encoder,
-/// input-local transformer, 36L Qwen2 backbone decoder), their
-/// device-uploaded / arena-resident weights, plus the immutable derived data
-/// read once from the pack. CPU lanes retain scalar-oracle RVQ codebooks and
-/// speech-embedding tables; accelerated lanes keep the encoder graph on the
-/// selected backend, read its hidden rows once, and use the same host RVQ
-/// score oracle. Both retain the mel front-end plan, tokenizer, and the two
-/// metadata groups the per-request path still consults. Before this cache,
-/// mimo-asr was the only family that rebuilt this ENTIRE set on every
-/// `execute()` -- three `Runtime::new()` calls plus a full re-read of the pack's
-/// codebooks/tables -- purely to re-derive state that never changes between
-/// requests against the same pack. Mirrors `firered_llm`'s resident-decoder
-/// cache (`FireRedLlm DecoderRuntime` there is one stage; here the whole
-/// prepared pipeline is resident because all three mimo stages are equally
-/// per-request-invariant).
-struct MimoAsrPreparedRuntime {
+struct MimoModel {
+    tokenizer: MimoAsrTokenizer,
+    mel_plan: MimoMelFrontendPlan,
+}
+
+impl HostNeutralPreparedRuntime for LoadedModel<MimoModel> {
+    const RETAINS_SOURCE_MAPPING: bool = true;
+
+    fn system_memory_quote(
+        context: PreparedRuntimeQuoteContext<'_>,
+        id: &str,
+    ) -> Result<SystemMemoryAllocationQuote, SystemMemoryOwnerError> {
+        let capacity =
+            |reason: String| SystemMemoryOwnerError::capacity_failure("mimo-asr-model", reason);
+        let mel = parse_mimo_mel_metadata(context.metadata).map_err(|e| capacity(e.to_string()))?;
+        let bytes = checked_bytes(
+            [
+                Self::binding_bytes(context.metadata, context.tensor_index, id)
+                    .map_err(capacity)?,
+                MimoAsrTokenizer::quoted_retained_system_memory_bytes(context.metadata)
+                    .map_err(capacity)?,
+                MimoMelFrontendPlan::quoted_retained_system_memory_bytes(&mel).map_err(capacity)?,
+            ],
+            "mimo-asr immutable model",
+        )
+        .map_err(capacity)?;
+        SystemMemoryAllocationQuote::new(format!("mimo-asr-model:{id}"), bytes, bytes)
+    }
+}
+
+impl SystemMemoryMaterialization for LoadedModel<MimoModel> {
+    fn retained_system_memory_bytes(&self) -> Result<u64, String> {
+        checked_bytes(
+            [
+                Self::binding_bytes(
+                    self.preflight.metadata(),
+                    self.preflight.tensor_index(),
+                    self.preflight.runtime_source().content_id(),
+                )?,
+                self.tokenizer.retained_system_memory_bytes()?,
+                self.mel_plan.retained_system_memory_bytes()?,
+            ],
+            "mimo-asr immutable model",
+        )
+    }
+}
+
+struct MimoEncoder {
     encoder_runtime: MimoAudiotokEncoderRuntime,
     inlocal_runtime: MimoInputLocalRuntime,
-    decoder: MimoLlmDecoderRuntime,
-    tokenizer: Tokenizer,
-    /// CPU exact-oracle RVQ tables. Accelerated lanes retain their host copy
-    /// inside `encoder_runtime` for the same strict-first score oracle.
     codebooks: Option<MimoRvqCodebooks>,
-    /// CPU exact-oracle speech tables. Accelerated lanes gather their native
-    /// f16 tensors inside `inlocal_runtime` and retain no host f32 copy.
     speech_embedding_tables: Option<MimoSpeechEmbeddingTables>,
-    mel_plan: MimoMelFrontendPlan,
-    llm_metadata: MimoLlmMetadata,
     inlocal_metadata: MimoInlocalMetadata,
+    llm_metadata: MimoLlmMetadata,
 }
 
-/// Resident prepared-runtime actor pool keyed by content id and execution lane.
-/// Request-sized KV storage is allocated after checkout and released before the
-/// actor returns to this pool, so KV capacity is deliberately not part of the
-/// resident model identity. The
-/// pack half is a [`PackContentKey`] from the request's already-open source,
-/// so an in-place `.oasr` replacement at the same path resolves a different id
-/// and the next lookup rebuilds instead of reusing runtimes built from the old
-/// bytes. Entries are tagged with the idle-unload generation they were built
-/// service root can clear or target-evict every actor directly; each runtime is
-/// destroyed on the same owner thread that constructed its native contexts.
-type MimoAsrPreparedRuntimeCacheKey = (
-    PackContentKey,
-    ExecutionLaneKey,
-    GgmlNativeGqaCapability,
-    GgmlDecodeOutputPlan,
-);
-
-type MimoAsrPreparedRuntimePool =
-    SessionPool<MimoAsrPreparedRuntimeCacheKey, MimoAsrPreparedRuntime>;
-type MimoAsrPreparedRuntimeActor =
-    SessionCheckout<MimoAsrPreparedRuntimeCacheKey, MimoAsrPreparedRuntime>;
-
-const MIMO_ASR_RUNTIME_MAX_IDLE_ENTRIES: usize = 2;
-const MIMO_ASR_RUNTIME_MAX_INSTANCES_PER_KEY: usize = 2;
-
-#[derive(Clone)]
-pub(crate) struct MimoAsrGgmlExecutor {
-    prepared_runtimes: Arc<MimoAsrPreparedRuntimePool>,
-    cpu: Arc<cpu::CpuCache>,
+struct MimoStages {
+    runtime: ResolvedFamilyRuntimeInput,
+    llm: MimoLlmMetadata,
+    inlocal: MimoInlocalMetadata,
+    audiotok: MimoAudiotokMetadata,
 }
 
-impl std::fmt::Debug for MimoAsrGgmlExecutor {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("MimoAsrGgmlExecutor")
-            .finish_non_exhaustive()
-    }
-}
-
-impl Default for MimoAsrGgmlExecutor {
-    fn default() -> Self {
-        Self {
-            cpu: Arc::new(cpu::CpuCache::new(runtime_limits())),
-            prepared_runtimes: Arc::new(SessionPool::new(
-                "openasr-mimo-asr-runtime-owner",
-                runtime_limits(),
-            )),
-        }
-    }
-}
-
-fn runtime_limits() -> SessionPoolLimits {
-    SessionPoolLimits::new(
-        MIMO_ASR_RUNTIME_MAX_IDLE_ENTRIES,
-        crate::host::host_available_memory_bytes().unwrap_or(u64::MAX),
-        MIMO_ASR_RUNTIME_MAX_INSTANCES_PER_KEY,
-    )
-}
-
-fn build_tokenizer(
-    preflight: &crate::GgufRuntimeSourcePreflight,
-) -> Result<MimoAsrTokenizer, MimoAsrExecutorError> {
-    let special_tokens = parse_mimo_special_tokens(&preflight.metadata).map_err(contract_error)?;
-    MimoAsrTokenizer::from_gguf_metadata(&preflight.metadata, special_tokens).map_err(
-        |error: NativeAsrError| MimoAsrExecutorError::TokenizerBuildFailed {
-            reason: error.to_string(),
-        },
-    )
-}
-
-impl MimoAsrPreparedRuntime {
+impl MimoStages {
     fn metadata(
         preflight: &crate::GgufRuntimeSourcePreflight,
     ) -> Result<
@@ -240,150 +182,65 @@ impl MimoAsrPreparedRuntime {
             parse_mimo_mel_metadata(metadata).map_err(contract_error)?,
         ))
     }
+}
 
-    fn quoted_system_memory_bytes(
-        preflight: &crate::GgufRuntimeSourcePreflight,
-        backend: GgmlCpuGraphBackend,
-        shared_tokenizer: bool,
-    ) -> Result<(u64, u64), MimoAsrExecutorError> {
-        let (llm_metadata, inlocal_metadata, audiotok_metadata, mel_metadata) =
-            Self::metadata(preflight)?;
-        let reader = build_runtime_tensor_reader_from_preflight(preflight).map_err(|error| {
-            MimoAsrExecutorError::RuntimeOwnershipFailed {
-                stage: "prepared-runtime-quote",
-                reason: error.to_string(),
-            }
-        })?;
-        let speech_vocab_sizes = audiotok_metadata
-            .codebook_sizes
-            .iter()
-            .map(|size| {
-                size.checked_add(1)
-                    .ok_or_else(|| capacity_error("mimo speech vocabulary size overflowed"))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-
-        let tokenizer = if shared_tokenizer {
-            0
+impl ModelStages for MimoStages {
+    fn file_cpu_team(&self, request: &GgmlAsrExecutionViewRequest<'_>) -> FileCpuTeam {
+        if request.request_options.phrase_bias.is_some()
+            || crate::models::native_execution_services::selection_evidence_requested()
+        {
+            FileCpuTeam::Configured
         } else {
-            MimoAsrTokenizer::quoted_retained_system_memory_bytes(&preflight.metadata)
-                .map_err(capacity_error)?
-        };
-        let mel = MimoMelFrontendPlan::quoted_retained_system_memory_bytes(&mel_metadata)
-            .map_err(capacity_error)?;
-        let encoder = MimoAudiotokEncoderRuntime::quoted_retained_system_memory_bytes(
-            &audiotok_metadata,
-            backend,
-        )
-        .map_err(capacity_error)?;
-        let (codebook_peak, codebook_retained) =
-            MimoRvqCodebooks::quoted_construction_system_memory_bytes(&reader, &audiotok_metadata)
-                .map_err(capacity_error)?;
-        let speech_embedding_retained = if backend.is_gpu_class() {
-            0
-        } else {
-            MimoSpeechEmbeddingTables::quoted_retained_system_memory_bytes(
-                inlocal_metadata.d_model,
-                &speech_vocab_sizes,
-            )
-            .map_err(capacity_error)?
-        };
-        let inlocal =
-            MimoInputLocalRuntime::quoted_retained_system_memory_bytes(&inlocal_metadata, backend)
-                .map_err(capacity_error)?;
-        let (decoder_peak, decoder_retained) =
-            super::llm_transformer::quoted_mimo_llm_decoder_system_memory_bytes(
-                &reader,
-                &llm_metadata,
-                backend,
-            )
-            .map_err(capacity_error)?;
-
-        phase_aware_quote([
-            (tokenizer, tokenizer),
-            (mel, mel),
-            (encoder, encoder),
-            (codebook_peak, codebook_retained),
-            (speech_embedding_retained, speech_embedding_retained),
-            (inlocal, inlocal),
-            (decoder_peak, decoder_retained),
-        ])
+            FileCpuTeam::Default
+        }
     }
 
-    fn retained_system_memory_bytes(&self) -> Result<u64, MimoAsrExecutorError> {
-        checked_bytes(
-            [
-                self.encoder_runtime
-                    .retained_system_memory_bytes()
-                    .map_err(capacity_error)?,
-                self.inlocal_runtime
-                    .retained_system_memory_bytes()
-                    .map_err(capacity_error)?,
-                self.decoder
-                    .retained_system_memory_bytes()
-                    .map_err(capacity_error)?,
-                match &self.tokenizer {
-                    Tokenizer::Owned(tokenizer) => tokenizer
-                        .retained_system_memory_bytes()
-                        .map_err(capacity_error)?,
-                    Tokenizer::Shared(_) => 0,
-                },
-                self.codebooks
-                    .as_ref()
-                    .map(MimoRvqCodebooks::retained_system_memory_bytes)
-                    .transpose()
-                    .map_err(capacity_error)?
-                    .unwrap_or(0),
-                self.speech_embedding_tables
-                    .as_ref()
-                    .map(MimoSpeechEmbeddingTables::retained_system_memory_bytes)
-                    .transpose()
-                    .map_err(capacity_error)?
-                    .unwrap_or(0),
-                self.mel_plan
-                    .retained_system_memory_bytes()
-                    .map_err(capacity_error)?,
-            ],
-            "mimo prepared measured retained bytes",
-        )
-        .map_err(capacity_error)
-    }
+    type ModelData = MimoModel;
+    type Encoder = MimoEncoder;
+    type Decoder = MimoLlmDecoderRuntime;
+    type Error = MimoAsrExecutorError;
 
-    /// Materializes every per-request-invariant piece of the mimo-asr pipeline
-    /// from an already-resolved preflight: the three graph runtimes and their
-    /// resident weights, plus lane-appropriate RVQ/speech-table state, the mel
-    /// plan, tokenizer, and the two metadata groups the request path consults.
-    /// CPU materializes the scalar-oracle tables; accelerated lanes bind the
-    /// native GGUF tensors instead. This is the whole cost the resident cache
-    /// exists to pay exactly once per (pack, execution lane).
-    fn build(
-        preflight: &crate::GgufRuntimeSourcePreflight,
-        resolved_runtime: ResolvedFamilyRuntimeInput,
-        tokenizer: Tokenizer,
-    ) -> Result<Self, MimoAsrExecutorError> {
-        let backend = resolved_runtime.backend();
-        let (llm_metadata, inlocal_metadata, audiotok_metadata, mel_metadata) =
-            Self::metadata(preflight)?;
+    fn load_model(
+        preflight: &GgufRuntimeSourcePreflight,
+        _: crate::ggml_runtime::GgmlCpuGraphBackend,
+    ) -> Result<MimoModel, Self::Error> {
+        let mel = parse_mimo_mel_metadata(preflight.metadata()).map_err(contract_error)?;
         let reader =
             build_runtime_tensor_reader_from_preflight(preflight).map_err(encoder_error)?;
-
-        let mel_plan =
-            load_mimo_mel_frontend_plan_from_reader(&reader, &mel_metadata).map_err(|error| {
-                MimoAsrExecutorError::MelFrontendFailed {
-                    reason: error.to_string(),
-                }
+        let mel_plan = load_mimo_mel_frontend_plan_from_reader(&reader, &mel).map_err(|e| {
+            MimoAsrExecutorError::MelFrontendFailed {
+                reason: e.to_string(),
+            }
+        })?;
+        let special = parse_mimo_special_tokens(preflight.metadata()).map_err(contract_error)?;
+        let tokenizer = MimoAsrTokenizer::from_gguf_metadata(preflight.metadata(), special)
+            .map_err(|e| MimoAsrExecutorError::TokenizerBuildFailed {
+                reason: e.to_string(),
             })?;
+        Ok(MimoModel {
+            tokenizer,
+            mel_plan,
+        })
+    }
 
+    fn build_encoder(
+        &self,
+        model: &LoadedModel<Self::ModelData>,
+    ) -> Result<MimoEncoder, Self::Error> {
+        let preflight = &model.preflight;
+        let backend = self.runtime.backend();
+        let reader =
+            build_runtime_tensor_reader_from_preflight(preflight).map_err(encoder_error)?;
         let encoder_runtime = MimoAudiotokEncoderRuntime::new_from_preflight(
             preflight,
-            audiotok_metadata.clone(),
+            self.audiotok.clone(),
             backend,
         )
         .map_err(encoder_error)?;
 
         let accelerated = backend.is_gpu_class();
         let codebooks = (!accelerated)
-            .then(|| load_mimo_rvq_codebooks_from_reader(&reader, &audiotok_metadata))
+            .then(|| load_mimo_rvq_codebooks_from_reader(&reader, &self.audiotok))
             .transpose()
             .map_err(rvq_error)?;
 
@@ -394,7 +251,8 @@ impl MimoAsrPreparedRuntime {
         // a fourth metadata group solely for this (both are baked from the
         // exact same upstream `codebook_size`/`speech_vocab_size` config
         // fields, see GGUF_MANIFEST.md and P2.0 findings SS3 point 7).
-        let speech_vocab_sizes: Vec<u32> = audiotok_metadata
+        let speech_vocab_sizes: Vec<u32> = self
+            .audiotok
             .codebook_sizes
             .iter()
             .map(|size| {
@@ -407,11 +265,11 @@ impl MimoAsrPreparedRuntime {
         let speech_embedding_tables = if accelerated {
             None
         } else {
-            let zeroemb_idx: Vec<u32> = audiotok_metadata.codebook_sizes.clone();
+            let zeroemb_idx: Vec<u32> = self.audiotok.codebook_sizes.clone();
             Some(
                 load_speech_embedding_tables_from_reader(
                     &reader,
-                    inlocal_metadata.d_model,
+                    self.inlocal.d_model,
                     &speech_vocab_sizes,
                     &zeroemb_idx,
                 )
@@ -421,30 +279,127 @@ impl MimoAsrPreparedRuntime {
 
         let inlocal_runtime = MimoInputLocalRuntime::new_from_preflight(
             preflight,
-            inlocal_metadata,
+            self.inlocal,
             &speech_vocab_sizes,
             backend,
         )
         .map_err(input_local_error)?;
 
-        let decoder =
-            MimoLlmDecoderRuntime::new_from_preflight(preflight, llm_metadata, resolved_runtime)
-                .map_err(|error| MimoAsrExecutorError::DecoderFailed {
-                    reason: error.to_string(),
-                })?;
-
-        Ok(Self {
+        Ok(MimoEncoder {
             encoder_runtime,
             inlocal_runtime,
-            decoder,
-            tokenizer,
             codebooks,
             speech_embedding_tables,
-            mel_plan,
-            llm_metadata,
-            inlocal_metadata,
+            inlocal_metadata: self.inlocal,
+            llm_metadata: self.llm,
         })
     }
+
+    fn encoder_quote(
+        &self,
+        model: &LoadedModel<Self::ModelData>,
+    ) -> Result<SystemMemoryAllocationQuote, Self::Error> {
+        let proof = &model.preflight;
+        let backend = self.runtime.backend();
+        let reader =
+            build_runtime_tensor_reader_from_preflight(proof).map_err(capacity_error_display)?;
+        let encoder = MimoAudiotokEncoderRuntime::quoted_retained_system_memory_bytes(
+            &self.audiotok,
+            backend,
+        )
+        .map_err(capacity_error)?;
+        let codebooks =
+            MimoRvqCodebooks::quoted_construction_system_memory_bytes(&reader, &self.audiotok)
+                .map_err(capacity_error)?;
+        let tables = if backend.is_gpu_class() {
+            0
+        } else {
+            let sizes = self
+                .audiotok
+                .codebook_sizes
+                .iter()
+                .map(|n| {
+                    n.checked_add(1)
+                        .ok_or_else(|| capacity_error("speech vocabulary size overflowed"))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            MimoSpeechEmbeddingTables::quoted_retained_system_memory_bytes(
+                self.inlocal.d_model,
+                &sizes,
+            )
+            .map_err(capacity_error)?
+        };
+        let inlocal =
+            MimoInputLocalRuntime::quoted_retained_system_memory_bytes(&self.inlocal, backend)
+                .map_err(capacity_error)?;
+        let (peak, retained) = phase_aware_quote([
+            (encoder, encoder),
+            codebooks,
+            (tables, tables),
+            (inlocal, inlocal),
+        ])?;
+        SystemMemoryAllocationQuote::new("mimo-asr encoder", peak, retained)
+            .map_err(capacity_error_display)
+    }
+
+    fn encoder_bytes(state: &MimoEncoder) -> Result<u64, String> {
+        checked_bytes(
+            [
+                state.encoder_runtime.retained_system_memory_bytes()?,
+                state.inlocal_runtime.retained_system_memory_bytes()?,
+                state
+                    .codebooks
+                    .as_ref()
+                    .map(MimoRvqCodebooks::retained_system_memory_bytes)
+                    .transpose()?
+                    .unwrap_or(0),
+                state
+                    .speech_embedding_tables
+                    .as_ref()
+                    .map(MimoSpeechEmbeddingTables::retained_system_memory_bytes)
+                    .transpose()?
+                    .unwrap_or(0),
+            ],
+            "mimo-asr encoder",
+        )
+    }
+
+    fn build_decoder(
+        &self,
+        model: &LoadedModel<Self::ModelData>,
+    ) -> Result<MimoLlmDecoderRuntime, Self::Error> {
+        let proof = &model.preflight;
+        MimoLlmDecoderRuntime::new_from_preflight(proof, self.llm, self.runtime).map_err(|e| {
+            MimoAsrExecutorError::DecoderFailed {
+                reason: e.to_string(),
+            }
+        })
+    }
+
+    fn decoder_quote(
+        &self,
+        model: &LoadedModel<Self::ModelData>,
+    ) -> Result<SystemMemoryAllocationQuote, Self::Error> {
+        let proof = &model.preflight;
+        let reader =
+            build_runtime_tensor_reader_from_preflight(proof).map_err(capacity_error_display)?;
+        let (peak, retained) = super::llm_transformer::quoted_mimo_llm_decoder_system_memory_bytes(
+            &reader,
+            &self.llm,
+            self.runtime.backend(),
+        )
+        .map_err(capacity_error)?;
+        SystemMemoryAllocationQuote::new("mimo-asr decoder", peak, retained)
+            .map_err(capacity_error_display)
+    }
+
+    fn decoder_bytes(decoder: &MimoLlmDecoderRuntime) -> Result<u64, String> {
+        decoder.retained_system_memory_bytes()
+    }
+}
+
+fn capacity_error_display(error: impl ToString) -> MimoAsrExecutorError {
+    capacity_error(error.to_string())
 }
 
 fn contract_error(error: impl ToString) -> MimoAsrExecutorError {
@@ -501,193 +456,131 @@ fn phase_aware_quote<const N: usize>(
     Ok((peak, retained))
 }
 
-fn mimo_native_gqa_candidate(
-    backend: GgmlCpuGraphBackend,
-    preference: Option<&RequestBackendPreference>,
-    resolved: GgmlNativeGqaCapability,
-) -> GgmlNativeGqaCapability {
-    match backend {
-        GgmlCpuGraphBackend::Cpu | GgmlCpuGraphBackend::Metal => resolved,
-        GgmlCpuGraphBackend::Gpu => match preference {
-            Some(RequestBackendPreference::Exact(route))
-                if route.provider == ExecutionProvider::Vulkan =>
-            {
-                resolved
-            }
-            Some(RequestBackendPreference::CpuOnly)
-            | Some(RequestBackendPreference::Accelerated)
-            | Some(RequestBackendPreference::Exact(_))
-            | None => GgmlNativeGqaCapability::Unsupported,
-        },
+impl From<SessionError> for MimoAsrExecutorError {
+    fn from(error: SessionError) -> Self {
+        capacity_error(error.to_string())
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct MimoAsrGgmlExecutor(Arc<ModelExecutor<MimoStages>>);
+
+impl std::fmt::Debug for MimoAsrGgmlExecutor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MimoAsrGgmlExecutor")
+            .finish_non_exhaustive()
+    }
+}
+
+impl Default for MimoAsrGgmlExecutor {
+    fn default() -> Self {
+        let bytes = crate::host::host_available_memory_bytes().unwrap_or(u64::MAX);
+        Self(Arc::new(ModelExecutor::new(
+            "openasr-mimo-owner",
+            SessionPoolLimits::new(2, bytes, 2),
+        )))
     }
 }
 
 impl MimoAsrGgmlExecutor {
-    fn map_actor_error(error: SessionError) -> MimoAsrExecutorError {
-        capacity_error(error.to_string())
+    pub(crate) fn evict_prepared_runtime_content_id(&self, id: &str) {
+        self.0.evict(id);
     }
-
-    fn checkout_prepared_runtime(
-        &self,
-        preflight: &crate::GgufRuntimeSourcePreflight,
-        resolved_runtime: ResolvedFamilyRuntimeInput,
-    ) -> Result<MimoAsrPreparedRuntimeActor, MimoAsrExecutorError> {
-        let backend = resolved_runtime.backend();
-        let native_gqa = resolved_runtime.native_gqa_capability();
-        let key = (
-            PackContentKey::for_runtime_source(&preflight.runtime_source),
-            current_execution_lane_key(backend),
-            native_gqa,
-            resolved_runtime.output_plan(),
-        );
-        let quote_preflight = preflight.clone();
-        let build_preflight = preflight.clone();
-        let content_id = preflight.runtime_source.content_id().to_string();
-        self.prepared_runtimes.checkout_or_try_build_with(
-            key,
-            move || {
-                let bytes = MimoAsrPreparedRuntime::quoted_system_memory_bytes(
-                    &quote_preflight,
-                    backend,
-                    false,
-                )?;
-                pool_quote(format!("mimo-asr-runtime:{content_id}"), bytes).map_err(capacity_error)
-            },
-            move |quote| {
-                SystemMemoryOwner::try_allocate_transaction(quote, || {
-                    let runtime = MimoAsrPreparedRuntime::build(
-                        &build_preflight,
-                        resolved_runtime,
-                        Tokenizer::Owned(Box::new(build_tokenizer(&build_preflight)?)),
-                    )?;
-                    let retained = runtime.retained_system_memory_bytes()?;
-                    Ok(SystemMemoryAllocationOutcome::new(
-                        runtime, retained, retained,
-                    ))
-                })
-                .map_err(transaction_error(capacity_error))
-            },
-            Self::map_actor_error,
-        )
-    }
-
-    pub(crate) fn evict_prepared_runtime_content_id(&self, pack_content_id: &str) {
-        self.cpu.evict(pack_content_id);
-        self.prepared_runtimes
-            .evict_where(|key| key.0.pack_content_id == pack_content_id);
-    }
-
     fn clear_runtime_actors(&self) {
-        self.cpu.clear();
-        self.prepared_runtimes.clear();
+        self.0.clear();
     }
 
     fn execute_inner(
         &self,
-        request: &GgmlAsrExecutionViewRequest,
+        request: &GgmlAsrExecutionViewRequest<'_>,
     ) -> Result<GgmlAsrExecutionResult, MimoAsrExecutorError> {
-        let expected_adapter = crate::arch::MIMO_ASR_GGML_ADAPTER_ID;
-        if request.selected_family.adapter_id != expected_adapter {
+        let expected = crate::arch::MIMO_ASR_GGML_ADAPTER_ID;
+        let found = request.selected_family.adapter_id;
+        if found != expected {
             return Err(MimoAsrExecutorError::AdapterMismatch {
-                expected: expected_adapter,
-                found: request.selected_family.adapter_id.to_string(),
+                expected,
+                found: found.into(),
             });
         }
-        let preflight = request.runtime_source_preflight();
-
+        let (llm, inlocal, audiotok, mel) =
+            MimoStages::metadata(request.runtime_source_preflight())?;
+        let runtime = request.resolved_runtime;
+        let backend = runtime.backend();
+        let stages = MimoStages {
+            runtime,
+            llm,
+            inlocal,
+            audiotok,
+        };
+        let configs = [
+            crate::models::graph_runtime_config::apply_request_execution_placement(
+                GgmlCpuGraphConfig::runtime_default_for_resolved_backend(backend),
+            ),
+            crate::nn::causal_lm::qwen_decoder_graph_config(backend),
+        ];
         let samples = &request.prepared_audio.samples_f32;
-        let audio_duration_seconds =
-            samples.len() as f32 / request.prepared_audio.sample_rate_hz.max(1) as f32;
-        if audio_duration_seconds > MIMO_ASR_MAX_INPUT_SECONDS {
+        let rate = request.prepared_audio.sample_rate_hz;
+        let seconds = samples.len() as f32 / rate.max(1) as f32;
+        if seconds > MIMO_ASR_MAX_INPUT_SECONDS {
             return Err(MimoAsrExecutorError::AudioTooLong {
-                seconds: audio_duration_seconds,
+                seconds,
                 limit: MIMO_ASR_MAX_INPUT_SECONDS,
             });
         }
-
-        let kv_capacity = Qwen3AsrKvCacheCapacity::from_decoder_state(
+        let capacity = LlmKvCacheCapacity::from_decoder_state(
             &request.decoder_state,
             super::capacity::MIMO_ASR_SELF_KV_STATE_ID,
         )
         .map_err(|source| MimoAsrExecutorError::DecoderStateCapacity { source })?;
-        let samples = samples.to_vec();
-        let input_rate = request.prepared_audio.sample_rate_hz;
-        let control = Arc::clone(&request.execution_context.control);
-        let decode_work_progress = request
-            .execution_context
-            .decode_work_progress_observer()
-            .cloned();
-        let unstable_decode_text = request
-            .execution_context
-            .unstable_decode_text_observer()
-            .cloned();
-        let encode =
-            move |runtime: &mut MimoAsrPreparedRuntime| Self::encode(runtime, samples, input_rate);
-        let decode = move |runtime: &mut MimoAsrPreparedRuntime, encoded| {
-            let result = Self::decode(
-                runtime,
-                encoded,
-                kv_capacity,
-                control,
-                decode_work_progress,
-                unstable_decode_text,
-            );
-            runtime.decoder.release_session_scoped_buffers();
-            result
-        };
-        let result = if let Some(session) = self.cpu.checkout(request)? {
-            let encoded = session
-                .run(Stage::Encoder, encode)
-                .map_err(Self::map_actor_error)??;
-            session
-                .run(Stage::Decoder, move |runtime| decode(runtime, encoded))
-                .map_err(Self::map_actor_error)??
-        } else {
-            let actor = self.checkout_prepared_runtime(preflight, request.resolved_runtime)?;
-            actor
-                .call_mut(move |runtime| {
-                    let encoded = encode(runtime)?;
-                    decode(runtime, encoded)
+        let context = Arc::clone(&request.execution_context);
+        let result = self.0.execute(
+            request,
+            stages,
+            configs,
+            false,
+            || {
+                resample_mono(samples, rate, mel.sample_rate_hz as u32).ok_or_else(|| {
+                    MimoAsrExecutorError::MelFrontendFailed {
+                        reason: format!("failed to resample {rate}Hz -> {}Hz", mel.sample_rate_hz),
+                    }
                 })
-                .map_err(Self::map_actor_error)??
-        };
-        let text = strip_mimo_language_tags(&result.text);
-        let transcription =
-            Transcription::single_segment(text, audio_duration_seconds.max(0.0), Vec::new(), None);
+            },
+            Self::encode,
+            move |decoder, model, encoded| {
+                let result = Self::decode(
+                    decoder,
+                    &model.tokenizer,
+                    llm,
+                    encoded,
+                    capacity,
+                    Arc::clone(&context.control),
+                    context.decode_work_progress_observer().cloned(),
+                    context.unstable_decode_text_observer().cloned(),
+                );
+                decoder.release_session_scoped_buffers();
+                result
+            },
+        )?;
+        let transcription = Transcription::single_segment(
+            strip_mimo_language_tags(&result.text),
+            seconds,
+            Vec::new(),
+            None,
+        );
         Ok(GgmlAsrExecutionResult {
             transcription,
             carry_context: None,
-            // No intra-decode timestamps -- the single segment spans the whole
-            // buffer -- so the cut point has no honest second to name. See
-            // `DecodeTruncation::transcript_covers_up_to_seconds`.
             decode_truncation: result.stop_reason.into_decode_truncation(None),
         })
     }
 
-    /// The per-request path: everything that depends on the audio input, run
-    /// against an already-built resident [`MimoAsrPreparedRuntime`]. Nothing
-    /// here reads the pack or constructs a graph runtime -- it only feeds this
-    /// utterance's samples through the resident encoder / input-local / decoder
-    /// graphs and returns the greedy decode result. Fields are borrowed
-    /// disjointly (`&mut` encoder, then `&mut` input-local, then `&mut` decoder
-    /// alongside `&` tokenizer) so the resident runtime is reused in place.
     fn encode(
-        prepared: &mut MimoAsrPreparedRuntime,
-        samples: Vec<f32>,
-        input_rate: u32,
+        prepared: &mut MimoEncoder,
+        model: &MimoModel,
+        resampled: Vec<f32>,
     ) -> Result<(Vec<f32>, usize), MimoAsrExecutorError> {
-        // The OpenASR pipeline delivers 16kHz mono to every executor, but
-        // MiMo's audio tokenizer (and its baked mel filterbank/window) is
-        // trained at 24kHz -- resample up before the mel front-end, matching
-        // the reference `preprocess_input`'s own resample-to-tokenizer-rate.
-        let target_rate = prepared.mel_plan.sample_rate_hz as u32;
-        let resampled = resample_mono(&samples, input_rate, target_rate).ok_or(
-            MimoAsrExecutorError::MelFrontendFailed {
-                reason: format!("failed to resample {input_rate}Hz -> {target_rate}Hz"),
-            },
-        )?;
         let mel_features =
-            mimo_mel_features_from_samples(&resampled, &prepared.mel_plan).map_err(|error| {
+            mimo_mel_features_from_samples(&resampled, &model.mel_plan).map_err(|error| {
                 MimoAsrExecutorError::MelFrontendFailed {
                     reason: error.to_string(),
                 }
@@ -763,23 +656,15 @@ impl MimoAsrGgmlExecutor {
     }
 
     fn decode(
-        prepared: &mut MimoAsrPreparedRuntime,
+        decoder: &mut MimoLlmDecoderRuntime,
+        tokenizer: &MimoAsrTokenizer,
+        llm_metadata: MimoLlmMetadata,
         (speech_rows, audio_group_count): (Vec<f32>, usize),
-        kv_capacity: Qwen3AsrKvCacheCapacity,
+        kv_capacity: LlmKvCacheCapacity,
         control: Arc<crate::api::backend::TranscriptionControl>,
         decode_work_progress: Option<crate::api::backend::WorkProgressObserver>,
         unstable_decode_text: Option<crate::api::backend::UnstableDecodeTextObserver>,
     ) -> Result<Seq2SeqGreedyDecodeResult, MimoAsrExecutorError> {
-        // Disjoint field borrows: `&mut decoder` for the decode graph and
-        // `&tokenizer` for prompt/text decoding are distinct fields of the
-        // same resident runtime, so both are live at once without conflict.
-        let tokenizer = match &prepared.tokenizer {
-            Tokenizer::Owned(local) => local.as_ref(),
-            Tokenizer::Shared(model) => &model.tokenizer,
-        };
-        let llm_metadata = prepared.llm_metadata;
-        let decoder = &mut prepared.decoder;
-
         let decode_prompt =
             build_mimo_asr_decode_prompt(tokenizer, audio_group_count).map_err(|error| {
                 MimoAsrExecutorError::DecodePromptFailed {
@@ -793,12 +678,6 @@ impl MimoAsrGgmlExecutor {
             .ok_or_else(|| MimoAsrExecutorError::PromptEmbeddingFailed {
                 reason: "audio pad position overflowed".to_string(),
             })?;
-        let prompt_input = Qwen3AsrPromptTokenInput {
-            token_ids: decode_prompt.token_ids.clone(),
-            audio_rows: speech_rows,
-            audio_positions: (decode_prompt.audio_pad_start_index..audio_pad_end).collect(),
-        };
-
         let measured_positions =
             crate::capacity::topology::causal_prefix_positions_with_context_cap(
                 super::capacity::MIMO_ASR_SELF_KV_STATE_ID,
@@ -812,15 +691,23 @@ impl MimoAsrGgmlExecutor {
         let kv_capacity = kv_capacity
             .validate_measured_logical_positions(measured_positions)
             .map_err(|source| MimoAsrExecutorError::DecoderStateCapacity { source })?;
-        let mut step_executor = decoder
-            .greedy_steps(prompt_input, kv_capacity, Arc::clone(&control))
-            .map_err(|reason| MimoAsrExecutorError::DecoderFailed { reason })?;
         let config = BuiltinSeq2SeqDecodePolicyConfigInput {
             initial_prompt_tokens: decode_prompt.token_ids.clone(),
             eot_token_id: tokenizer.special.im_end_id,
             vocab_size: llm_metadata.vocab_size,
             max_generated_tokens: MIMO_ASR_MAX_GENERATED_TOKENS,
         };
+        let prompt_input = LlmPromptTokenInput {
+            token_ids: decode_prompt.token_ids,
+            audio_rows: speech_rows,
+            audio_positions: (decode_prompt.audio_pad_start_index..audio_pad_end).collect(),
+        };
+
+        let mut step_executor = decoder
+            .serial_session(prompt_input, kv_capacity, &control)
+            .map_err(|error| MimoAsrExecutorError::DecoderFailed {
+                reason: error.to_string(),
+            })?;
         run_builtin_seq2seq_decode_policy(
             MIMO_ASR_DECODE_POLICY_ID,
             &config,
@@ -872,10 +759,6 @@ impl GgmlAsrViewExecutor for MimoAsrGgmlExecutor {
 
     fn executor_id(&self) -> &'static str {
         MIMO_ASR_EXECUTOR_ID
-    }
-
-    fn supports_phrase_bias(&self) -> bool {
-        false
     }
 
     fn decoder_state_contract(
@@ -931,79 +814,9 @@ impl GgmlAsrStreamingExecutor for MimoAsrGgmlExecutor {
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
-
-    use crate::models::ggml_asr_executor::GgmlAsrBackendPreference;
-
     use super::*;
-
-    fn exactly_addressable_preference(provider: ExecutionProvider) -> RequestBackendPreference {
-        RequestBackendPreference::Exact(crate::device::execution_route::ResolvedExecutionRoute {
-            provider,
-            stable_id: format!("{}0", provider.as_str()),
-            registry_ordinal: 0,
-            kind: crate::device::execution_route::RouteDeviceKind::Accelerated,
-            addressability:
-                crate::device::execution_route::DeviceAddressability::ExactlyAddressable {
-                    physical_key: crate::device::execution_route::PhysicalResourceKey::new(
-                        "0000:01:00.0",
-                    )
-                    .expect("physical key"),
-                },
-        })
-    }
-
-    #[test]
-    fn native_gqa_candidate_is_vulkan_only_on_discrete_gpu() {
-        let validated = GgmlNativeGqaCapability::Validated;
-        for (provider, expected) in [
-            (
-                ExecutionProvider::Cuda,
-                GgmlNativeGqaCapability::Unsupported,
-            ),
-            (ExecutionProvider::Vulkan, validated),
-            (ExecutionProvider::Hip, GgmlNativeGqaCapability::Unsupported),
-            (
-                ExecutionProvider::Unknown,
-                GgmlNativeGqaCapability::Unsupported,
-            ),
-        ] {
-            let preference = exactly_addressable_preference(provider);
-            assert_eq!(
-                mimo_native_gqa_candidate(GgmlCpuGraphBackend::Gpu, Some(&preference), validated,),
-                expected,
-            );
-        }
-        assert_eq!(
-            mimo_native_gqa_candidate(GgmlCpuGraphBackend::Cpu, None, validated),
-            validated,
-        );
-        assert_eq!(
-            mimo_native_gqa_candidate(GgmlCpuGraphBackend::Metal, None, validated),
-            validated,
-        );
-    }
-
-    #[test]
-    fn output_plan_partitions_unified_runtime_cache_identity() {
-        let content = PackContentKey::new("sha256:mimo-asr-output-plan-fixture");
-        let lane = current_execution_lane_key(GgmlCpuGraphBackend::Cpu);
-        let native_gqa = GgmlNativeGqaCapability::Validated;
-        let full_logits: MimoAsrPreparedRuntimeCacheKey = (
-            content.clone(),
-            lane.clone(),
-            native_gqa,
-            GgmlDecodeOutputPlan::FullLogits,
-        );
-        let compact: MimoAsrPreparedRuntimeCacheKey = (
-            content,
-            lane,
-            native_gqa,
-            GgmlDecodeOutputPlan::NativeFirstMaxToken,
-        );
-        assert_ne!(full_logits, compact);
-    }
-
+    use crate::models::ggml_asr_executor::GgmlAsrBackendPreference;
+    use std::path::PathBuf;
     #[test]
     fn strip_mimo_language_tags_matches_reference_asr_sft_postprocess() {
         // Leading auto-tag (the common single-utterance case) is removed and
@@ -1168,6 +981,8 @@ mod tests {
     #[test]
     #[ignore = "host-local: needs OPENASR_MIMO_ASR_PACK and Metal"]
     fn metal_rvq_host_oracle_matches_scalar_oracle_on_same_metal_hidden_rows() {
+        use crate::ggml_runtime::GgmlCpuGraphBackend;
+
         let Some(pack_path) = dev_pack_path() else {
             return;
         };
@@ -1308,43 +1123,6 @@ mod tests {
                     }),
             "explicit Metal MiMo route observed non-Metal compute: {:?}",
             observed.observed_compute_nodes_by_backend
-        );
-    }
-
-    /// Resident prepared-runtime pool regression: `execute()` twice in a row
-    /// against the same pack content and execution lane must reuse the
-    /// executor-owned actor on the second call and still produce a
-    /// transcript byte-identical to the first call (a cold cache-miss build) and
-    /// to the dedicated single-call golden above -- the resident encoder /
-    /// input-local / decoder carry no per-request state across calls that could
-    /// leak into a later transcript. This is the mimo mirror of firered-llm's
-    /// `resident_decoder_cache_reuse_across_consecutive_calls_stays_byte_identical`.
-    /// Run with `OPENASR_GGML_BACKEND=cpu` for the deterministic reference decode.
-    #[test]
-    #[ignore = "requires the private ~9.6GB dev-only mimo-v2.5-asr-q8_0.oasr pack; \
-                OPENASR_GGML_BACKEND=cpu recommended (see the single-call goldens)"]
-    fn resident_prepared_runtime_reuse_across_consecutive_calls_stays_byte_identical() {
-        let Some(pack_path) = dev_pack_path() else {
-            return;
-        };
-        let backend = crate::NativeBackend::for_pack_test();
-        let transcribe = || {
-            backend.transcribe_pack_fixture(
-                pack_path.clone(),
-                crate::arch::MIMO_ASR_GGML_ARCHITECTURE_ID,
-                jfk_wav_path(),
-                GgmlAsrBackendPreference::CpuOnly,
-            )
-        };
-        let (first_text, _, _) = transcribe();
-        let first = backend.execution_services().runtime_receipts().snapshot();
-        let (second_text, _, _) = transcribe();
-        backend.assert_fixture_actor_reused("openasr-mimo-asr-runtime-owner", &first);
-        assert_eq!(first_text, GOLDEN_JFK_TEXT);
-        assert_eq!(
-            second_text, GOLDEN_JFK_TEXT,
-            "second execute() (a resident prepared-runtime cache hit) must match the first \
-             (cache-miss/build) call byte-for-byte"
         );
     }
 }

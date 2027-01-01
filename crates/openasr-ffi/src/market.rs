@@ -39,12 +39,11 @@ use std::ptr;
 use std::sync::Arc;
 
 use openasr_core::{
-    CatalogPullRequest, DownloadSourcePref, InstalledPack, LicenseClass, ModelCatalog,
-    ModelInstallLicenseDecision, NativeExecutionServices, PullError, PullModelPackRequest,
-    PullProgress, ResolvedCatalogPull,
+    CatalogPullRequest, DownloadSourcePref, InstalledPack, ModelCatalog, NativeExecutionServices,
+    PullError, PullModelPackRequest, PullProgress, ResolvedCatalogPull,
     install_catalog_model_pack_from_path_with_execution_services, list_installed_packs,
-    load_model_catalog, model_install_license_decision, resolve_catalog_model_pack_from_path,
-    resolve_catalog_pull_with_profile, resolve_chain,
+    load_model_catalog, resolve_catalog_model_pack_from_path, resolve_catalog_pull_with_profile,
+    resolve_chain,
 };
 
 use crate::{
@@ -537,25 +536,7 @@ unsafe fn install_local_pack_impl(
 }
 
 fn model_install_license_refusal(resolved: &ResolvedCatalogPull, accepted: bool) -> Option<String> {
-    match model_install_license_decision(&resolved.license_class, accepted) {
-        ModelInstallLicenseDecision::Allowed => None,
-        ModelInstallLicenseDecision::Unsupported => Some(format!(
-            "model '{}' has an unsupported license class and cannot be installed by this OpenASR version",
-            resolved.model_id
-        )),
-        ModelInstallLicenseDecision::ExplicitAcceptanceRequired
-            if resolved.license_class == LicenseClass::Noncommercial =>
-        {
-            Some(format!(
-                "model '{}' is licensed for non-commercial use only ({}; review {}); call again with accept_license=true",
-                resolved.model_id, resolved.license, resolved.license_url
-            ))
-        }
-        ModelInstallLicenseDecision::ExplicitAcceptanceRequired => Some(format!(
-            "model '{}' requires accepting a vendor license (review {}); call again with accept_license=true",
-            resolved.model_id, resolved.license_url
-        )),
-    }
+    openasr_core::model_install_license_refusal(resolved, accepted, None)
 }
 
 /// Lists the installed model packs under `home_dir`, writing a
@@ -845,6 +826,7 @@ unsafe fn opt_c_str(ptr: *const c_char, name: &str) -> Result<Option<String>, Op
 #[cfg(test)]
 mod tests {
     use super::*;
+    use openasr_core::LicenseClass;
     use std::ffi::CStr;
     use std::ffi::CString as StdCString;
     use std::path::PathBuf;

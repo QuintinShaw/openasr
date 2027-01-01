@@ -2,142 +2,6 @@
   "schema": "openasr.model-family-inventory.v1",
   "families": [
     {
-      "catalog_family_id": "canary",
-      "model_family": "canary",
-      "model_architecture": "canary",
-      "runtime_architecture_aliases": [
-        "canary"
-      ],
-      "adapter_id": "ggml-family-canary-runtime-v1",
-      "module_slug": "canary",
-      "language": {
-        "policy": "selects-via-prompt",
-        "default_language": "en",
-        "reject_reason": null,
-        "languages": [
-          "de",
-          "en",
-          "es",
-          "fr"
-        ],
-        "dialect_mode": "not-advertised",
-        "selectable_dialect_codes": []
-      },
-      "pack": {
-        "audio_frontend_id": "canary.log-mel128.16khz.mono.v0",
-        "decode_policy_id": "canary.greedy.seq2seq.v0",
-        "runtime_tensor_contract_id": "canary.runtime-tensors.v0",
-        "tokenizer_id": "canary.aggregate-spm.v0",
-        "hparam_schema": [
-          "canary.encoder.n_layers",
-          "canary.encoder.d_model",
-          "canary.encoder.n_heads",
-          "canary.encoder.ffn_dim",
-          "canary.encoder.conv_channels",
-          "canary.encoder.conv_kernel_size",
-          "canary.decoder.n_layers",
-          "canary.decoder.d_model",
-          "canary.decoder.n_heads",
-          "canary.decoder.ffn_dim",
-          "canary.vocab_size",
-          "canary.bos_token_id",
-          "canary.pad_token_id",
-          "canary.eos_token_id",
-          "canary.unk_token_id",
-          "canary.max_source_positions",
-          "canary.max_target_positions",
-          "canary.max_generated_tokens"
-        ],
-        "importer": {
-          "kind": "core-convert",
-          "symbol": "convert_local_canary_source_to_runtime_pack",
-          "relative_path": null
-        }
-      },
-      "execution": {
-        "executor_component_id": "canary.ggml-executor.v0",
-        "executor": "dedicated-runtime-executor-v1",
-        "execution_capabilities": {
-          "cpu": true,
-          "providers": [
-            {
-              "provider": "cuda",
-              "full_device": true,
-              "hybrid": false,
-              "decode_reuse_policy": {
-                "graph_mode": "reusable_graph",
-                "capability_evidence_revision": 2
-              }
-            },
-            {
-              "provider": "hip",
-              "full_device": true,
-              "hybrid": false,
-              "decode_reuse_policy": {
-                "graph_mode": "reusable_graph",
-                "capability_evidence_revision": 2
-              }
-            },
-            {
-              "provider": "metal",
-              "full_device": true,
-              "hybrid": false,
-              "decode_reuse_policy": {
-                "graph_mode": "reusable_graph",
-                "capability_evidence_revision": 4
-              }
-            },
-            {
-              "provider": "vulkan",
-              "full_device": true,
-              "hybrid": false,
-              "decode_reuse_policy": {
-                "graph_mode": "reusable_graph",
-                "capability_evidence_revision": 2
-              }
-            }
-          ]
-        },
-        "streaming_partial_granularity": "revisable-snapshot",
-        "speaker_segmentation": "external",
-        "word_timestamp_source": "forced_aligner",
-        "emits_punctuation": true,
-        "supports_phrase_bias": false,
-        "phrase_bias_strategy": "unsupported",
-        "phrase_bias_required_tensor": null,
-        "supports_translation_task": false,
-        "supports_source_language_hint": true,
-        "adapter_binding": "unsupported",
-        "prepared_runtime": "family-owned",
-        "word_timestamp_strategy": "decode-invariant",
-        "invocation_span": {
-          "policy": "bounded",
-          "max_seconds": 40.0
-        }
-      },
-      "topology": {
-        "decode_driver": "shared-seq2seq-greedy",
-        "decode_driver_reason": null,
-        "block_stack": "shared",
-        "block_stack_reason": null,
-        "decoder_state": "encoder-decoder-self-and-cross-attention-kv"
-      },
-      "optimization": {
-        "prefer_cpu_decoder_for_multichunk_metal": false,
-        "auto_gpu_policy": "all-backends",
-        "encoder_attention_span": "global-quadratic",
-        "encoder_attention_max_safe_chunk_seconds": 30.0
-      },
-      "quantization": {
-        "tensor_classification": "semantic-roles-v1",
-        "quantized_axis": "first"
-      },
-      "conformance": {
-        "profile_id": "canary",
-        "reference_dumper_source": null
-      }
-    },
-    {
       "catalog_family_id": "cohere",
       "model_family": "cohere-transcribe",
       "model_architecture": "cohere-transcribe-conformer-transformer",
@@ -254,8 +118,7 @@
         "phrase_bias_required_tensor": null,
         "supports_translation_task": false,
         "supports_source_language_hint": true,
-        "adapter_binding": "unsupported",
-        "prepared_runtime": "shared-cohere-transcribe-v1",
+        "prepared_runtime": "family-owned",
         "word_timestamp_strategy": "decode-invariant",
         "invocation_span": {
           "policy": "elastic",
@@ -408,7 +271,6 @@
         "phrase_bias_required_tensor": null,
         "supports_translation_task": false,
         "supports_source_language_hint": true,
-        "adapter_binding": "unsupported",
         "prepared_runtime": "family-owned",
         "word_timestamp_strategy": "decode-invariant",
         "invocation_span": {
@@ -556,7 +418,6 @@
         "phrase_bias_required_tensor": "context_module.context_extractor.word_embedding.weight",
         "supports_translation_task": false,
         "supports_source_language_hint": false,
-        "adapter_binding": "unsupported",
         "prepared_runtime": "family-owned",
         "word_timestamp_strategy": "decode-invariant",
         "invocation_span": {
@@ -695,7 +556,6 @@
         "phrase_bias_required_tensor": null,
         "supports_translation_task": false,
         "supports_source_language_hint": false,
-        "adapter_binding": "unsupported",
         "prepared_runtime": "family-owned",
         "word_timestamp_strategy": "decode-invariant",
         "invocation_span": {
@@ -836,7 +696,6 @@
         "phrase_bias_required_tensor": null,
         "supports_translation_task": false,
         "supports_source_language_hint": false,
-        "adapter_binding": "unsupported",
         "prepared_runtime": "family-owned",
         "word_timestamp_strategy": "decode-invariant",
         "invocation_span": {
@@ -976,7 +835,6 @@
         "phrase_bias_required_tensor": null,
         "supports_translation_task": false,
         "supports_source_language_hint": false,
-        "adapter_binding": "unsupported",
         "prepared_runtime": "family-owned",
         "word_timestamp_strategy": "decode-invariant",
         "invocation_span": {
@@ -1129,7 +987,6 @@
         "phrase_bias_required_tensor": null,
         "supports_translation_task": false,
         "supports_source_language_hint": false,
-        "adapter_binding": "unsupported",
         "prepared_runtime": "family-owned",
         "word_timestamp_strategy": "decode-invariant",
         "invocation_span": {
@@ -1293,7 +1150,6 @@
         "phrase_bias_required_tensor": null,
         "supports_translation_task": false,
         "supports_source_language_hint": false,
-        "adapter_binding": "unsupported",
         "prepared_runtime": "family-owned",
         "word_timestamp_strategy": "decode-invariant",
         "invocation_span": {
@@ -1423,7 +1279,6 @@
         "phrase_bias_required_tensor": null,
         "supports_translation_task": false,
         "supports_source_language_hint": false,
-        "adapter_binding": "moonshine-lora-v1",
         "prepared_runtime": "family-owned",
         "word_timestamp_strategy": "decode-invariant",
         "invocation_span": {
@@ -1571,7 +1426,6 @@
         "phrase_bias_required_tensor": null,
         "supports_translation_task": false,
         "supports_source_language_hint": false,
-        "adapter_binding": "unsupported",
         "prepared_runtime": "family-owned",
         "word_timestamp_strategy": "decode-invariant",
         "invocation_span": {
@@ -1731,7 +1585,6 @@
         "phrase_bias_required_tensor": null,
         "supports_translation_task": false,
         "supports_source_language_hint": true,
-        "adapter_binding": "unsupported",
         "prepared_runtime": "family-owned",
         "word_timestamp_strategy": "decode-invariant",
         "invocation_span": {
@@ -1758,133 +1611,6 @@
       },
       "conformance": {
         "profile_id": "nemotron-streaming",
-        "reference_dumper_source": null
-      }
-    },
-    {
-      "catalog_family_id": "parakeet",
-      "model_family": "parakeet-ctc",
-      "model_architecture": "parakeet-fastconformer-ctc",
-      "runtime_architecture_aliases": [
-        "parakeet-ctc",
-        "parakeet"
-      ],
-      "adapter_id": "ggml-family-parakeet-ctc-runtime-v1",
-      "module_slug": "parakeet_ctc",
-      "language": {
-        "policy": "fixed-monolingual",
-        "default_language": "en",
-        "reject_reason": null,
-        "languages": [
-          "en"
-        ],
-        "dialect_mode": "not-advertised",
-        "selectable_dialect_codes": []
-      },
-      "pack": {
-        "audio_frontend_id": "parakeet-ctc.logmel80.16khz.mono.v0",
-        "decode_policy_id": "parakeet-ctc.greedy.ctc.v0",
-        "runtime_tensor_contract_id": "parakeet-ctc.runtime-tensors.v0",
-        "tokenizer_id": "parakeet-ctc.spm-bpe.v0",
-        "hparam_schema": [
-          "parakeet.n_layers",
-          "parakeet.hidden_size",
-          "parakeet.n_heads",
-          "parakeet.head_dim",
-          "parakeet.ffn_dim",
-          "parakeet.conv_kernel",
-          "parakeet.n_mels",
-          "parakeet.subsampling_factor",
-          "parakeet.subsampling_channels",
-          "parakeet.vocab_size",
-          "ctc.blank_token_id"
-        ],
-        "importer": {
-          "kind": "core-convert",
-          "symbol": "convert_local_parakeet_ctc_source_to_runtime_pack",
-          "relative_path": null
-        }
-      },
-      "execution": {
-        "executor_component_id": "parakeet-ctc.ggml-executor.v0",
-        "executor": "dedicated-runtime-executor-v1",
-        "execution_capabilities": {
-          "cpu": true,
-          "providers": [
-            {
-              "provider": "cuda",
-              "full_device": true,
-              "hybrid": false,
-              "decode_reuse_policy": {
-                "graph_mode": "reusable_graph",
-                "capability_evidence_revision": 2
-              }
-            },
-            {
-              "provider": "hip",
-              "full_device": true,
-              "hybrid": false,
-              "decode_reuse_policy": {
-                "graph_mode": "reusable_graph",
-                "capability_evidence_revision": 2
-              }
-            },
-            {
-              "provider": "metal",
-              "full_device": true,
-              "hybrid": false,
-              "decode_reuse_policy": {
-                "graph_mode": "reusable_graph",
-                "capability_evidence_revision": 4
-              }
-            },
-            {
-              "provider": "vulkan",
-              "full_device": true,
-              "hybrid": false,
-              "decode_reuse_policy": {
-                "graph_mode": "reusable_graph",
-                "capability_evidence_revision": 2
-              }
-            }
-          ]
-        },
-        "streaming_partial_granularity": "revisable-snapshot",
-        "speaker_segmentation": "external",
-        "word_timestamp_source": "native",
-        "emits_punctuation": null,
-        "supports_phrase_bias": true,
-        "phrase_bias_strategy": "always",
-        "phrase_bias_required_tensor": null,
-        "supports_translation_task": false,
-        "supports_source_language_hint": false,
-        "adapter_binding": "unsupported",
-        "prepared_runtime": "family-owned",
-        "word_timestamp_strategy": "decode-invariant",
-        "invocation_span": {
-          "policy": "elastic",
-          "max_seconds": null
-        }
-      },
-      "topology": {
-        "decode_driver": "shared-ctc-greedy",
-        "decode_driver_reason": null,
-        "block_stack": "shared",
-        "block_stack_reason": null,
-        "decoder_state": "none"
-      },
-      "optimization": {
-        "prefer_cpu_decoder_for_multichunk_metal": false,
-        "auto_gpu_policy": "all-backends",
-        "encoder_attention_span": "global-quadratic",
-        "encoder_attention_max_safe_chunk_seconds": 30.0
-      },
-      "quantization": {
-        "tensor_classification": "semantic-roles-v1",
-        "quantized_axis": "first"
-      },
-      "conformance": {
-        "profile_id": "parakeet",
         "reference_dumper_source": null
       }
     },
@@ -2015,7 +1741,6 @@
         "phrase_bias_required_tensor": null,
         "supports_translation_task": false,
         "supports_source_language_hint": false,
-        "adapter_binding": "unsupported",
         "prepared_runtime": "family-owned",
         "word_timestamp_strategy": "decode-invariant",
         "invocation_span": {
@@ -2178,8 +1903,7 @@
         "phrase_bias_required_tensor": null,
         "supports_translation_task": false,
         "supports_source_language_hint": false,
-        "adapter_binding": "qwen3-asr-lora-v1",
-        "prepared_runtime": "shared-qwen3-asr-v1",
+        "prepared_runtime": "family-owned",
         "word_timestamp_strategy": "decode-invariant",
         "invocation_span": {
           "policy": "elastic",
@@ -2206,150 +1930,6 @@
       "conformance": {
         "profile_id": "qwen",
         "reference_dumper_source": "tooling/qwen-reference-dumper/dump_golden.py"
-      }
-    },
-    {
-      "catalog_family_id": "s2t",
-      "model_family": "s2t",
-      "model_architecture": "s2t-transformer",
-      "runtime_architecture_aliases": [
-        "s2t-transformer",
-        "s2t",
-        "speech2text"
-      ],
-      "adapter_id": "ggml-family-s2t-runtime-v1",
-      "module_slug": "s2t",
-      "language": {
-        "policy": "fixed-monolingual",
-        "default_language": "en",
-        "reject_reason": null,
-        "languages": [
-          "en"
-        ],
-        "dialect_mode": "not-advertised",
-        "selectable_dialect_codes": []
-      },
-      "pack": {
-        "audio_frontend_id": "s2t.kaldi-fbank80.16khz.mono.v0",
-        "decode_policy_id": "s2t.greedy.seq2seq.v0",
-        "runtime_tensor_contract_id": "s2t.runtime-tensors.v0",
-        "tokenizer_id": "s2t.spm-bpe.v0",
-        "hparam_schema": [
-          "s2t.encoder.n_layers",
-          "s2t.decoder.n_layers",
-          "s2t.d_model",
-          "s2t.encoder.n_heads",
-          "s2t.decoder.n_heads",
-          "s2t.head_dim",
-          "s2t.encoder.ffn_dim",
-          "s2t.decoder.ffn_dim",
-          "s2t.feature_dim",
-          "s2t.conv_channels",
-          "s2t.conv_kernel_size",
-          "s2t.vocab_size",
-          "s2t.bos_token_id",
-          "s2t.pad_token_id",
-          "s2t.decoder_start_token_id",
-          "s2t.eos_token_id",
-          "s2t.unk_token_id",
-          "s2t.max_source_positions",
-          "s2t.max_target_positions",
-          "s2t.max_generated_tokens",
-          "s2t.encoder_pe_rows",
-          "s2t.decoder_pe_rows",
-          "s2t.audio.sample_rate",
-          "s2t.audio.n_mels",
-          "s2t.audio.frame_length_ms",
-          "s2t.audio.frame_shift_ms",
-          "s2t.audio.fft_size"
-        ],
-        "importer": {
-          "kind": "core-convert",
-          "symbol": "convert_local_s2t_source_to_runtime_pack",
-          "relative_path": null
-        }
-      },
-      "execution": {
-        "executor_component_id": "s2t.ggml-executor.v0",
-        "executor": "dedicated-runtime-executor-v1",
-        "execution_capabilities": {
-          "cpu": true,
-          "providers": [
-            {
-              "provider": "cuda",
-              "full_device": true,
-              "hybrid": false,
-              "decode_reuse_policy": {
-                "graph_mode": "reusable_graph",
-                "capability_evidence_revision": 2
-              }
-            },
-            {
-              "provider": "hip",
-              "full_device": true,
-              "hybrid": false,
-              "decode_reuse_policy": {
-                "graph_mode": "reusable_graph",
-                "capability_evidence_revision": 2
-              }
-            },
-            {
-              "provider": "metal",
-              "full_device": true,
-              "hybrid": false,
-              "decode_reuse_policy": {
-                "graph_mode": "reusable_graph",
-                "capability_evidence_revision": 4
-              }
-            },
-            {
-              "provider": "vulkan",
-              "full_device": true,
-              "hybrid": false,
-              "decode_reuse_policy": {
-                "graph_mode": "reusable_graph",
-                "capability_evidence_revision": 2
-              }
-            }
-          ]
-        },
-        "streaming_partial_granularity": "revisable-snapshot",
-        "speaker_segmentation": "external",
-        "word_timestamp_source": "forced_aligner",
-        "emits_punctuation": false,
-        "supports_phrase_bias": false,
-        "phrase_bias_strategy": "unsupported",
-        "phrase_bias_required_tensor": null,
-        "supports_translation_task": false,
-        "supports_source_language_hint": false,
-        "adapter_binding": "unsupported",
-        "prepared_runtime": "family-owned",
-        "word_timestamp_strategy": "decode-invariant",
-        "invocation_span": {
-          "policy": "elastic",
-          "max_seconds": null
-        }
-      },
-      "topology": {
-        "decode_driver": "shared-seq2seq-greedy",
-        "decode_driver_reason": null,
-        "block_stack": "shared",
-        "block_stack_reason": null,
-        "decoder_state": "encoder-decoder-self-and-cross-attention-kv"
-      },
-      "optimization": {
-        "prefer_cpu_decoder_for_multichunk_metal": false,
-        "auto_gpu_policy": "all-backends",
-        "encoder_attention_span": "global-quadratic",
-        "encoder_attention_max_safe_chunk_seconds": 30.0
-      },
-      "quantization": {
-        "tensor_classification": "semantic-roles-v1",
-        "quantized_axis": "first"
-      },
-      "conformance": {
-        "profile_id": "s2t",
-        "reference_dumper_source": null
       }
     },
     {
@@ -2451,7 +2031,6 @@
         "phrase_bias_required_tensor": null,
         "supports_translation_task": false,
         "supports_source_language_hint": false,
-        "adapter_binding": "unsupported",
         "prepared_runtime": "family-owned",
         "word_timestamp_strategy": "decode-invariant",
         "invocation_span": {
@@ -2478,131 +2057,6 @@
       },
       "conformance": {
         "profile_id": "sensevoice",
-        "reference_dumper_source": null
-      }
-    },
-    {
-      "catalog_family_id": "wav2vec2",
-      "model_family": "wav2vec2-ctc",
-      "model_architecture": "wav2vec2-ctc",
-      "runtime_architecture_aliases": [
-        "wav2vec2-ctc",
-        "wav2vec2"
-      ],
-      "adapter_id": "ggml-family-wav2vec2-ctc-runtime-v1",
-      "module_slug": "wav2vec2_ctc",
-      "language": {
-        "policy": "fixed-monolingual",
-        "default_language": "en",
-        "reject_reason": null,
-        "languages": [
-          "en"
-        ],
-        "dialect_mode": "not-advertised",
-        "selectable_dialect_codes": []
-      },
-      "pack": {
-        "audio_frontend_id": "wav2vec2-ctc.raw-waveform.16khz.mono.v0",
-        "decode_policy_id": "wav2vec2-ctc.greedy.ctc.v0",
-        "runtime_tensor_contract_id": "wav2vec2-ctc.runtime-tensors.v0",
-        "tokenizer_id": "wav2vec2-ctc.char.v0",
-        "hparam_schema": [
-          "wav2vec2.n_layers",
-          "wav2vec2.hidden_size",
-          "wav2vec2.n_heads",
-          "wav2vec2.head_dim",
-          "wav2vec2.ffn_dim",
-          "wav2vec2.vocab_size",
-          "wav2vec2.num_conv_pos_embeddings",
-          "wav2vec2.num_conv_pos_embedding_groups",
-          "ctc.blank_token_id"
-        ],
-        "importer": {
-          "kind": "core-convert",
-          "symbol": "convert_local_wav2vec2_ctc_source_to_runtime_pack",
-          "relative_path": null
-        }
-      },
-      "execution": {
-        "executor_component_id": "wav2vec2-ctc.ggml-executor.v0",
-        "executor": "dedicated-runtime-executor-v1",
-        "execution_capabilities": {
-          "cpu": true,
-          "providers": [
-            {
-              "provider": "cuda",
-              "full_device": true,
-              "hybrid": false,
-              "decode_reuse_policy": {
-                "graph_mode": "reusable_graph",
-                "capability_evidence_revision": 2
-              }
-            },
-            {
-              "provider": "hip",
-              "full_device": true,
-              "hybrid": false,
-              "decode_reuse_policy": {
-                "graph_mode": "reusable_graph",
-                "capability_evidence_revision": 2
-              }
-            },
-            {
-              "provider": "metal",
-              "full_device": true,
-              "hybrid": false,
-              "decode_reuse_policy": {
-                "graph_mode": "reusable_graph",
-                "capability_evidence_revision": 4
-              }
-            },
-            {
-              "provider": "vulkan",
-              "full_device": true,
-              "hybrid": false,
-              "decode_reuse_policy": {
-                "graph_mode": "reusable_graph",
-                "capability_evidence_revision": 2
-              }
-            }
-          ]
-        },
-        "streaming_partial_granularity": "revisable-snapshot",
-        "speaker_segmentation": "external",
-        "word_timestamp_source": "native",
-        "emits_punctuation": null,
-        "supports_phrase_bias": true,
-        "phrase_bias_strategy": "always",
-        "phrase_bias_required_tensor": null,
-        "supports_translation_task": false,
-        "supports_source_language_hint": false,
-        "adapter_binding": "unsupported",
-        "prepared_runtime": "family-owned",
-        "word_timestamp_strategy": "decode-invariant",
-        "invocation_span": {
-          "policy": "elastic",
-          "max_seconds": null
-        }
-      },
-      "topology": {
-        "decode_driver": "shared-ctc-greedy",
-        "decode_driver_reason": null,
-        "block_stack": "shared",
-        "block_stack_reason": null,
-        "decoder_state": "none"
-      },
-      "optimization": {
-        "prefer_cpu_decoder_for_multichunk_metal": false,
-        "auto_gpu_policy": "all-backends",
-        "encoder_attention_span": "global-quadratic",
-        "encoder_attention_max_safe_chunk_seconds": 30.0
-      },
-      "quantization": {
-        "tensor_classification": "semantic-roles-v1",
-        "quantized_axis": "first"
-      },
-      "conformance": {
-        "profile_id": "wav2vec2",
         "reference_dumper_source": null
       }
     },
@@ -2798,7 +2252,6 @@
         "phrase_bias_required_tensor": null,
         "supports_translation_task": true,
         "supports_source_language_hint": true,
-        "adapter_binding": "unsupported",
         "prepared_runtime": "family-owned",
         "word_timestamp_strategy": "decode-sensitive",
         "invocation_span": {
@@ -2930,7 +2383,6 @@
         "phrase_bias_required_tensor": null,
         "supports_translation_task": false,
         "supports_source_language_hint": false,
-        "adapter_binding": "unsupported",
         "prepared_runtime": "family-owned",
         "word_timestamp_strategy": "decode-invariant",
         "invocation_span": {

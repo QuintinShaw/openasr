@@ -4,8 +4,6 @@ use crate::models::graph_runtime_config::{
     has_explicit_thread_override,
 };
 
-const OPENASR_XASR_SPECULATIVE_BLANK_BATCH: &str = "OPENASR_XASR_SPECULATIVE_BLANK_BATCH";
-
 /// Right-sized from the measured full-encoder forward graph (~11.1k nodes /
 /// ~12.4k tensors for the streaming chunk window). The graph topology is
 /// architecture-bound (layers x ops-per-layer), not sequence-length-bound —
@@ -97,13 +95,11 @@ pub(crate) fn xasr_zipformer_device_head_graph_config(
 }
 
 pub(crate) fn xasr_zipformer_speculative_blank_batch(backend: GgmlCpuGraphBackend) -> bool {
-    let raw = std::env::var(OPENASR_XASR_SPECULATIVE_BLANK_BATCH).ok();
     let preference = crate::ggml_runtime::request_backend_override();
     xasr_zipformer_speculative_blank_batch_with_inputs(
         backend,
         preference.as_ref(),
         crate::models::native_execution_services::current_execution_placement(),
-        raw.as_deref(),
     )
 }
 
@@ -111,9 +107,8 @@ fn xasr_zipformer_speculative_blank_batch_with_inputs(
     backend: GgmlCpuGraphBackend,
     preference: Option<&crate::ggml_runtime::RequestBackendPreference>,
     placement: Option<crate::device::execution_policy::ExecutionPlacement>,
-    raw: Option<&str>,
 ) -> bool {
-    let validated_discrete_gpu = backend == GgmlCpuGraphBackend::Gpu
+    backend == GgmlCpuGraphBackend::Gpu
         && placement == Some(crate::device::execution_policy::ExecutionPlacement::FullDevice)
         && matches!(
             crate::ggml_runtime::proven_discrete_gpu_provider(preference),
@@ -122,8 +117,7 @@ fn xasr_zipformer_speculative_blank_batch_with_inputs(
                     | crate::device::execution_route::ExecutionProvider::Hip
                     | crate::device::execution_route::ExecutionProvider::Vulkan
             )
-        );
-    validated_discrete_gpu && crate::ggml_runtime::env_toggle_with_raw(None, raw, true)
+        )
 }
 
 /// Pure encoder-graph policy: env-derived inputs are dependency-injected so this
@@ -205,13 +199,6 @@ mod tests {
                 GgmlCpuGraphBackend::Gpu,
                 Some(&preference),
                 Some(ExecutionPlacement::FullDevice),
-                None,
-            ));
-            assert!(!xasr_zipformer_speculative_blank_batch_with_inputs(
-                GgmlCpuGraphBackend::Gpu,
-                Some(&preference),
-                Some(ExecutionPlacement::FullDevice),
-                Some("0"),
             ));
         }
 
@@ -225,7 +212,6 @@ mod tests {
                 GgmlCpuGraphBackend::Gpu,
                 Some(&preference),
                 Some(ExecutionPlacement::FullDevice),
-                Some("1"),
             ));
         }
         let cuda = exact_route(ExecutionProvider::Cuda);
@@ -233,13 +219,11 @@ mod tests {
             GgmlCpuGraphBackend::Gpu,
             Some(&cuda),
             Some(ExecutionPlacement::Hybrid),
-            Some("1"),
         ));
         assert!(!xasr_zipformer_speculative_blank_batch_with_inputs(
             GgmlCpuGraphBackend::Cpu,
             Some(&cuda),
             Some(ExecutionPlacement::FullDevice),
-            Some("1"),
         ));
     }
 

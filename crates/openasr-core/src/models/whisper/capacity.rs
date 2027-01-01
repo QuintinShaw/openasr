@@ -38,17 +38,6 @@ pub(crate) fn plan_whisper_decoder_state(
     plan_whisper_decoder_state_with_components(input, metadata, &tokenizer)
 }
 
-pub(super) fn plan_whisper_decoder_state_with_prepared_runtime(
-    input: &GgmlAsrDecoderStatePlanningInput<'_>,
-    prepared: &super::ggml_executor::WhisperPreparedRuntime,
-) -> Result<crate::capacity::topology::DecoderStatePlan, GgmlAsrDecoderStatePlanningError> {
-    plan_whisper_decoder_state_with_components(
-        input,
-        prepared.execution.clone(),
-        &prepared.tokenizer,
-    )
-}
-
 fn plan_whisper_decoder_state_with_components(
     input: &GgmlAsrDecoderStatePlanningInput<'_>,
     metadata: WhisperGgmlExecutionMetadata,
@@ -62,10 +51,22 @@ fn plan_whisper_decoder_state_with_components(
         input.envelope.max_prompt_tokens(),
     )
     .map_err(planning::prompt_error(family))?;
+    // Snapshot streaming can append the shared, byte-bounded continuation to
+    // the original request prompt after the resident plan is allocated. GPT-2
+    // byte BPE emits at most one token per byte, plus the separating space.
+    // Reserving it here also covers a user-provided base prompt; execution
+    // still receives the exact logical prompt, not this upper bound.
+    let stable =
+        stable_prompt_with_streaming_carry(prompt_bounds.stable, metadata.max_target_positions);
     input.build_plan(
         family,
-        &WhisperDecoderStateTopology::new(metadata, prompt_bounds.logical, prompt_bounds.stable),
+        &WhisperDecoderStateTopology::new(metadata, prompt_bounds.logical, stable),
     )
+}
+
+fn stable_prompt_with_streaming_carry(base: usize, context: usize) -> usize {
+    let carry = crate::models::incremental_streaming_driver::STREAMING_PROMPT_TAIL_TOKEN_LIMIT + 1;
+    base.saturating_add(carry).min(context.saturating_sub(1))
 }
 
 const CROSS_FRAME_ALIGNMENT: usize = 256;
@@ -212,6 +213,27 @@ mod tests {
             eos_token_id: 50_257,
             encoder_mels_count: 80,
         }
+    }
+
+    #[test]
+    fn bounded_streaming_carry_fits_the_resident_self_kv() {
+        let envelope = InvocationEnvelope::new(NonZeroU32::new(16_000).unwrap(), 480_000).unwrap();
+        let stable = stable_prompt_with_streaming_carry(4, metadata().max_target_positions);
+        let resident = DecoderStatePlan::for_envelope(
+            &WhisperDecoderStateTopology::new(metadata(), 4, stable),
+            envelope,
+        )
+        .unwrap();
+        let current = DecoderStatePlan::for_envelope(
+            &WhisperDecoderStateTopology::new(metadata(), stable, stable),
+            envelope,
+        )
+        .unwrap();
+        assert!(current.with_resident_demands_from(&resident).is_ok());
+        assert_eq!(
+            resident.reserve_positions_by_id(SELF_KV_STATE_ID),
+            Some(388)
+        );
     }
 
     #[test]

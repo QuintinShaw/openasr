@@ -25,10 +25,6 @@
 //! single-lifetime GAT can't express it). The gate is therefore a plain
 //! validation function; see [`validate_stage_against_descriptor`].
 
-// `validate_stage_against_descriptor` is called at qwen executor construction.
-// Some helpers stay test-only until more families wire in.
-#![allow(dead_code)]
-
 use crate::arch::block_stack::{
     OpenAsrBlockKind, OpenAsrBlockStackDescriptor, OpenAsrOrchestrationShape,
     OpenAsrStageDescriptor,

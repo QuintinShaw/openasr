@@ -25,15 +25,10 @@ _STAGES = {
     'openasr cohere timing:': ('elapsed_ms', {'runtime_preflight', 'prepared_runtime', 'frontend', 'encoder', 'decoder'}),
     'openasr cohere prepared-runtime:': ('elapsed_ms', {'tokenizer', 'frontend_plan', 'weights'}),
     'OPENASR_FIRERED_LLM_PROFILE': ('ms', {'adapter'}),
-    'openasr_xasr_profile': ('elapsed_ms', {
-        'runtime_checkout', 'encoder_weights', 'device_head_init', 'fbank', 'decode_total', 'greedy', 'encoder_chunk',
-        'encoder_graph_runner_init', 'encoder_graph_runner_reuse', 'encoder_embed_graph_build',
-        'encoder_embed_graph_compute', 'encoder_embed_graph_total', 'encoder_graph_build', 'encoder_graph_compute',
-        'encoder_graph_total', 'encoder_graph_upload', 'resident_upload', 'resident_compute_readback', 'resident_reset'}),
     'openasr_qwen_decode_profile:': ('total_us', {
         'runtime_preflight', 'prepared_runtime_and_execute', 'execute_inner_total', 'validate_prepared_audio_shape',
         'mel_frontend', 'execute_with_runtime_assets_total', 'audio_encoder_actor', 'decode_prompt', 'decode_token_budget',
-        'validate_materialized_block_stacks', 'serve_batch_submit', 'decoder_actor_checkout', 'layer_kv_cache_alloc',
+        'validate_materialized_block_stacks', 'decoder_actor_checkout', 'layer_kv_cache_alloc',
         'greedy_decode_loop', 'decode_text_postprocess', 'word_timestamps', 'decode_with_runtime_assets_total',
         'prefill_prompt_resident_token_ids', 'prefill_prompt_resident_bulk', 'prefill_prompt_total',
         'prefill_prompt_bulk_host', 'prefill_prompt_chunked', 'prefill_chunk'}),

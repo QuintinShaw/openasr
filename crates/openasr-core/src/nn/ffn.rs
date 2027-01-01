@@ -1,10 +1,7 @@
 use crate::ggml_runtime::{GgmlCpuGraphBuilder, GgmlCpuGraphError, GgmlCpuTensor};
 
-/// Shared FFN activation vocabulary for `nn::ffn`. The full set is the reusable
-/// `nn/` building-block surface; not every variant is exercised by a current
-/// model, but each is a supported option for new architectures.
+/// Shared FFN activation vocabulary for `nn::ffn`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)]
 pub(crate) enum FeedForwardActivation {
     Gelu,
     GeluErf,

@@ -1,21 +1,13 @@
-//! The 36L Qwen2 backbone stage: loads `blk.N.*` projections (qkv bias on, no
-//! QK-norm -- the same shape `firered_llm::llm_transformer` already
-//! parameterizes `crate::nn::causal_lm::load_qwen_family_llm_layer_attention_projection_generic`
-//! for) and drives them through `crate::nn::causal_lm::Qwen3AsrLlmWholeDecoderGraphExecutor`
-//! for prefill + single-token decode, exactly mirroring
-//! `firered_llm::llm_transformer`'s shape (see that module's doc comment for
-//! why GPU/HIP prefill-chunk tuning is deliberately not replicated here, and
-//! for why decode DOES go through `run_step_auto`'s persistent-graph reuse on
-//! Metal/single-GPU: this ~8B decoder has the same host-graph-construction-
-//! bound decode profile as firered2-llm).
+//! Qwen2 decoder binding, with rotary and normalization parameters from the
+//! MiMo pack. The shared serial session drives the admitted decoder graph.
 
 use crate::ggml_runtime::{GgmlCpuGraphBackend, GgufTensorDataReader, ResolvedFamilyRuntimeInput};
 use crate::nn::causal_lm::audio_decoder::{
     AudioDecoderError, AudioDecoderMetadata, QwenAudioDecoder,
 };
 use crate::nn::causal_lm::{
-    QwenDecoderContractGeometry, QwenDecoderTail, QwenPreparedDecoderGraphCompileRequest,
-    QwenWholeDecoderPlan, compile_qwen_whole_decoder_graph_from_prepared_plan_with_native_gqa,
+    QwenDecoderTail, QwenPreparedDecoderGraphCompileRequest, QwenWholeDecoderPlan,
+    compile_qwen_whole_decoder_graph_from_prepared_plan_with_native_gqa,
     load_qwen_decoder_tail_from_contract, quoted_qwen_decoder_system_memory_bytes,
 };
 
@@ -35,11 +27,6 @@ pub(crate) type MimoLlmDecoderRuntime = QwenAudioDecoder<MimoLlmMetadata>;
 impl AudioDecoderMetadata for MimoLlmMetadata {
     const FAMILY: &'static str = "mimo-asr";
     const COMPONENT: &'static str = "mimo-asr backbone";
-    const HOST_KV_LABEL: &'static str = "mimo-asr.decoder.self-kv.host";
-
-    fn geometry(&self) -> QwenDecoderContractGeometry {
-        super::runtime_contract::mimo_asr_qwen_decoder_geometry(self)
-    }
 
     fn rope_theta(&self) -> f32 {
         self.rope_theta
@@ -56,18 +43,15 @@ impl MimoLlmDecoderRuntime {
         let reader =
             crate::models::runtime_preflight::build_runtime_tensor_reader_from_preflight(preflight)
                 .map_err(|error| {
-                    AudioDecoderError::TensorReadFailed(
-                        MimoLlmMetadata::COMPONENT,
-                        error.to_string(),
-                    )
+                    AudioDecoderError::TensorRead(MimoLlmMetadata::COMPONENT, error.to_string())
                 })?;
         // Bind the Qwen decoder contract exactly once for plan + tail + compile.
         let contract = mimo_asr_qwen_decoder_contract(&metadata).map_err(|error| {
-            AudioDecoderError::TensorReadFailed(MimoLlmMetadata::COMPONENT, error.to_string())
+            AudioDecoderError::TensorRead(MimoLlmMetadata::COMPONENT, error.to_string())
         })?;
         let decoder_plan =
             QwenWholeDecoderPlan::for_qwen_family(&reader, &contract).map_err(|error| {
-                AudioDecoderError::TensorReadFailed(MimoLlmMetadata::COMPONENT, error.to_string())
+                AudioDecoderError::TensorRead(MimoLlmMetadata::COMPONENT, error.to_string())
             })?;
         let QwenDecoderTail {
             logits_head,
@@ -96,9 +80,7 @@ impl MimoLlmDecoderRuntime {
                 resolved_runtime,
             },
         )
-        .map_err(|error| {
-            AudioDecoderError::GraphFailed(MimoLlmMetadata::COMPONENT, error.to_string())
-        })?;
+        .map_err(|error| AudioDecoderError::Graph(MimoLlmMetadata::COMPONENT, error.to_string()))?;
         // The graph constructor has copied/bound every planned tensor handle;
         // release the heap-heavy transient plan before materializing the token
         // embedding so construction peak follows the quoted phase topology.

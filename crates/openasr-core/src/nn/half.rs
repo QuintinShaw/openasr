@@ -3,14 +3,10 @@
 //! # Single source of truth -- read this before adding another copy
 //!
 //! A 2026-07 audit found **12 independent reimplementations** of the f32 ->
-//! f16 direction scattered across `nn/decoder.rs`, `adapter_pack.rs`, and
+//! f16 direction scattered across `nn/decoder.rs` and
 //! half a dozen `models/*/package_import.rs` / `encoder_graph.rs` /
 //! `decoder_graph.rs` files, encoding at least four different rounding
-//! behaviors. One of them (`models/wav2vec2_ctc/encoder_graph.rs`) did not
-//! round at all -- it truncated the mantissa unconditionally, which is a real
-//! correctness bug: the exact same source f32 weight was quantized to a
-//! different f16 bit pattern than every other model family. That direction
-//! was consolidated into [`f32_to_f16_bits`] first.
+//! behaviors. The f32 to f16 conversion is consolidated in [`f32_to_f16_bits`].
 //!
 //! A follow-up 2026-07 audit found the same drift in the *reverse* direction:
 //! **5 independent reimplementations** of f16 bits -> f32, in
@@ -107,11 +103,6 @@ pub(crate) fn f32_to_f16_bits(value: f32) -> u16 {
         let rounded_mantissa = round_to_even_shift_right(mantissa, 13) as u16;
         sign | ((half_exponent as u16) << 10).wrapping_add(rounded_mantissa)
     }
-}
-
-/// Convert a slice of `f32` values to f16 bit patterns element-wise.
-pub(crate) fn f32_slice_to_f16_bits(values: &[f32]) -> Vec<u16> {
-    values.iter().copied().map(f32_to_f16_bits).collect()
 }
 
 /// Convert an IEEE 754 binary16 bit pattern to its exact `f32` value. See the
@@ -272,13 +263,6 @@ mod tests {
         // not silently truncate.
         let value = f32::from_bits(0x3fff_ffff); // just under 2.0, rounds up to 2.0
         assert_eq!(bits(value), 0x4000);
-    }
-
-    #[test]
-    fn slice_conversion_matches_scalar() {
-        let values = [0.0_f32, 1.0, -2.5, f32::INFINITY];
-        let expected: Vec<u16> = values.iter().copied().map(f32_to_f16_bits).collect();
-        assert_eq!(f32_slice_to_f16_bits(&values), expected);
     }
 }
 

@@ -125,6 +125,11 @@ def sha(path):
     return hashlib.sha256(pathlib.Path(path).read_bytes()).hexdigest()
 receipt = {
     "schema": "openasr.short-audio-receipt.v0",
+    "decode_diagnostics": {
+        "output_plan": "full_logits",
+        "reuse_mode": "fresh_graph",
+        "capability_evidence_revision": 1,
+    },
     "core_commit": value("--core-commit"),
     "scope": value("--scope"),
     "pack": {"content_sha256": sha(value("--model-pack"))},
@@ -466,6 +471,11 @@ if os.environ.get("OPENASR_TEST_MUTATE_CATALOG") == "1":
         nonce = "1" * 32
         receipt = {
             "schema": "openasr.short-audio-receipt.v0",
+            "decode_diagnostics": {
+                "output_plan": "full_logits",
+                "reuse_mode": "fresh_graph",
+                "capability_evidence_revision": 1,
+            },
             "core_commit": args.core_commit,
             "scope": f"scope/{nonce}",
             "pack": {"content_sha256": self._sha(args.model_pack)},

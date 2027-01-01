@@ -11,11 +11,14 @@ use crate::*;
 pub(crate) async fn get_config(
     Extension(distribution): Extension<DistributionContext>,
 ) -> Result<Json<OpenAsrConfigDocument>, ApiError> {
-    let home = distribution.openasr_home()?;
-    let mut document = load_config_document(&home).map_err(ApiError::Config)?;
-    document.config.default_model = openasr_core::default_selection::current_default_model(&home)?;
-    validate_config_document(&document, &distribution)?;
-    Ok(Json(document))
+    blocking_request(move || {
+        let home = distribution.openasr_home()?;
+        let mut document = load_config_document(&home).map_err(ApiError::Config)?;
+        project_selection(&home, &mut document)?;
+        validate_config_document(&document, &distribution)?;
+        Ok(Json(document))
+    })
+    .await
 }
 
 pub(crate) async fn put_config(
@@ -23,21 +26,36 @@ pub(crate) async fn put_config(
     Extension(idle_controller): Extension<IdleUnloadController>,
     Json(payload): Json<serde_json::Value>,
 ) -> Result<Json<OpenAsrConfigDocument>, ApiError> {
-    // All read/validate/save/reload/publish work is synchronous. Keep this
-    // router-scoped lock out of await points so concurrent preference patches
-    // serialize their read-modify-write and policy publication.
-    let _write = idle_controller.config_write_lock();
-    let home = distribution.openasr_home()?;
-    let document = config_document_from_update_payload(&home, payload)?;
-    validate_config_document(&document, &distribution)?;
-    openasr_core::default_selection::save_config_document_preserving_v2_selection(
-        &home, &document,
-    )?;
-    let mut saved = load_config_document(&home).map_err(ApiError::Config)?;
-    saved.config.default_model = openasr_core::default_selection::current_default_model(&home)?;
-    validate_config_document(&saved, &distribution)?;
-    idle_controller.publish(saved.preferences.idle_unload.idle_threshold());
-    Ok(Json(saved))
+    blocking_request(move || {
+        // All read/validate/save/reload/publish work is synchronous. Keep this
+        // router-scoped lock out of await points so concurrent preference patches
+        // serialize their read-modify-write and policy publication.
+        let _write = idle_controller.config_write_lock();
+        let home = distribution.openasr_home()?;
+        let document = config_document_from_update_payload(&home, payload)?;
+        validate_config_document(&document, &distribution)?;
+        openasr_core::default_selection::save_config_document_preserving_v2_selection(
+            &home, &document,
+        )?;
+        let mut saved = load_config_document(&home).map_err(ApiError::Config)?;
+        project_selection(&home, &mut saved)?;
+        validate_config_document(&saved, &distribution)?;
+        idle_controller.publish(saved.preferences.idle_unload.idle_threshold());
+        Ok(Json(saved))
+    })
+    .await
+}
+
+fn project_selection(
+    home: &std::path::Path,
+    doc: &mut OpenAsrConfigDocument,
+) -> Result<(), ApiError> {
+    if let Some(selection) = openasr_core::default_selection::read_active_model_selection_v2(home)?
+    {
+        doc.config.default_model = selection.model_id;
+        doc.preferences.quant_preference = selection.quant_preference;
+    }
+    Ok(())
 }
 
 pub(crate) fn config_document_from_update_payload(
@@ -251,9 +269,20 @@ mod tests {
     #[test]
     fn generic_config_writer_echoes_current_active_default_without_rewriting_it() {
         let temp = tempfile::tempdir().unwrap();
-        let mut document = OpenAsrConfigDocument::default();
-        document.config.default_model = Some("active-model".to_string());
-        openasr_core::save_config_document(temp.path(), &document).unwrap();
+        let selection = openasr_core::default_selection::ActiveModelSelectionV2 {
+            schema_version: 2,
+            selection_generation: 0,
+            status: openasr_core::default_selection::ActiveModelSelectionStatus::NotInstalled,
+            pull: Some("active-model".into()),
+            model_id: Some("active-model".into()),
+            quant: None,
+            architecture_id: None,
+            expected_pack: None,
+            quant_preference: openasr_core::QuantPreference::Auto,
+            execution_intent: "auto".into(),
+            checksum: String::new(),
+        };
+        openasr_core::default_selection::persist_v2_record(temp.path(), selection).unwrap();
 
         let saved = config_document_from_update_payload(
             temp.path(),
@@ -292,7 +321,8 @@ mod tests {
         )
         .unwrap();
 
-        let saved = load_config_document(temp.path()).unwrap();
+        let mut saved = load_config_document(temp.path()).unwrap();
+        project_selection(temp.path(), &mut saved).unwrap();
         assert_eq!(
             saved.config.default_model.as_deref(),
             Some("authoritative-model")

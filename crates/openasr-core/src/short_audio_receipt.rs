@@ -155,8 +155,7 @@ pub struct ShortAudioReceipt {
     /// Reported weight/compute placement label (requested device in v0 when
     /// runtime placement is not introspected).
     pub placement: String,
-    /// Actual graph-node placement observed at compute time. Older receipts
-    /// and non-ggml backends may omit it.
+    /// Graph-node placement when the backend observed compute nodes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observed_placement: Option<GgmlExecutionPlacementSummary>,
     /// Real graph lifecycle operations observed by the shared ggml runtime.
@@ -172,12 +171,10 @@ pub struct ShortAudioReceipt {
     pub actual_stable_device_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub actual_device: Option<GgmlActualDeviceFacts>,
-    /// Optional versioned evidence. Its class determines which release gate it
-    /// can satisfy; old receipts omit this field and remain readable.
+    /// Only the explicit qualification producer binds formal evidence.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evidence: Option<ShortAudioReceiptEvidence>,
-    /// Optional projection of the existing request/runtime receipt authorities.
-    /// Older v0 documents omit it and remain readable.
+    /// Native requests bind runtime observations. Mock runs have no native execution.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub execution: Option<ShortAudioExecutionProjection>,
     /// Gate scope, typically [`SHORT_AUDIO_RECEIPT_DEFAULT_SCOPE`].
@@ -186,8 +183,7 @@ pub struct ShortAudioReceipt {
     pub notes: Vec<String>,
     /// Fail-closed decode-correctness diagnostics. Dual-output or four-quadrant
     /// agreement recorded here is not production compact-path authorization.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub decode_diagnostics: Option<ShortAudioReceiptDecodeDiagnostics>,
+    pub decode_diagnostics: ShortAudioReceiptDecodeDiagnostics,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -563,28 +559,13 @@ pub struct ShortAudioReceiptTranscript {
 
 impl ShortAudioReceipt {
     /// Build a receipt and validate required bindings.
-    pub fn try_new(mut receipt: ShortAudioReceipt) -> Result<Self, ShortAudioReceiptError> {
-        if receipt.metrics.measurement_method.is_none() && !receipt.metrics.rtf_samples.is_empty() {
-            receipt.metrics.measurement_method =
-                Some(SHORT_AUDIO_RECEIPT_MEASUREMENT_WALL_CLOCK.to_string());
-        }
-        if receipt.metrics.rtf_median.is_none() && !receipt.metrics.rtf_samples.is_empty() {
-            receipt.metrics.rtf_median = median_f64(&receipt.metrics.rtf_samples);
-        }
+    pub fn try_new(receipt: ShortAudioReceipt) -> Result<Self, ShortAudioReceiptError> {
         receipt.validate()?;
         Ok(receipt)
     }
 
-    /// Fail-closed field checks for tooling that loads a receipt from disk.
+    /// Shared by construction, loading, publication and qualification.
     pub fn validate(&self) -> Result<(), ShortAudioReceiptError> {
-        self.validate_legacy_compatible()?;
-        self.validate_privacy_safe_projection()
-    }
-
-    /// Common structural validation retained for historical v0 input. Legacy
-    /// documents may contain paths and OPENASR_HOME, but no caller may turn
-    /// them back into a newly serialized or qualification-eligible receipt.
-    fn validate_legacy_compatible(&self) -> Result<(), ShortAudioReceiptError> {
         if self.schema != SHORT_AUDIO_RECEIPT_SCHEMA {
             return Err(ShortAudioReceiptError::SchemaMismatch {
                 expected: SHORT_AUDIO_RECEIPT_SCHEMA,
@@ -654,6 +635,11 @@ impl ShortAudioReceipt {
             }
         }
 
+        if self.run.backend == "native" && self.execution.is_none() {
+            return Err(ShortAudioReceiptError::InvalidExecutionProjection {
+                reason: "native receipt has no execution projection",
+            });
+        }
         if let Some(execution) = &self.execution {
             if execution.request_attempt_id.is_none() || execution.request_attempt_conflicted {
                 return Err(ShortAudioReceiptError::InvalidExecutionProjection {
@@ -760,18 +746,17 @@ impl ShortAudioReceipt {
                     });
                 }
             }
-            (None, _) => {}
+            (None, false) => {
+                return Err(ShortAudioReceiptError::EmptyField {
+                    field: "metrics.rtf_median",
+                });
+            }
+            (None, true) => {}
         }
-        let diagnostics = self
-            .decode_diagnostics
-            .as_ref()
-            .ok_or(ShortAudioReceiptError::DecodeDiagnosticsMissing)?;
-        validate_decode_diagnostics(diagnostics)?;
-        if self.evidence.is_some() && diagnostics.capability_evidence_revision.is_none() {
-            return Err(ShortAudioReceiptError::InvalidEvidenceField {
-                field: "decode_diagnostics.capability_evidence_revision",
-                actual: "missing from release-bound evidence".to_string(),
-            });
+        validate_decode_diagnostics(&self.decode_diagnostics)?;
+        self.validate_privacy_safe_projection()?;
+        if let Some(evidence) = &self.evidence {
+            self.validate_formal_execution(evidence)?;
         }
         Ok(())
     }
@@ -802,17 +787,21 @@ impl ShortAudioReceipt {
         Ok(())
     }
 
-    /// Stronger gate predicate than document validity. Runtime evidence needs
-    /// a complete request join, exact live reconciliation, and intact bounded
-    /// history. A legacy or overflowed receipt remains readable, but cannot
-    /// close placement/token qualification cells.
+    /// A diagnostic run is not a release proof, even when structurally valid.
     pub fn validate_qualification_eligibility(&self) -> Result<(), ShortAudioReceiptError> {
         self.validate()?;
-        let Some(evidence) = self.evidence.as_ref() else {
+        if self.evidence.is_none() {
             return Err(ShortAudioReceiptError::QualificationIneligible {
                 reason: "correctness evidence is missing",
             });
-        };
+        }
+        Ok(())
+    }
+
+    fn validate_formal_execution(
+        &self,
+        evidence: &ShortAudioReceiptEvidence,
+    ) -> Result<(), ShortAudioReceiptError> {
         if matches!(
             evidence.evidence_class,
             ShortAudioEvidenceClass::BuildPackaging
@@ -856,7 +845,7 @@ impl ShortAudioReceipt {
         let value: serde_json::Value = serde_json::from_str(raw)?;
         validate_serialized_graph_lifecycle(&value)?;
         let receipt: Self = serde_json::from_value(value)?;
-        receipt.validate_legacy_compatible()?;
+        receipt.validate()?;
         Ok(receipt)
     }
 }
@@ -914,8 +903,7 @@ impl ShortAudioReceiptTranscript {
 /// Versioned correctness evidence nested in the v0 receipt.
 pub const SHORT_AUDIO_RECEIPT_EVIDENCE_SCHEMA: &str = "openasr.short-audio-receipt.evidence.v1";
 
-/// stricter than the legacy v0 receipt so a hand-written partial JSON object
-/// cannot become a release proof.
+/// Artifact binding required for formal correctness evidence.
 pub const SHORT_AUDIO_RECEIPT_ARTIFACT_CONTRACT: &str = "openasr.gpu-correctness-artifact.v1";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1761,7 +1749,7 @@ pub fn decode_diagnostics_from_shipped_runtime(
     Ok(ShortAudioReceiptDecodeDiagnostics {
         output_plan: ShortAudioReceiptOutputPlan::from(resolved.output_plan()),
         reuse_mode: ShortAudioReceiptReuseMode::from(resolved.reuse_mode()),
-        capability_evidence_revision: Some(resolved.evidence_revision()),
+        capability_evidence_revision: resolved.evidence_revision(),
         steps,
         first_divergence: None,
         encoder_decoder_splits: Vec::new(),
@@ -1906,7 +1894,7 @@ fn observed_graph_built_for_compute(
 fn validate_decode_diagnostics(
     diagnostics: &ShortAudioReceiptDecodeDiagnostics,
 ) -> Result<(), ShortAudioReceiptError> {
-    if diagnostics.capability_evidence_revision == Some(0) {
+    if diagnostics.capability_evidence_revision == 0 {
         return Err(ShortAudioReceiptError::InvalidEvidenceField {
             field: "decode_diagnostics.capability_evidence_revision",
             actual: "0".to_string(),
@@ -2003,6 +1991,35 @@ fn approx_eq(a: f64, b: f64) -> bool {
 }
 
 #[cfg(test)]
+pub(crate) fn qualifying_execution() -> ShortAudioExecutionProjection {
+    ShortAudioExecutionProjection {
+        request_attempt_id: Some(
+            crate::RequestAttemptId::parse("0123456789abcdef0123456789abcdef").expect("id"),
+        ),
+        request_attempt_conflicted: false,
+        candidate_attempt_ids: Vec::new(),
+        lanes: Vec::new(),
+        memory_domains: Vec::new(),
+        live_lease_reconciliation: ShortAudioLeaseReconciliation::Matched,
+        reconciliation_reason: None,
+        live_state_complete: true,
+        live_state_reason: None,
+        event_history_complete: true,
+        event_history_reason: None,
+        dropped_events: 0,
+        phase_duration_micros: BTreeMap::from([
+            ("upload-ingest".to_string(), 1),
+            ("decode-normalize".to_string(), 1),
+            ("admission-wait".to_string(), 1),
+            ("compute".to_string(), 1),
+        ]),
+        timing_complete: true,
+        terminal: Some("succeeded".to_string()),
+        request_receipt_complete: true,
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::io::Write;
@@ -2075,10 +2092,10 @@ mod tests {
             actual_stable_device_id: None,
             actual_device: None,
             evidence: None,
-            execution: None,
+            execution: Some(qualifying_execution()),
             scope: SHORT_AUDIO_RECEIPT_DEFAULT_SCOPE.to_string(),
             notes: Vec::new(),
-            decode_diagnostics: Some(sample_decode_diagnostics()),
+            decode_diagnostics: sample_decode_diagnostics(),
         }
     }
 
@@ -2086,7 +2103,7 @@ mod tests {
         ShortAudioReceiptDecodeDiagnostics {
             output_plan: ShortAudioReceiptOutputPlan::FullLogits,
             reuse_mode: ShortAudioReceiptReuseMode::FreshGraph,
-            capability_evidence_revision: Some(1),
+            capability_evidence_revision: 1,
             steps: Vec::new(),
             first_divergence: None,
             encoder_decoder_splits: Vec::new(),
@@ -2268,8 +2285,8 @@ mod tests {
             loaded.transcript.text_sha256,
             sha256_hex_bytes(b"hello world")
         );
-        assert!(loaded.execution.is_none());
-        assert!(!json.contains("\"execution\""));
+        assert_eq!(loaded.execution, Some(qualifying_execution()));
+        assert_eq!(loaded, receipt);
     }
 
     #[test]
@@ -2413,6 +2430,11 @@ mod tests {
             ("compute".to_string(), 1),
         ]);
         qualification.execution = Some(execution);
+        assert!(qualification.to_pretty_json().is_err());
+        assert!(
+            ShortAudioReceipt::from_json_str(&serde_json::to_string(&qualification).unwrap())
+                .is_err()
+        );
         assert_eq!(
             qualification.validate_qualification_eligibility(),
             Err(ShortAudioReceiptError::QualificationIneligible {
@@ -2422,28 +2444,17 @@ mod tests {
     }
 
     #[test]
-    fn legacy_paths_are_readable_but_cannot_be_republished_or_qualified() {
-        let mut legacy = sample_receipt();
-        legacy.audio.path_or_label = "C:\\Users\\alice\\fixture.wav".to_string();
-        legacy.run.command = vec![
-            "openasr".to_string(),
-            "bench-receipt".to_string(),
-            "short-audio".to_string(),
-            "--audio".to_string(),
-            "/home/alice/fixture.wav".to_string(),
-        ];
-        legacy.run.env_allowlist = BTreeMap::from([(
-            "OPENASR_HOME".to_string(),
-            "/home/alice/.openasr".to_string(),
-        )]);
-        let raw = serde_json::to_string(&legacy).unwrap();
-        let loaded = ShortAudioReceipt::from_json_str(&raw).expect("legacy v0 remains readable");
+    fn private_paths_are_rejected_on_input_and_output() {
+        let mut receipt = sample_receipt();
+        receipt.audio.path_or_label = r"C:\Users\alice\fixture.wav".into();
         assert!(matches!(
-            loaded.validate(),
-            Err(ShortAudioReceiptError::InvalidPrivacyProjection { .. })
+            ShortAudioReceipt::from_json_str(&serde_json::to_string(&receipt).unwrap()),
+            Err(ShortAudioReceiptLoadError::Validate(
+                ShortAudioReceiptError::InvalidPrivacyProjection { .. }
+            ))
         ));
-        assert!(loaded.to_pretty_json().is_err());
-        assert!(loaded.validate_qualification_eligibility().is_err());
+        assert!(receipt.to_pretty_json().is_err());
+        assert!(receipt.validate_qualification_eligibility().is_err());
     }
 
     #[test]
@@ -2732,38 +2743,43 @@ mod tests {
     }
 
     #[test]
-    fn try_new_fills_median_and_measurement_method() {
+    fn required_fields_cannot_be_omitted_from_current_receipts() {
+        let fixture = serde_json::to_value(sample_receipt()).unwrap();
+        for (parent, key) in [
+            ("", "decode_diagnostics"),
+            ("/decode_diagnostics", "capability_evidence_revision"),
+            ("", "execution"),
+            ("/metrics", "rtf_median"),
+            ("/metrics", "measurement_method"),
+        ] {
+            let mut value = fixture.clone();
+            value
+                .pointer_mut(parent)
+                .unwrap()
+                .as_object_mut()
+                .unwrap()
+                .remove(key)
+                .unwrap();
+            assert!(
+                ShortAudioReceipt::from_json_str(&value.to_string()).is_err(),
+                "{key}"
+            );
+        }
         let mut receipt = sample_receipt();
-        receipt.metrics.rtf_median = None;
-        receipt.metrics.measurement_method = None;
-        let built = ShortAudioReceipt::try_new(receipt).unwrap();
-        assert_eq!(built.metrics.rtf_median, Some(0.5));
-        assert_eq!(
-            built.metrics.measurement_method.as_deref(),
-            Some(SHORT_AUDIO_RECEIPT_MEASUREMENT_WALL_CLOCK)
-        );
-    }
-
-    #[test]
-    fn decode_diagnostics_are_required_fail_closed() {
-        let mut receipt = sample_receipt();
-        receipt.decode_diagnostics = None;
+        receipt.decode_diagnostics.capability_evidence_revision = 0;
         assert!(matches!(
             receipt.validate(),
-            Err(ShortAudioReceiptError::DecodeDiagnosticsMissing)
+            Err(ShortAudioReceiptError::InvalidEvidenceField {
+                field: "decode_diagnostics.capability_evidence_revision",
+                ..
+            })
         ));
-        let json = serde_json::to_string(&receipt).unwrap();
-        assert!(
-            !json.contains("decode_diagnostics"),
-            "absent diagnostics must not serialize as a placeholder"
-        );
-        assert!(ShortAudioReceipt::from_json_str(&json).is_err());
     }
 
     #[test]
     fn decode_diagnostics_bind_output_plan_and_reuse_mode() {
         let receipt = ShortAudioReceipt::try_new(sample_receipt()).unwrap();
-        let diagnostics = receipt.decode_diagnostics.as_ref().expect("required");
+        let diagnostics = &receipt.decode_diagnostics;
         assert_eq!(
             diagnostics.output_plan,
             ShortAudioReceiptOutputPlan::FullLogits
@@ -2808,7 +2824,7 @@ mod tests {
         let diagnostics = crate::ggml_runtime::ShortAudioReceiptDecodeDiagnostics {
             output_plan: crate::ggml_runtime::ShortAudioReceiptOutputPlan::FullLogits,
             reuse_mode: crate::ggml_runtime::ShortAudioReceiptReuseMode::ReusableGraph,
-            capability_evidence_revision: Some(2),
+            capability_evidence_revision: 2,
             steps: (0..329)
                 .map(|step| crate::ggml_runtime::ShortAudioReceiptDecodeStep {
                     step,

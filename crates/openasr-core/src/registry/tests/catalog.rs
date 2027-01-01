@@ -478,7 +478,7 @@ fn catalog_kind_matrix_controls_market_listing() {
 
 // ---- forward-compatible catalog loading: unknown taxonomy values hide the
 // affected entry instead of rejecting the whole catalog; unknown language
-// codes are always tolerated verbatim. See RELEASING.md#catalog-compatibility.
+// codes are always tolerated verbatim. See docs/RELEASING.md#catalog-compatibility.
 
 #[test]
 fn filter_hides_model_with_unrecognized_kind_but_keeps_the_rest() {
@@ -490,18 +490,12 @@ fn filter_hides_model_with_unrecognized_kind_but_keeps_the_rest() {
         .map(|model| model.id.clone())
         .collect();
 
-    let notes = super::filter_forward_compatible_catalog(&mut catalog);
+    super::filter_forward_compatible_catalog(&mut catalog);
 
     assert!(!catalog.models.iter().any(|model| model.id == hidden_id));
     for id in kept_ids {
         assert!(catalog.models.iter().any(|model| model.id == id));
     }
-    assert!(
-        notes
-            .iter()
-            .any(|note| note.contains(&hidden_id) && note.contains("kind")),
-        "{notes:?}"
-    );
     // The rest of the catalog still loads and validates.
     super::validate_model_catalog(&catalog, "https://catalog.openasr.org/v1/catalog.json").unwrap();
 }
@@ -512,16 +506,10 @@ fn filter_hides_model_with_unrecognized_license_class_but_keeps_the_rest() {
     catalog.models[1].license_class = LicenseClass::Unknown;
     let hidden_id = catalog.models[1].id.clone();
 
-    let notes = super::filter_forward_compatible_catalog(&mut catalog);
+    super::filter_forward_compatible_catalog(&mut catalog);
 
     assert!(!catalog.models.iter().any(|model| model.id == hidden_id));
     assert_eq!(catalog.models.len(), 2);
-    assert!(
-        notes
-            .iter()
-            .any(|note| note.contains(&hidden_id) && note.contains("license_class")),
-        "{notes:?}"
-    );
 }
 
 #[test]
@@ -532,7 +520,7 @@ fn filter_hides_capability_pack_with_unrecognized_role_but_keeps_asr_models() {
         CatalogCapabilityRole::Unknown,
     ));
 
-    let notes = super::filter_forward_compatible_catalog(&mut catalog);
+    super::filter_forward_compatible_catalog(&mut catalog);
 
     assert!(
         !catalog
@@ -541,7 +529,6 @@ fn filter_hides_capability_pack_with_unrecognized_role_but_keeps_asr_models() {
             .any(|model| model.id == "future-embedder")
     );
     assert_eq!(catalog.models.len(), 3);
-    assert!(notes.iter().any(|note| note.contains("future-embedder")));
     // Every ASR model from the original fixture survived untouched.
     for id in ["qwen3-asr-0.6b", "qwen3-asr-1.7b", "whisper-small"] {
         assert!(catalog.models.iter().any(|model| model.id == id));
@@ -559,9 +546,8 @@ fn filter_never_touches_unrecognized_language_codes() {
         .languages
         .push("zh-mars-colony".to_string());
 
-    let notes = super::filter_forward_compatible_catalog(&mut catalog);
+    super::filter_forward_compatible_catalog(&mut catalog);
 
-    assert!(notes.is_empty());
     assert_eq!(catalog.models.len(), 3);
     assert!(
         catalog.models[0]
@@ -696,7 +682,7 @@ fn catalog_rejects_invalid_surface_or_revision_provenance() {
 }
 
 #[test]
-fn catalog_abi_filter_summarizes_repeated_mismatches_per_load() {
+fn catalog_filters_repeated_abi_mismatches() {
     let contents = catalog_json_with_backends(&valid_hip_backend_json());
     let original: ModelCatalog = serde_json::from_str(&contents).unwrap();
     let mut fixture = original.clone();
@@ -706,23 +692,12 @@ fn catalog_abi_filter_summarizes_repeated_mismatches_per_load() {
         backend.host_abi.schema_version = 2;
         fixture.backends.push(backend);
     }
-    for _ in 0..2 {
-        let mut catalog = fixture.clone();
-        let notes = super::filter_forward_compatible_catalog(&mut catalog);
-        assert_eq!(catalog.backends.len(), 1);
-        assert_eq!(catalog.backends[0].id, "hip-radeon");
-        assert_eq!(notes.len(), 1, "one summary per load, not per backend");
-        assert!(notes[0].contains("700 backend packs"), "{notes:?}");
-        assert!(notes[0].contains("2: 700"), "{notes:?}");
-        assert!(notes[0].contains(&format!("supports {BACKEND_HOST_ABI_SCHEMA_VERSION}")));
-        super::validate_model_catalog(&catalog, "fixture").unwrap();
-    }
     let parsed = parse_model_catalog(&serde_json::to_string(&fixture).unwrap(), "fixture").unwrap();
     assert_eq!(parsed.backends.len(), 1);
 }
 
 #[test]
-fn catalog_abi_summary_keeps_other_compatibility_diagnostics() {
+fn catalog_filters_unknown_vendors_alongside_abi_mismatches() {
     let contents = catalog_json_with_backends(&valid_hip_backend_json());
     let mut catalog: ModelCatalog = serde_json::from_str(&contents).unwrap();
     for schema in [2, BACKEND_HOST_ABI_SCHEMA_VERSION + 1] {
@@ -735,16 +710,9 @@ fn catalog_abi_summary_keeps_other_compatibility_diagnostics() {
     unknown.id = "future-vendor".to_string();
     unknown.vendor = CatalogBackendVendor::Unknown;
     catalog.backends.push(unknown);
-    let notes = super::filter_forward_compatible_catalog(&mut catalog);
+    super::filter_forward_compatible_catalog(&mut catalog);
     assert_eq!(catalog.backends.len(), 1);
-    assert_eq!(notes.len(), 2);
-    assert!(notes.iter().any(|note| note.contains("future-vendor")));
-    let summary = notes
-        .iter()
-        .find(|note| note.contains("2 backend packs"))
-        .unwrap();
-    assert!(summary.contains("2: 1"));
-    assert!(summary.contains(&format!("{}: 1", BACKEND_HOST_ABI_SCHEMA_VERSION + 1)));
+    assert_eq!(catalog.backends[0].id, "hip-radeon");
 }
 
 #[test]
@@ -1795,7 +1763,7 @@ fn preview_local_catalog_file_never_writes_the_shared_cache() {
     // signature/epoch sidecars) -- that shared cache is what a REAL installed
     // OpenASR binary reads as its offline fallback, and the repo's full
     // catalog.json intentionally carries staged (unreleased) entries. See
-    // RELEASING.md#catalog-compatibility.
+    // docs/RELEASING.md#catalog-compatibility.
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../model-registry");
     let temp = tempfile::tempdir().unwrap();
     let catalog_path = temp.path().join("catalog.json");
@@ -2271,7 +2239,7 @@ fn signed_cache_miss_does_not_substitute_embedded_for_custom_source() {
 
 #[test]
 fn embedded_catalog_degrades_instead_of_bricking_on_epoch_rollback() {
-    // Embedded fallback (RELEASING.md#catalog-compatibility): this
+    // Embedded fallback (docs/RELEASING.md#catalog-compatibility): this
     // machine's recorded floor sits above the embedded snapshot's own epoch --
     // e.g. an older release reinstalled over a newer one, or (the actual
     // forensic root cause of the 2026-07-16 incident) a dev/test tool
@@ -2360,7 +2328,7 @@ fn bundled_local_catalog_degrades_instead_of_bricking_on_epoch_rollback() {
 
 // ---- 2026-07-16 incident regression matrix: the exact repo catalog.json +
 // signature from the epoch that traces to the cache-pollution incident (see
-// RELEASING.md#catalog-compatibility), plus the corrected root-cause scenario
+// docs/RELEASING.md#catalog-compatibility), plus the corrected root-cause scenario
 // (a full, non-public catalog projection ending up in the shared cache).
 
 fn incident_fixture_path(name: &str) -> PathBuf {

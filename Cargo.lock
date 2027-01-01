@@ -1744,7 +1744,6 @@ dependencies = [
  "sha2",
  "tempfile",
  "tokio",
- "toml",
  "tower",
  "windows-sys 0.101.0",
 ]
@@ -1808,7 +1807,6 @@ dependencies = [
 name = "openasr-ffi"
 version = "0.3.0"
 dependencies = [
- "hound",
  "openasr-client",
  "openasr-core",
  "openasr-server",
@@ -1838,6 +1836,7 @@ dependencies = [
  "hex",
  "mime",
  "openasr-core",
+ "openasr-server",
  "rcgen",
  "rustls",
  "serde",

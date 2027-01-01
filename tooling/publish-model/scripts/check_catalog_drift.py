@@ -42,7 +42,6 @@ FAMILY_DOC_KEYWORDS = {
     "dolphin": "dolphin",
     "xasr-zipformer": "x-asr",
     "parakeet": "parakeet",
-    "wav2vec2": "wav2vec2",
     "sensevoice": "sensevoice",
     "firered-aed": "firered",
     "firered2-llm": "fireredasr2-llm",
@@ -88,7 +87,7 @@ FAMILY_COUNT_RE = re.compile(
 
 # Docs checked for a stale "N families" literal against the actual family
 # count (len(MODEL_FAMILY_CAPABILITIES), the generated Rust inventory SSOT).
-FAMILY_COUNT_DOCS = ("README.md", "ARCHITECTURE.md")
+FAMILY_COUNT_DOCS = ("README.md", "docs/ARCHITECTURE.md")
 
 
 def load_json(path: Path) -> dict:

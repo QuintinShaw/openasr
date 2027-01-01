@@ -2,7 +2,6 @@
 //! Pure code-motion from `lib.rs`; shared crate-root items come via `use crate::*`.
 
 use std::{
-    io::Write,
     path::{Path, PathBuf},
     str::FromStr,
     sync::Arc,
@@ -20,8 +19,8 @@ use openasr_core::{
     LongFormOptions, ModelResolutionError, NativeAsrError, NativeAsrExecutor,
     NativeAsrHardwareTarget, NativeAsrOfflineRequest, NativeBackendExecutor,
     NativeRuntimeModelIdSource, PhraseBiasConfig, ResponseFormat, RuntimeModelResolutionError,
-    Transcription, TranscriptionRequest, TranscriptionTask, add_segment_word_timestamps,
-    align_plain_transcript_to_audio, config::MAX_INFERENCE_THREADS,
+    Transcription, TranscriptionInput, TranscriptionRequest, TranscriptionTask,
+    add_segment_word_timestamps, align_plain_transcript_to_audio, config::MAX_INFERENCE_THREADS,
     load_native_wav_16khz_mono_f32_v0, native_runtime_model_adapter_for_path, parse_model_ref,
     prepare_audio_input, refine_existing_transcription_timeline, render_transcription,
     resolve_runtime_model_ref, runtime_registry,
@@ -153,8 +152,10 @@ pub(crate) async fn transcriptions(
     Extension(distribution): Extension<DistributionContext>,
     multipart: Result<Multipart, MultipartRejection>,
 ) -> Result<Response, ApiError> {
-    let remote_compute_client = is_remote_compute_client_request(&headers, &auth);
     if query.stream.unwrap_or(false) {
+        let remote_compute_client = auth
+            .read_pairing(&headers, ServerAuth::authorizes_remote_compute_client)
+            .await?;
         return crate::realtime::stream_transcription(
             runtime,
             distribution,
@@ -212,115 +213,134 @@ pub(crate) async fn precise_timeline(
         ));
     }
     let parsed = parse_precise_timeline_multipart(multipart).await?;
-    let remote_compute_client = is_remote_compute_client_request(&headers, &auth);
+    let remote_compute_client = auth
+        .read_pairing(&headers, ServerAuth::authorizes_remote_compute_client)
+        .await?;
     reject_device_token_return_speaker_embeddings(
         parsed.return_speaker_embeddings,
         remote_compute_client,
     )?;
+    let PreciseTimelineUpload {
+        transcription_id,
+        audio_path,
+        audio_temp,
+        transcript,
+        language_hint,
+        keep_word_timestamps,
+        execution_target,
+        response_format,
+        ..
+    } = parsed;
     let execution_services = Arc::clone(&distribution.native_execution_services);
     let backend = runtime.backend;
     let ffmpeg_bin = runtime.ffmpeg_bin.clone();
     let ffmpeg_bin_explicit = runtime.ffmpeg_bin_explicit;
-    let response_format = parsed.response_format;
-    let (execution_context, mut control_cleanup) = admit_file_request(
-        &runtime,
-        &distribution,
-        &auth,
-        &headers,
-        parsed.transcription_id.as_deref(),
-    )
-    .await?;
-    // Acquire before spawning: disconnect may drop the HTTP future before the
-    // blocking worker starts. The worker must retain visible native occupancy.
-    let admission = runtime.acquire_native_auxiliary_execution(
-        "precise-timeline",
-        execution_context.request_id.as_deref(),
-    )?;
-    let completion = AuxiliaryExecutionCompletion {
-        admission: Some(admission),
-        runtime: runtime.clone(),
-        distribution: distribution.clone(),
-    };
-    let worker_context = execution_context.clone();
-    let result = tokio::task::spawn_blocking(move || {
-        let _completion = completion;
-        if worker_context.is_canceled() {
-            return Err(ApiError::Backend(
-                openasr_core::BackendError::TranscriptionCanceled,
-            ));
-        }
-        let prepared = prepare_audio_input(
-            &parsed.audio_path,
-            &AudioPreparationOptions::new(backend)
-                .with_ffmpeg_bin(ffmpeg_bin)
-                .with_ffmpeg_bin_explicit(ffmpeg_bin_explicit)
-                .with_native_non_wav_conversion(true),
-        )
-        .map_err(ApiError::AudioPreparation)?;
-        let samples = if let Some(shared) = prepared.shared_samples() {
-            shared
-        } else {
-            Arc::new(
-                load_native_wav_16khz_mono_f32_v0(
-                    prepared.path(),
+    let worker_runtime = runtime.clone();
+    let worker_distribution = distribution.clone();
+    let job = FileTranscriptionJob::new(
+        runtime,
+        distribution,
+        audio_temp,
+        transcription_id,
+        None,
+        None,
+    );
+    let audio_keepalive = Arc::clone(&job.upload);
+    let (refined, _) = job
+        .run(&auth, &headers, move |execution_context| {
+            let runtime = worker_runtime;
+            let distribution = worker_distribution;
+            async move {
+                // Acquire before spawning: disconnect may drop the HTTP future
+                // before the blocking worker starts. The worker must retain
+                // visible native occupancy.
+                let admission = runtime.acquire_native_auxiliary_execution(
                     "precise-timeline",
-                    "precise-timeline audio",
-                )
-                .map_err(|error| {
-                    ApiError::BadRequest(format!(
-                        "Could not load prepared audio for precise timeline: {error}"
-                    ))
-                })?,
-            )
-        };
-        if samples.is_empty() {
-            return Err(ApiError::BadRequest(
-                "Uploaded audio decoded to zero samples; cannot refine timeline".into(),
-            ));
-        }
-        // Keep the upload temp path alive across prepare + load.
-        let _audio_keepalive = parsed.audio_temp;
-        let target = if openasr_core::backend_distribution::supervised_cpu_only() {
-            ExecutionTarget::Cpu
-        } else {
-            parsed.execution_target.unwrap_or_default()
-        };
-        match parsed.transcript {
-            PreciseTimelineTranscript::Timed(transcription) => {
-                refine_existing_transcription_timeline(
-                    *transcription,
-                    samples.as_slice(),
-                    execution_services.as_ref(),
-                    target,
-                    parsed.language_hint.as_deref(),
-                    parsed.keep_word_timestamps,
-                    &worker_context,
-                )
-                .map_err(ApiError::Backend)
+                    execution_context.request_id.as_deref(),
+                )?;
+                tokio::task::spawn_blocking(move || {
+                    let _completion = AuxiliaryExecutionCompletion {
+                        admission: Some(admission),
+                        runtime,
+                        distribution,
+                    };
+                    if execution_context.is_canceled() {
+                        return Err(ApiError::Backend(
+                            openasr_core::BackendError::TranscriptionCanceled,
+                        ));
+                    }
+                    let prepared = prepare_audio_input(
+                        &audio_path,
+                        &AudioPreparationOptions::new(backend)
+                            .with_ffmpeg_bin(ffmpeg_bin)
+                            .with_ffmpeg_bin_explicit(ffmpeg_bin_explicit)
+                            .with_native_non_wav_conversion(true),
+                    )
+                    .map_err(ApiError::AudioPreparation)?;
+                    let samples = if let Some(shared) = prepared.shared_samples() {
+                        shared
+                    } else {
+                        Arc::new(
+                            load_native_wav_16khz_mono_f32_v0(
+                                prepared.path(),
+                                "precise-timeline",
+                                "precise-timeline audio",
+                            )
+                            .map_err(|error| {
+                                ApiError::BadRequest(format!(
+                                    "Could not load prepared audio for precise timeline: {error}"
+                                ))
+                            })?,
+                        )
+                    };
+                    if samples.is_empty() {
+                        return Err(ApiError::BadRequest(
+                            "Uploaded audio decoded to zero samples; cannot refine timeline".into(),
+                        ));
+                    }
+                    let _audio_keepalive = audio_keepalive;
+                    let target = if openasr_core::backend_distribution::supervised_cpu_only() {
+                        ExecutionTarget::Cpu
+                    } else {
+                        execution_target.unwrap_or_default()
+                    };
+                    let result = match transcript {
+                        PreciseTimelineTranscript::Timed(transcription) => {
+                            refine_existing_transcription_timeline(
+                                *transcription,
+                                samples.as_slice(),
+                                execution_services.as_ref(),
+                                target,
+                                language_hint.as_deref(),
+                                keep_word_timestamps,
+                                &execution_context,
+                            )
+                            .map_err(ApiError::Backend)
+                        }
+                        PreciseTimelineTranscript::Plain(text) => align_plain_transcript_to_audio(
+                            text,
+                            samples.as_slice(),
+                            execution_services.as_ref(),
+                            target,
+                            language_hint.as_deref(),
+                            keep_word_timestamps,
+                            &execution_context,
+                        )
+                        .map_err(ApiError::Backend),
+                    };
+                    if execution_context.is_canceled() {
+                        return Err(ApiError::Backend(
+                            openasr_core::BackendError::TranscriptionCanceled,
+                        ));
+                    }
+                    result
+                })
+                .await
+                .map_err(ApiError::BackendJoin)?
             }
-            PreciseTimelineTranscript::Plain(text) => align_plain_transcript_to_audio(
-                text,
-                samples.as_slice(),
-                execution_services.as_ref(),
-                target,
-                parsed.language_hint.as_deref(),
-                parsed.keep_word_timestamps,
-                &worker_context,
-            )
-            .map_err(ApiError::Backend),
-        }
-    })
-    .await
-    .map_err(ApiError::BackendJoin)?;
-    if let Some(cleanup) = control_cleanup.as_mut() {
-        cleanup.disarm();
-    }
-    if execution_context.is_canceled() {
-        return Err(ApiError::Backend(
-            openasr_core::BackendError::TranscriptionCanceled,
-        ));
-    }
-    let refined = result?;
+        })
+        .await;
+    let refined = refined?;
     let rendered = render_transcription(&refined, response_format).map_err(ApiError::Serialize)?;
     let content_type = match response_format {
         ResponseFormat::Json | ResponseFormat::VerboseJson => mime::APPLICATION_JSON.as_ref(),
@@ -346,10 +366,7 @@ pub(crate) struct AuxiliaryExecutionCompletion {
 impl Drop for AuxiliaryExecutionCompletion {
     fn drop(&mut self) {
         drop(self.admission.take());
-        schedule_apply_pending_idle_switch_when_native_idle(
-            self.runtime.clone(),
-            self.distribution.clone(),
-        );
+        apply_or_schedule_idle_switch_blocking(self.runtime.clone(), self.distribution.clone());
     }
 }
 
@@ -409,55 +426,30 @@ async fn parse_precise_timeline_multipart(
     let mut audio_temp: Option<tempfile::TempPath> = None;
     let mut transcript_json: Option<String> = None;
     let mut transcript_plain: Option<String> = None;
-    let mut language_hint: Option<String> = None;
     let mut keep_word_timestamps = true;
-    let mut execution_target: Option<ExecutionTarget> = None;
-    let mut response_format = ResponseFormat::VerboseJson;
-    let mut return_speaker_embeddings = false;
-    let mut transcription_id = None;
+    let mut common = CommonMultipartFields::default();
 
     while let Some(field) = multipart.next_field().await.map_err(ApiError::Multipart)? {
         let name = field.name().unwrap_or_default().to_string();
+        if name == "file" {
+            audio_temp = Some(receive_uploaded_file(field).await?.temp);
+            continue;
+        }
+        if CommonMultipartFields::is_common_field(&name) {
+            let value = field.text().await.map_err(ApiError::Multipart)?;
+            common.ingest(&name, &value)?;
+            continue;
+        }
         match name.as_str() {
-            "file" => {
-                let file_name = field.file_name().map(ToOwned::to_owned);
-                let suffix = file_name
-                    .as_deref()
-                    .and_then(safe_extension_suffix)
-                    .unwrap_or_default();
-                audio_temp = Some(write_upload_temp_file_streaming(field, &suffix).await?);
-            }
             "transcript_json" => {
                 transcript_json = Some(field.text().await.map_err(ApiError::Multipart)?);
-            }
-            "transcription_id" => {
-                let value = field.text().await.map_err(ApiError::Multipart)?;
-                let trimmed = value.trim();
-                transcription_id = (!trimmed.is_empty()).then(|| trimmed.to_string());
             }
             "transcript" => {
                 transcript_plain = Some(field.text().await.map_err(ApiError::Multipart)?);
             }
-            "language" => {
-                let value = field.text().await.map_err(ApiError::Multipart)?;
-                let trimmed = value.trim();
-                language_hint = (!trimmed.is_empty()).then(|| trimmed.to_string());
-            }
             "word_timestamps" => {
                 let value = field.text().await.map_err(ApiError::Multipart)?;
                 keep_word_timestamps = parse_bool_field("word_timestamps", &value)?;
-            }
-            "execution_target" => {
-                let value = field.text().await.map_err(ApiError::Multipart)?;
-                execution_target = Some(parse_execution_target_field(&value)?);
-            }
-            "response_format" => {
-                let value = field.text().await.map_err(ApiError::Multipart)?;
-                response_format = ResponseFormat::from_str(&value).map_err(ApiError::Format)?;
-            }
-            "return_speaker_embeddings" => {
-                let value = field.text().await.map_err(ApiError::Multipart)?;
-                return_speaker_embeddings = parse_bool_field("return_speaker_embeddings", &value)?;
             }
             _ => {
                 // Ignore unknown fields for forward compatibility.
@@ -466,11 +458,19 @@ async fn parse_precise_timeline_multipart(
         }
     }
 
+    let CommonMultipartFields {
+        transcription_id,
+        language,
+        execution_target,
+        response_format,
+        return_speaker_embeddings,
+    } = common;
+    let response_format = response_format.unwrap_or(ResponseFormat::VerboseJson);
     let (audio_temp, transcript) = finalize_precise_timeline_fields(
         audio_temp,
         transcript_json.as_deref(),
         transcript_plain.as_deref(),
-        language_hint.clone(),
+        language.clone(),
     )?;
     let audio_path = audio_temp.to_path_buf();
 
@@ -479,7 +479,7 @@ async fn parse_precise_timeline_multipart(
         audio_path,
         audio_temp,
         transcript,
-        language_hint,
+        language_hint: language,
         keep_word_timestamps,
         execution_target,
         response_format,
@@ -642,8 +642,10 @@ pub(crate) async fn translations(
     Extension(distribution): Extension<DistributionContext>,
     multipart: Result<Multipart, MultipartRejection>,
 ) -> Result<Response, ApiError> {
-    let remote_compute_client = is_remote_compute_client_request(&headers, &auth);
     if query.stream.unwrap_or(false) {
+        let remote_compute_client = auth
+            .read_pairing(&headers, ServerAuth::authorizes_remote_compute_client)
+            .await?;
         return crate::realtime::stream_transcription(
             runtime,
             distribution,
@@ -790,7 +792,9 @@ pub(crate) async fn transcription_progress_by_id(
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
     let owner = distribution.transcription_owner(&id);
-    let caller = auth.pairing_device_id_for_headers(&headers);
+    let caller = auth
+        .read_pairing(&headers, ServerAuth::pairing_device_id_for_headers)
+        .await?;
     if !caller_may_control_transcription(
         owner.as_deref(),
         caller.as_deref(),
@@ -957,18 +961,28 @@ async fn wait_for_file_admission(
     }
 }
 
-fn record_file_operator_run(
+async fn record_file_operator_run(
     runtime: &ServerRuntime,
     distribution: &DistributionContext,
     auth: &ServerAuth,
     headers: &HeaderMap,
     started: Instant,
-    success: bool,
     error_type: Option<&str>,
 ) {
-    let device_name = auth
-        .pairing_device_id_for_headers(headers)
-        .unwrap_or_else(|| "operator".to_string());
+    let device_name = match auth
+        .read_pairing(headers, ServerAuth::pairing_device_id_for_headers)
+        .await
+    {
+        Ok(device_id) => device_id.unwrap_or_else(|| "operator".to_string()),
+        Err(error) => {
+            eprintln!("openasr-server: could not record file run: {error}");
+            schedule_apply_pending_idle_switch_when_native_idle(
+                runtime.clone(),
+                distribution.clone(),
+            );
+            return;
+        }
+    };
     let started_at = SystemTime::now()
         .checked_sub(started.elapsed())
         .unwrap_or_else(SystemTime::now);
@@ -980,7 +994,7 @@ fn record_file_operator_run(
             started_at,
             duration: started.elapsed(),
             kind: "file".to_string(),
-            success,
+            success: error_type.is_none(),
             error_type: error_type.map(str::to_string),
         });
     schedule_apply_pending_idle_switch_when_native_idle(runtime.clone(), distribution.clone());
@@ -1020,7 +1034,7 @@ pub(crate) fn caller_may_control_transcription(
     }
 }
 
-fn require_transcription_control(
+async fn require_transcription_control(
     distribution: &DistributionContext,
     auth: &crate::ServerAuth,
     headers: &HeaderMap,
@@ -1028,7 +1042,9 @@ fn require_transcription_control(
 ) -> Result<Arc<openasr_core::TranscriptionControl>, ApiError> {
     let control = active_transcription_control(distribution, id)?;
     let owner = distribution.transcription_owner(id);
-    let caller = auth.pairing_device_id_for_headers(headers);
+    let caller = auth
+        .read_pairing(headers, ServerAuth::pairing_device_id_for_headers)
+        .await?;
     if !caller_may_control_transcription(
         owner.as_deref(),
         caller.as_deref(),
@@ -1052,7 +1068,7 @@ pub(crate) async fn cancel_transcription_job(
     Extension(distribution): Extension<DistributionContext>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    let control = require_transcription_control(&distribution, &auth, &headers, &id)?;
+    let control = require_transcription_control(&distribution, &auth, &headers, &id).await?;
     control.request_cancel();
     if runtime.native_execution.remote_policy().is_file_queued(&id) {
         runtime.native_execution.remote_policy().cancel_file(&id);
@@ -1069,7 +1085,9 @@ pub(crate) async fn pause_transcription_job(
     Extension(distribution): Extension<DistributionContext>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    require_transcription_control(&distribution, &auth, &headers, &id)?.request_pause();
+    require_transcription_control(&distribution, &auth, &headers, &id)
+        .await?
+        .request_pause();
     control_body_response(id, "paused")
 }
 
@@ -1082,177 +1100,200 @@ pub(crate) async fn resume_transcription_job(
     Extension(distribution): Extension<DistributionContext>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    require_transcription_control(&distribution, &auth, &headers, &id)?.request_resume();
+    require_transcription_control(&distribution, &auth, &headers, &id)
+        .await?
+        .request_resume();
     control_body_response(id, "running")
 }
 
-pub(crate) struct FileTranscriptionOutcome {
-    pub transcription: openasr_core::Transcription,
-    pub history_request: TranscriptionRequest,
-    pub request_receipt: Option<openasr_core::NativeExecutionReceiptCollector>,
-}
-
-/// Shared ownership, FIFO admission and disconnect cleanup for file compute.
-async fn admit_file_request(
-    runtime: &ServerRuntime,
-    distribution: &DistributionContext,
-    auth: &ServerAuth,
-    headers: &HeaderMap,
-    id: Option<&str>,
-) -> Result<
-    (
-        openasr_core::RequestExecutionContext,
-        Option<ActiveTranscriptionCleanup>,
-    ),
-    ApiError,
-> {
-    let Some(id) = id else {
-        if !runtime.native_execution.remote_policy().admits_new_tasks() {
-            return Err(ApiError::Conflict(PENDING_IDLE_SWITCH_MESSAGE.to_string()));
-        }
-        if file_slot_occupied(runtime, None) {
-            return Err(ApiError::Busy(SERVER_BUSY_MESSAGE.to_string()));
-        }
-        return Ok((
-            openasr_core::RequestExecutionContext::uncancellable(
-                "client did not register a transcription id",
-            ),
-            None,
-        ));
-    };
-    let owner = auth.pairing_device_id_for_headers(headers);
-    let control = register_active_transcription(distribution, id, owner.as_deref())?;
-    let cleanup = ActiveTranscriptionCleanup::new(
-        Some(runtime.clone()),
-        distribution.clone(),
-        runtime.native_execution.remote_policy().clone(),
-        id.to_string(),
-        Arc::clone(&control),
-    );
-    wait_for_file_admission(runtime, id, &control).await?;
-    Ok((
-        openasr_core::RequestExecutionContext::new(Some(id.to_string()), control),
-        Some(cleanup),
-    ))
-}
-
-/// Shared file-job admission, cancel control, decode, and finish_file Drop
-/// guard. JSON and `?stream=true` both go through this so stream cannot skip
-/// the FIFO, owner registry, or abort cleanup.
-pub(crate) async fn transcribe_parsed_file(
+/// Owns one file job's upload temp file, control registration and removal,
+/// FIFO/native admission, disconnect cancellation, and terminal receipt.
+/// JSON, SSE, and precise timeline only supply their audio work and format
+/// the returned transcription.
+pub(crate) struct FileTranscriptionJob {
     runtime: ServerRuntime,
-    headers: HeaderMap,
-    auth: ServerAuth,
     distribution: DistributionContext,
-    parsed: ParsedTranscriptionRequest,
+    transcription_id: Option<String>,
     request_attempt_id: Option<openasr_core::RequestAttemptId>,
     request_receipt: Option<openasr_core::NativeExecutionReceiptCollector>,
-) -> Result<FileTranscriptionOutcome, ApiError> {
-    let history_request = parsed.request.clone();
-    let _uploaded_file = parsed._uploaded_file;
-    let run_started = Instant::now();
-    let (mut execution_context, mut control_cleanup) = match admit_file_request(
-        &runtime,
-        &distribution,
-        &auth,
-        &headers,
-        parsed.transcription_id.as_deref(),
-    )
-    .await
-    {
-        Ok(admitted) => admitted,
-        Err(error) => {
-            if matches!(
-                error,
-                ApiError::Backend(openasr_core::BackendError::TranscriptionCanceled)
-            ) {
-                record_file_operator_run(
-                    &runtime,
-                    &distribution,
-                    &auth,
-                    &headers,
-                    run_started,
-                    false,
-                    Some("canceled"),
-                );
-            }
-            return Err(error);
+    execution_context: Option<Arc<openasr_core::RequestExecutionContext>>,
+    cleanup: Option<ActiveTranscriptionCleanup>,
+    /// Stops an unregistered request when its client disconnects.
+    cancel_on_drop: Option<Arc<openasr_core::TranscriptionControl>>,
+    upload: Arc<tempfile::TempPath>,
+}
+
+impl Drop for FileTranscriptionJob {
+    fn drop(&mut self) {
+        if let Some(control) = self.cancel_on_drop.take() {
+            control.request_cancel();
         }
-    };
-    if let Some(request_attempt_id) = request_attempt_id {
-        execution_context = execution_context.with_request_attempt_id(request_attempt_id);
     }
-    if let Some(receipt) = request_receipt.as_ref() {
-        execution_context = execution_context.with_native_execution_receipt(receipt.clone());
+}
+
+impl FileTranscriptionJob {
+    fn new(
+        runtime: ServerRuntime,
+        distribution: DistributionContext,
+        upload: tempfile::TempPath,
+        transcription_id: Option<String>,
+        request_attempt_id: Option<openasr_core::RequestAttemptId>,
+        request_receipt: Option<openasr_core::NativeExecutionReceiptCollector>,
+    ) -> Self {
+        Self {
+            runtime,
+            distribution,
+            transcription_id,
+            request_attempt_id,
+            request_receipt,
+            execution_context: None,
+            cleanup: None,
+            cancel_on_drop: None,
+            upload: Arc::new(upload),
+        }
     }
-    let execution_context = Arc::new(execution_context);
-    let transcription = match transcribe_with_runtime_and_catalog(
-        runtime.clone(),
-        parsed.request,
-        Arc::clone(&execution_context),
-        Some(distribution.clone()),
-    )
-    .await
+
+    fn configure_execution_context(
+        &self,
+        mut execution_context: openasr_core::RequestExecutionContext,
+    ) -> Arc<openasr_core::RequestExecutionContext> {
+        if let Some(request_attempt_id) = self.request_attempt_id {
+            execution_context = execution_context.with_request_attempt_id(request_attempt_id);
+        }
+        if let Some(receipt) = self.request_receipt.as_ref() {
+            execution_context = execution_context.with_native_execution_receipt(receipt.clone());
+        }
+        Arc::new(execution_context)
+    }
+
+    async fn admit(
+        &mut self,
+        auth: &ServerAuth,
+        headers: &HeaderMap,
+    ) -> Result<Arc<openasr_core::RequestExecutionContext>, ApiError> {
+        let Some(id) = self.transcription_id.clone() else {
+            if !self
+                .runtime
+                .native_execution
+                .remote_policy()
+                .admits_new_tasks()
+            {
+                return Err(ApiError::Conflict(PENDING_IDLE_SWITCH_MESSAGE.to_string()));
+            }
+            if file_slot_occupied(&self.runtime, None) {
+                return Err(ApiError::Busy(SERVER_BUSY_MESSAGE.to_string()));
+            }
+            let control = Arc::new(openasr_core::TranscriptionControl::new());
+            self.cancel_on_drop = Some(Arc::clone(&control));
+            let execution_context = self.configure_execution_context(
+                openasr_core::RequestExecutionContext::new(None, control),
+            );
+            self.execution_context = Some(Arc::clone(&execution_context));
+            return Ok(execution_context);
+        };
+        let owner = auth
+            .read_pairing(headers, ServerAuth::pairing_device_id_for_headers)
+            .await?;
+        let control = register_active_transcription(&self.distribution, &id, owner.as_deref())?;
+        let cleanup = ActiveTranscriptionCleanup::new(
+            Some(self.runtime.clone()),
+            self.distribution.clone(),
+            self.runtime.native_execution.remote_policy().clone(),
+            id.clone(),
+            Arc::clone(&control),
+        );
+        wait_for_file_admission(&self.runtime, &id, &control).await?;
+        let execution_context = self.configure_execution_context(
+            openasr_core::RequestExecutionContext::new(Some(id), control),
+        );
+        self.execution_context = Some(Arc::clone(&execution_context));
+        self.cleanup = Some(cleanup);
+        Ok(execution_context)
+    }
+
+    fn finish(
+        mut self,
+        result: Result<Transcription, ApiError>,
+    ) -> Result<Transcription, ApiError> {
+        let canceled = self
+            .execution_context
+            .as_ref()
+            .is_some_and(|execution_context| execution_context.is_canceled());
+        self.cancel_on_drop = None;
+        if let Some(cleanup) = self.cleanup.as_mut() {
+            cleanup.disarm();
+        }
+        let terminal = if result.is_ok() {
+            openasr_core::RequestExecutionTerminal::Succeeded
+        } else if canceled {
+            openasr_core::RequestExecutionTerminal::Canceled
+        } else {
+            openasr_core::RequestExecutionTerminal::Failed
+        };
+        if let Some(receipt) = self.request_receipt.as_ref() {
+            receipt.record_terminal(terminal);
+        }
+        if canceled && result.is_err() {
+            Err(ApiError::Backend(
+                openasr_core::BackendError::TranscriptionCanceled,
+            ))
+        } else {
+            result
+        }
+    }
+
+    /// Runs one admitted unit of file work. The flag reports whether the job
+    /// was admitted, which decides if a failure counts as an operator run.
+    async fn run<F, Fut>(
+        mut self,
+        auth: &ServerAuth,
+        headers: &HeaderMap,
+        work: F,
+    ) -> (Result<Transcription, ApiError>, bool)
+    where
+        F: FnOnce(Arc<openasr_core::RequestExecutionContext>) -> Fut,
+        Fut: std::future::Future<Output = Result<Transcription, ApiError>>,
     {
-        Ok(transcription) => {
-            if let Some(receipt) = request_receipt.as_ref() {
-                receipt.record_terminal(openasr_core::RequestExecutionTerminal::Succeeded);
+        let execution_context = match self.admit(auth, headers).await {
+            Ok(execution_context) => execution_context,
+            Err(error) => return (Err(error), false),
+        };
+        let result = work(execution_context).await;
+        (self.finish(result), true)
+    }
+
+    /// Transcribes the upload for the JSON and SSE routes and writes the
+    /// operator run. Precise timeline is not an operator run and uses `run`.
+    pub(crate) async fn transcribe(
+        self,
+        auth: &ServerAuth,
+        headers: &HeaderMap,
+        request: TranscriptionRequest,
+    ) -> Result<Transcription, ApiError> {
+        let runtime = self.runtime.clone();
+        let distribution = self.distribution.clone();
+        let started = Instant::now();
+        let (result, admitted) = self
+            .run(auth, headers, |execution_context| {
+                transcribe_with_runtime_and_catalog(
+                    runtime.clone(),
+                    request,
+                    execution_context,
+                    Some(distribution.clone()),
+                )
+            })
+            .await;
+        let error_type = match &result {
+            Ok(_) => None,
+            Err(ApiError::Backend(openasr_core::BackendError::TranscriptionCanceled)) => {
+                Some("canceled")
             }
-            if let Some(cleanup) = control_cleanup.as_mut() {
-                cleanup.disarm();
-            }
-            record_file_operator_run(
-                &runtime,
-                &distribution,
-                &auth,
-                &headers,
-                run_started,
-                true,
-                None,
-            );
-            transcription
-        }
-        Err(error) => {
-            if let Some(cleanup) = control_cleanup.as_mut() {
-                cleanup.disarm();
-            }
-            if execution_context.is_canceled() {
-                if let Some(receipt) = request_receipt.as_ref() {
-                    receipt.record_terminal(openasr_core::RequestExecutionTerminal::Canceled);
-                }
-                record_file_operator_run(
-                    &runtime,
-                    &distribution,
-                    &auth,
-                    &headers,
-                    run_started,
-                    false,
-                    Some("canceled"),
-                );
-                return Err(ApiError::Backend(
-                    openasr_core::BackendError::TranscriptionCanceled,
-                ));
-            }
-            if let Some(receipt) = request_receipt.as_ref() {
-                receipt.record_terminal(openasr_core::RequestExecutionTerminal::Failed);
-            }
-            record_file_operator_run(
-                &runtime,
-                &distribution,
-                &auth,
-                &headers,
-                run_started,
-                false,
-                Some("error"),
-            );
-            return Err(error);
-        }
-    };
-    Ok(FileTranscriptionOutcome {
-        transcription,
-        history_request,
-        request_receipt,
-    })
+            Err(_) if admitted => Some("error"),
+            Err(_) => return result,
+        };
+        record_file_operator_run(&runtime, &distribution, auth, headers, started, error_type).await;
+        result
+    }
 }
 
 /// Shared non-streaming transcription/translation core. `task_override` forces
@@ -1267,12 +1308,7 @@ async fn run_offline_transcription(
     task_override: Option<TranscriptionTask>,
     request_attempt_id: openasr_core::RequestAttemptId,
 ) -> Result<Response, ApiError> {
-    let home = distribution.openasr_home()?;
-    let catalog = if runtime.backend == BackendKind::Mock {
-        load_runtime_model_catalog(distribution.catalog_source(), &home)?
-    } else {
-        None
-    };
+    let (home, catalog) = http_upload_catalog(distribution.clone(), runtime.backend).await?;
     let upload_ingest_started = Instant::now();
     let parsed = parse_transcription_multipart(multipart, runtime.backend, catalog.as_ref()).await;
     let upload_ingest_duration = upload_ingest_started.elapsed();
@@ -1290,7 +1326,9 @@ async fn run_offline_transcription(
             upload_ingest_duration,
         );
     }
-    let remote_compute_client = is_remote_compute_client_request(&headers, &auth);
+    let remote_compute_client = auth
+        .read_pairing(&headers, ServerAuth::authorizes_remote_compute_client)
+        .await?;
     if remote_compute_client {
         apply_remote_compute_client_request_policy(&mut parsed.request);
     }
@@ -1303,10 +1341,9 @@ async fn run_offline_transcription(
             "The 'stream' form field is not supported. SSE streaming on this server is the OpenASR realtime protocol, enabled with the '?stream=true' query parameter, and does not emit OpenAI transcript.text.* events -- OpenAI SDK stream=True calls cannot parse it. Retry without 'stream' for a complete response, or POST to /v1/audio/transcriptions?stream=true and handle OpenASR realtime events.".to_string(),
         ));
     }
-    parsed.apply_transcription_preferences(
-        remote_compute_client,
-        load_transcription_preferences(&home).as_ref(),
-    )?;
+    let preferences =
+        blocking_request(move || Ok::<_, ApiError>(load_transcription_preferences(&home))).await?;
+    parsed.apply_transcription_preferences(remote_compute_client, preferences.as_ref())?;
     // The translations alias forces translate over the body/preferences.
     if let Some(task) = task_override {
         parsed.request.task = Some(task);
@@ -1316,42 +1353,36 @@ async fn run_offline_transcription(
     } else {
         openasr_core::RequestSource::ServerTranscribe
     };
-    if runtime.backend == BackendKind::Native {
-        parsed.request.serve_batch_max_native_sessions = Some(
-            runtime
-                .native_execution
-                .max_concurrent_sessions_per_model()
-                .get(),
-        );
-    }
-    let response_format = parsed.response_format;
-    let FileTranscriptionOutcome {
-        transcription,
-        history_request,
-        request_receipt,
-    } = transcribe_parsed_file(
+    let (job, request, response_format) = parsed.into_file_job(
         runtime.clone(),
-        headers.clone(),
-        auth.clone(),
         distribution.clone(),
-        parsed,
         Some(request_attempt_id),
-        request_receipt,
-    )
-    .await?;
+        request_receipt.clone(),
+    );
+    let history_request = request.clone();
+    let transcription = job.transcribe(&auth, &headers, request).await?;
     let rendered =
         render_transcription(&transcription, response_format).map_err(ApiError::Serialize)?;
+    let truncated = truncated_decodes_header_value(&transcription);
+    let truncated_sources = truncated_source_ranges_header_value(&transcription);
     // History is a best-effort audit side-write: a successful transcription must
     // not fail because the history store could not be written (e.g. a read-only
     // or misconfigured OPENASR_HOME). Log and continue; the realtime path already
     // treats history the same way.
-    let history_id = if !is_remote_compute_client_request(&headers, &auth) {
-        match record_file_transcription_history(
-            &distribution,
-            &history_request,
-            &transcription,
-            response_format,
-        ) {
+    let history_id = if !auth
+        .read_pairing(&headers, ServerAuth::authorizes_remote_compute_client)
+        .await?
+    {
+        match blocking_request(move || {
+            record_file_transcription_history(
+                &distribution,
+                &history_request,
+                &transcription,
+                response_format,
+            )
+        })
+        .await
+        {
             Ok(entry) => entry.map(|entry| entry.id),
             Err(error) => {
                 eprintln!(
@@ -1390,14 +1421,14 @@ async fn run_offline_transcription(
     // `vtt` and `markdown` have nowhere to put it, and a client cannot be asked
     // to guess. The header is set for every format so one check works
     // regardless of what the client asked for.
-    if let Some(value) = truncated_decodes_header_value(&transcription) {
+    if let Some(value) = truncated {
         response_headers.insert(
             "x-openasr-truncated",
             HeaderValue::from_str(&value)
                 .expect("truncation summary is ASCII and valid as a header"),
         );
     }
-    if let Some(value) = truncated_source_ranges_header_value(&transcription) {
+    if let Some(value) = truncated_sources {
         response_headers.insert(
             "x-openasr-truncated-source-ranges",
             HeaderValue::from_str(&value)
@@ -1608,6 +1639,7 @@ mod truncated_header_tests {
 
 // ── History / auth helpers ────────────────────────────────────────────────────
 
+#[cfg(test)]
 pub(crate) fn is_remote_compute_client_request(headers: &HeaderMap, auth: &ServerAuth) -> bool {
     // A paired device credential is the authority boundary. The transport
     // marker remains part of the client wire contract, but it cannot be a
@@ -1691,7 +1723,8 @@ pub(crate) fn record_file_transcription_history(
             model: request.model_id.clone(),
             source_name: request.display_file_name.clone().or_else(|| {
                 request
-                    .input_path
+                    .input
+                    .file_path()?
                     .file_name()?
                     .to_str()
                     .map(ToOwned::to_owned)
@@ -1732,6 +1765,73 @@ pub(crate) struct TranscriptionQuery {
     pub(crate) stream: Option<bool>,
 }
 
+#[derive(Debug)]
+struct ReceivedUpload {
+    file_name: Option<String>,
+    temp: tempfile::TempPath,
+}
+
+/// Shared multipart file reception for file transcription and precise timeline.
+async fn receive_uploaded_file(field: Field<'_>) -> Result<ReceivedUpload, ApiError> {
+    let file_name = field.file_name().map(ToOwned::to_owned);
+    let suffix = file_name
+        .as_deref()
+        .and_then(safe_extension_suffix)
+        .unwrap_or_default();
+    let temp = write_upload_temp_file_streaming(field, &suffix).await?;
+    Ok(ReceivedUpload { file_name, temp })
+}
+
+/// Scalar fields parsed identically by file transcription and precise timeline.
+/// The form structs stay separate; only their shared scalar decoding lives here.
+#[derive(Debug, Default)]
+struct CommonMultipartFields {
+    transcription_id: Option<String>,
+    language: Option<String>,
+    execution_target: Option<ExecutionTarget>,
+    response_format: Option<ResponseFormat>,
+    return_speaker_embeddings: bool,
+}
+
+impl CommonMultipartFields {
+    fn is_common_field(name: &str) -> bool {
+        matches!(
+            name,
+            "transcription_id"
+                | "language"
+                | "execution_target"
+                | "response_format"
+                | "return_speaker_embeddings"
+        )
+    }
+
+    fn ingest(&mut self, name: &str, value: &str) -> Result<(), ApiError> {
+        match name {
+            "transcription_id" => {
+                let trimmed = value.trim();
+                self.transcription_id = (!trimmed.is_empty()).then(|| trimmed.to_string());
+            }
+            "language" => {
+                let trimmed = value.trim();
+                self.language = (!trimmed.is_empty()).then(|| trimmed.to_string());
+            }
+            "execution_target" => {
+                self.execution_target = Some(parse_execution_target_field(value)?);
+            }
+            "response_format" => {
+                self.response_format =
+                    Some(ResponseFormat::from_str(value).map_err(ApiError::Format)?);
+            }
+            "return_speaker_embeddings" => {
+                self.return_speaker_embeddings =
+                    parse_bool_field("return_speaker_embeddings", value)?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
 pub(crate) struct ParsedTranscriptionRequest {
     speaker_segmenter: Option<openasr_core::config::VoiceIdSegmenterPreference>,
     pub(crate) request: TranscriptionRequest,
@@ -1749,10 +1849,28 @@ pub(crate) struct ParsedTranscriptionRequest {
     /// `transcript.text.*` events, so silently ignoring the field would leave
     /// an OpenAI SDK streaming client hanging over a JSON body it never parses.
     pub(crate) stream_form_field: bool,
-    pub(crate) _uploaded_file: tempfile::TempPath,
+    uploaded_file: tempfile::TempPath,
 }
 
 impl ParsedTranscriptionRequest {
+    pub(crate) fn into_file_job(
+        self,
+        runtime: ServerRuntime,
+        distribution: DistributionContext,
+        request_attempt_id: Option<openasr_core::RequestAttemptId>,
+        request_receipt: Option<openasr_core::NativeExecutionReceiptCollector>,
+    ) -> (FileTranscriptionJob, TranscriptionRequest, ResponseFormat) {
+        let job = FileTranscriptionJob::new(
+            runtime,
+            distribution,
+            self.uploaded_file,
+            self.transcription_id,
+            request_attempt_id,
+            request_receipt,
+        );
+        (job, self.request, self.response_format)
+    }
+
     pub(crate) fn apply_transcription_preferences(
         &mut self,
         remote_compute_client: bool,
@@ -1772,14 +1890,12 @@ struct TranscriptionRequestBuilder {
     file_name: Option<String>,
     saw_file: bool,
     uploaded_file: Option<tempfile::TempPath>,
-    transcription_id: Option<String>,
+    common: CommonMultipartFields,
     stream: bool,
     model: Option<String>,
-    language: Option<String>,
     task: Option<TranscriptionTask>,
     prompt: Option<String>,
     rumble: openasr_core::RumbleOptions,
-    response_format: ResponseFormat,
     timestamp_granularities: Vec<String>,
     /// Optional request-layer timeline precision (`auto` / `always` / `off`).
     timeline_precision: Option<openasr_core::TimelinePrecisionPolicy>,
@@ -1787,7 +1903,6 @@ struct TranscriptionRequestBuilder {
     anonymous_diarize: bool,
     speaker_segmenter: Option<openasr_core::config::VoiceIdSegmenterPreference>,
     speaker_embedding_policy: Option<openasr_core::api::backend::SpeakerEmbeddingPolicy>,
-    return_speaker_embeddings: bool,
     speakers: Option<u8>,
     punctuate: bool,
     segment_mode: Option<String>,
@@ -1802,7 +1917,6 @@ struct TranscriptionRequestBuilder {
     hotword_boost: Option<f32>,
     phrase_bias_boost: Option<f32>,
     inference_threads: Option<u16>,
-    execution_target: Option<ExecutionTarget>,
 }
 
 impl Default for TranscriptionRequestBuilder {
@@ -1811,21 +1925,18 @@ impl Default for TranscriptionRequestBuilder {
             file_name: None,
             saw_file: false,
             uploaded_file: None,
-            transcription_id: None,
+            common: CommonMultipartFields::default(),
             stream: false,
             model: None,
-            language: None,
             task: None,
             prompt: None,
             rumble: Default::default(),
-            response_format: ResponseFormat::Json,
             timestamp_granularities: Vec::new(),
             timeline_precision: None,
             diarize: false,
             anonymous_diarize: false,
             speaker_segmenter: None,
             speaker_embedding_policy: None,
-            return_speaker_embeddings: false,
             speakers: None,
             // Auto-on, mirroring `TranscriptionRequest::new`'s default: this
             // form field is only a client-facing opt-out (the desktop
@@ -1845,7 +1956,6 @@ impl Default for TranscriptionRequestBuilder {
             hotword_boost: None,
             phrase_bias_boost: None,
             inference_threads: None,
-            execution_target: None,
         }
     }
 }
@@ -1853,36 +1963,24 @@ impl Default for TranscriptionRequestBuilder {
 impl TranscriptionRequestBuilder {
     async fn ingest_field(&mut self, field: Field<'_>) -> Result<(), ApiError> {
         let name = field.name().unwrap_or_default().to_string();
+        if name == "file" {
+            let upload = receive_uploaded_file(field).await?;
+            self.saw_file = true;
+            self.file_name = upload.file_name;
+            self.uploaded_file = Some(upload.temp);
+            return Ok(());
+        }
+        if CommonMultipartFields::is_common_field(&name) {
+            let value = field.text().await.map_err(ApiError::Multipart)?;
+            return self.common.ingest(&name, &value);
+        }
         match name.as_str() {
-            "file" => {
-                self.saw_file = true;
-                self.file_name = field.file_name().map(ToOwned::to_owned);
-                let suffix = self
-                    .file_name
-                    .as_deref()
-                    .and_then(safe_extension_suffix)
-                    .unwrap_or_default();
-                self.uploaded_file = Some(write_upload_temp_file_streaming(field, &suffix).await?);
-            }
-            "transcription_id" => {
-                let value = field.text().await.map_err(ApiError::Multipart)?;
-                let trimmed = value.trim();
-                self.transcription_id = (!trimmed.is_empty()).then(|| trimmed.to_string());
-            }
             "stream" => {
                 let value = field.text().await.map_err(ApiError::Multipart)?;
                 self.stream = parse_bool_field("stream", &value)?;
             }
             "model" => {
                 self.model = Some(field.text().await.map_err(ApiError::Multipart)?);
-            }
-            "response_format" => {
-                let value = field.text().await.map_err(ApiError::Multipart)?;
-                self.response_format =
-                    ResponseFormat::from_str(&value).map_err(ApiError::Format)?;
-            }
-            "language" => {
-                self.language = Some(field.text().await.map_err(ApiError::Multipart)?);
             }
             "task" => {
                 let value = field.text().await.map_err(ApiError::Multipart)?;
@@ -1916,11 +2014,6 @@ impl TranscriptionRequestBuilder {
                         ApiError::BadRequest("Unknown speaker_segmenter.".to_string())
                     })?,
                 );
-            }
-            "return_speaker_embeddings" => {
-                let value = field.text().await.map_err(ApiError::Multipart)?;
-                self.return_speaker_embeddings =
-                    parse_bool_field("return_speaker_embeddings", &value)?;
             }
             "speaker_embedding_policy" => {
                 use openasr_core::api::backend::SpeakerEmbeddingPolicy;
@@ -2016,10 +2109,6 @@ impl TranscriptionRequestBuilder {
                 let value = field.text().await.map_err(ApiError::Multipart)?;
                 self.inference_threads = Some(parse_inference_threads_field(&value)?);
             }
-            "execution_target" => {
-                let value = field.text().await.map_err(ApiError::Multipart)?;
-                self.execution_target = Some(parse_execution_target_field(&value)?);
-            }
             _ => {
                 let _ = field.bytes().await.map_err(ApiError::Multipart)?;
             }
@@ -2036,21 +2125,18 @@ impl TranscriptionRequestBuilder {
             file_name,
             saw_file,
             uploaded_file,
-            transcription_id,
+            common,
             stream,
             model,
-            language,
             task,
             prompt,
             rumble,
-            response_format,
             timestamp_granularities,
             timeline_precision,
             diarize,
             anonymous_diarize,
             speaker_segmenter,
             speaker_embedding_policy,
-            return_speaker_embeddings,
             speakers,
             punctuate,
             segment_mode,
@@ -2065,8 +2151,15 @@ impl TranscriptionRequestBuilder {
             hotword_boost,
             phrase_bias_boost,
             inference_threads,
-            execution_target,
         } = self;
+        let CommonMultipartFields {
+            transcription_id,
+            language,
+            execution_target,
+            response_format,
+            return_speaker_embeddings,
+        } = common;
+        let response_format = response_format.unwrap_or(ResponseFormat::Json);
 
         validate_timestamp_granularities(&timestamp_granularities)?;
 
@@ -2197,7 +2290,7 @@ impl TranscriptionRequestBuilder {
             response_format,
             transcription_id,
             stream_form_field: stream,
-            _uploaded_file: uploaded_file,
+            uploaded_file,
         })
     }
 }
@@ -2218,6 +2311,22 @@ pub(crate) async fn parse_transcription_multipart(
 }
 
 // ── Model catalog / resolution helpers ───────────────────────────────────────
+
+pub(crate) async fn http_upload_catalog(
+    distribution: DistributionContext,
+    backend: BackendKind,
+) -> Result<(PathBuf, Option<openasr_core::ModelCatalog>), ApiError> {
+    let home = distribution.openasr_home()?;
+    if backend == BackendKind::Mock && distribution.catalog_source().is_some() {
+        blocking_request(move || {
+            let catalog = load_runtime_model_catalog(distribution.catalog_source(), &home)?;
+            Ok((home, catalog))
+        })
+        .await
+    } else {
+        Ok((home, None))
+    }
+}
 
 pub(crate) fn load_runtime_model_catalog(
     catalog_source: Option<CatalogSource<'_>>,
@@ -2696,6 +2805,129 @@ mod active_transcription_cleanup_tests {
     }
 }
 
+#[cfg(test)]
+mod file_transcription_job_tests {
+    use std::time::{Duration, Instant};
+
+    use super::{ApiError, FileTranscriptionJob, write_upload_temp_file};
+    use crate::{DistributionContext, DistributionRuntime, ServerAuth, ServerRuntime};
+
+    fn distribution_for_test() -> DistributionContext {
+        DistributionContext::new(DistributionRuntime {
+            openasr_home: None,
+            catalog_url: None,
+            catalog_local_override: None,
+        })
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn aborted_job_releases_registration_admission_and_upload_file() {
+        let runtime = ServerRuntime::default();
+        let distribution = distribution_for_test();
+        let upload = write_upload_temp_file(b"mock wav bytes", ".wav").unwrap();
+        let upload_path = upload.to_path_buf();
+        let job = FileTranscriptionJob::new(
+            runtime.clone(),
+            distribution.clone(),
+            upload,
+            Some("disconnect-job".to_string()),
+            None,
+            None,
+        );
+        let task = tokio::spawn(async move {
+            let auth = ServerAuth::disabled();
+            let headers = Default::default();
+            job.run(&auth, &headers, |_context| async move {
+                std::future::pending::<Result<openasr_core::Transcription, ApiError>>().await
+            })
+            .await
+        });
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while runtime
+            .native_execution
+            .remote_policy()
+            .file_running()
+            .as_deref()
+            != Some("disconnect-job")
+        {
+            assert!(!task.is_finished(), "job exited before admission");
+            assert!(
+                Instant::now() < deadline,
+                "job must reach running admission"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(
+            distribution
+                .transcription_control("disconnect-job")
+                .is_some()
+        );
+        assert!(upload_path.exists());
+
+        task.abort();
+        match task.await {
+            Err(error) => assert!(error.is_cancelled()),
+            Ok(_) => panic!("aborted job completed unexpectedly"),
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let policy = runtime.native_execution.remote_policy();
+            if policy.file_running().is_none()
+                && !policy.is_file_queued("disconnect-job")
+                && !runtime.native_execution.has_active_sessions()
+                && distribution
+                    .transcription_control("disconnect-job")
+                    .is_none()
+                && !upload_path.exists()
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "disconnect left file job resources behind"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn unregistered_job_cancels_only_when_dropped_before_completion() {
+        for disconnect in [true, false] {
+            let job = FileTranscriptionJob::new(
+                ServerRuntime::default(),
+                distribution_for_test(),
+                write_upload_temp_file(b"mock wav bytes", ".wav").unwrap(),
+                None,
+                None,
+                None,
+            );
+            let (context_tx, context_rx) = tokio::sync::oneshot::channel();
+            let task = tokio::spawn(async move {
+                job.run(
+                    &ServerAuth::disabled(),
+                    &Default::default(),
+                    |context| async move {
+                        let _ = context_tx.send(context);
+                        if disconnect {
+                            std::future::pending::<()>().await;
+                        }
+                        Err(ApiError::BadRequest("finished".into()))
+                    },
+                )
+                .await
+            });
+            let context = context_rx.await.unwrap();
+            assert!(!context.is_canceled());
+            if disconnect {
+                task.abort();
+            }
+            let _ = task.await;
+            assert_eq!(context.is_canceled(), disconnect);
+        }
+    }
+}
+
 // ── Multipart field parsers ───────────────────────────────────────────────────
 
 pub(crate) fn parse_bool_field(name: &str, value: &str) -> Result<bool, ApiError> {
@@ -2826,7 +3058,9 @@ pub(crate) fn apply_transcription_preferences(
 ) -> Result<(), ApiError> {
     if let Some(preferences) = preferences {
         request.voice_id_segmenter = preferences.voice_id_segmenter;
-        request.voice_id_embedder = preferences.voice_id_embedder;
+        request
+            .voice_id_embedder
+            .clone_from(&preferences.voice_id_embedder);
         if request.inference_threads.is_none() {
             request.inference_threads = preferences.inference_threads;
         }
@@ -3089,8 +3323,6 @@ async fn transcribe_with_runtime_and_catalog(
     match runtime.backend {
         BackendKind::Mock => {
             #[cfg(test)]
-            let _suppress = openasr_core::testing::SuppressMockTranscribeDelay::install();
-            #[cfg(test)]
             {
                 let deadline = Instant::now() + openasr_core::testing::take_mock_transcribe_delay();
                 while Instant::now() < deadline {
@@ -3112,26 +3344,32 @@ async fn transcribe_with_runtime_and_catalog(
                     openasr_core::BackendError::TranscriptionCanceled,
                 ));
             }
-            let prepared = prepare_audio_input(
-                &request.input_path,
-                &AudioPreparationOptions::new(runtime.backend),
-            )
-            .map_err(ApiError::AudioPreparation)?;
-            let mut request = request;
-            request.input_path = prepared.path().to_path_buf();
-            let word_timestamps = request.word_timestamps;
-            let mut transcription =
-                openasr_core::api::backend::transcribe_with_mock_backend(request)
-                    .map_err(ApiError::Backend)?;
-            if execution_context.is_canceled() {
-                return Err(ApiError::Backend(
-                    openasr_core::BackendError::TranscriptionCanceled,
-                ));
-            }
-            if word_timestamps {
-                add_segment_word_timestamps(&mut transcription);
-            }
-            Ok(transcription)
+            blocking_request(move || {
+                #[cfg(test)]
+                let _suppress = openasr_core::testing::SuppressMockTranscribeDelay::install();
+                let input_path = request.input.file_path().ok_or_else(|| {
+                    ApiError::BadRequest("transcription request has no audio file path".to_string())
+                })?;
+                let prepared =
+                    prepare_audio_input(input_path, &AudioPreparationOptions::new(runtime.backend))
+                        .map_err(ApiError::AudioPreparation)?;
+                let mut request = request;
+                request.input = TranscriptionInput::file(prepared.path());
+                let word_timestamps = request.word_timestamps;
+                let mut transcription =
+                    openasr_core::api::backend::transcribe_with_mock_backend(request)
+                        .map_err(ApiError::Backend)?;
+                if execution_context.is_canceled() {
+                    return Err(ApiError::Backend(
+                        openasr_core::BackendError::TranscriptionCanceled,
+                    ));
+                }
+                if word_timestamps {
+                    add_segment_word_timestamps(&mut transcription);
+                }
+                Ok(transcription)
+            })
+            .await
         }
         BackendKind::Native => {
             tokio::task::spawn_blocking(move || {
@@ -3165,8 +3403,17 @@ async fn transcribe_with_runtime_and_catalog(
                 // upload preparation cannot serialize an unrelated native session
                 // for the same model.
                 let decode_normalize_started = Instant::now();
+                let input_path = request
+                    .input
+                    .file_path()
+                    .ok_or_else(|| {
+                        ApiError::BadRequest(
+                            "transcription request has no audio file path".to_string(),
+                        )
+                    })?
+                    .to_path_buf();
                 let prepared = prepare_audio_input(
-                    &request.input_path,
+                    &input_path,
                     &AudioPreparationOptions::new(runtime.backend)
                         .with_ffmpeg_bin(runtime.ffmpeg_bin.clone())
                         .with_ffmpeg_bin_explicit(runtime.ffmpeg_bin_explicit)
@@ -3221,7 +3468,7 @@ async fn transcribe_with_runtime_and_catalog(
                     // either during setup or under this compute.
                     let _activity_guard = activity_guard;
                     let mut request = request;
-                    request.input_path = prepared.path().to_path_buf();
+                    request.input = TranscriptionInput::file(prepared.path());
                     let word_timestamps = request.word_timestamps;
                     let model_pack = adapter
                         .model_pack_ref(request.model_id.clone())
@@ -3248,7 +3495,7 @@ async fn transcribe_with_runtime_and_catalog(
                         // Lets the native backend decode straight from the in-process
                         // symphonia decode's in-memory samples (uploads are almost
                         // always a non-WAV/non-conformant container) instead of
-                        // re-reading `input_path` from disk -- see
+                        // re-reading the prepared file from disk -- see
                         // `PreparedAudioInput::shared_samples`.
                         .with_prepared_samples(prepared.shared_samples())
                         // Explicit cancel/pause/resume context for the whole
@@ -3370,6 +3617,7 @@ pub(crate) fn write_upload_temp_file(
     bytes: &[u8],
     suffix: &str,
 ) -> Result<tempfile::TempPath, ApiError> {
+    use std::io::Write;
     let mut file = tempfile::Builder::new()
         .prefix("openasr-upload-")
         .suffix(suffix)
@@ -3378,6 +3626,22 @@ pub(crate) fn write_upload_temp_file(
     file.write_all(bytes).map_err(ApiError::TempFile)?;
     file.flush().map_err(ApiError::TempFile)?;
     Ok(file.into_temp_path())
+}
+
+pub(crate) async fn create_upload_file(
+    prefix: &'static str,
+    suffix: String,
+) -> Result<(tokio::fs::File, tempfile::TempPath), ApiError> {
+    let (file, path) = blocking_request(move || {
+        tempfile::Builder::new()
+            .prefix(prefix)
+            .suffix(&suffix)
+            .tempfile()
+            .map(tempfile::NamedTempFile::into_parts)
+            .map_err(ApiError::TempFile)
+    })
+    .await?;
+    Ok((tokio::fs::File::from_std(file), path))
 }
 
 /// Streams a multipart `file` field straight to a temp file, one chunk at a
@@ -3390,28 +3654,26 @@ pub(crate) async fn write_upload_temp_file_streaming(
     mut field: Field<'_>,
     suffix: &str,
 ) -> Result<tempfile::TempPath, ApiError> {
-    let mut file = tempfile::Builder::new()
-        .prefix("openasr-upload-")
-        .suffix(suffix)
-        .tempfile()
-        .map_err(ApiError::TempFile)?;
-    let temp_dir = file.path().parent().map(Path::to_path_buf);
+    use tokio::io::AsyncWriteExt;
+    let (mut file, path) = create_upload_file("openasr-upload-", suffix.to_owned()).await?;
+    let temp_dir = path.parent().map(Path::to_path_buf);
 
-    // Preflight: fail closed before writing a single byte if the temp
-    // volume is already below the headroom floor.
-    check_temp_dir_headroom(temp_dir.as_deref())?;
+    // Fail closed before writing a single byte if headroom is already low.
+    let dir = temp_dir.clone();
+    blocking_request(move || check_temp_dir_headroom(dir.as_deref())).await?;
 
     let mut since_last_check: u64 = 0;
     while let Some(chunk) = field.chunk().await.map_err(ApiError::Multipart)? {
         since_last_check = since_last_check.saturating_add(chunk.len() as u64);
         if since_last_check >= DISK_SPACE_CHECK_INTERVAL_BYTES {
             since_last_check = 0;
-            check_temp_dir_headroom(temp_dir.as_deref())?;
+            let dir = temp_dir.clone();
+            blocking_request(move || check_temp_dir_headroom(dir.as_deref())).await?;
         }
-        file.write_all(&chunk).map_err(ApiError::TempFile)?;
+        file.write_all(&chunk).await.map_err(ApiError::TempFile)?;
     }
-    file.flush().map_err(ApiError::TempFile)?;
-    Ok(file.into_temp_path())
+    file.flush().await.map_err(ApiError::TempFile)?;
+    Ok(path)
 }
 
 /// Fails closed with a 507 if the temp directory's volume has dropped below
@@ -3517,7 +3779,7 @@ mod native_runtime_tests {
     /// fields and runs it through the actual `axum::extract::Multipart`
     /// extractor (not a hand-rolled stand-in), then through
     /// `parse_transcription_multipart` -- the same two steps a real upload
-    /// goes through -- so the resulting `ParsedTranscriptionRequest.request.input_path`
+    /// goes through -- so the resulting `ParsedTranscriptionRequest.request.input`
     /// reflects exactly what the server would hand to `prepare_audio_input`.
     async fn parse_uploaded_file(file_name: &str, bytes: &[u8]) -> ParsedTranscriptionRequest {
         parse_uploaded_file_with_fields(file_name, bytes, &[])
@@ -3690,22 +3952,19 @@ mod native_runtime_tests {
     async fn uploaded_file_with_an_unrecognized_extension_still_reaches_the_probe_stage() {
         let parsed = parse_uploaded_file("voice.xyzaudio", b"not real audio bytes").await;
 
+        let input_path = parsed.request.input.file_path().unwrap();
         assert_eq!(
-            parsed
-                .request
-                .input_path
-                .extension()
-                .and_then(|ext| ext.to_str()),
+            input_path.extension().and_then(|ext| ext.to_str()),
             Some("xyzaudio"),
             "the temp file must keep the client's real extension"
         );
 
-        let info = openasr_core::probe_audio_input(&parsed.request.input_path).unwrap();
+        let info = openasr_core::probe_audio_input(input_path).unwrap();
         assert_eq!(info.extension.as_deref(), Some("xyzaudio"));
         assert!(!info.recognized_extension);
 
         let error = openasr_core::prepare_audio_input(
-            &parsed.request.input_path,
+            input_path,
             &openasr_core::AudioPreparationOptions::new(openasr_core::BackendKind::Native)
                 .with_native_non_wav_conversion(true),
         )
@@ -3732,17 +3991,14 @@ mod native_runtime_tests {
         .unwrap();
 
         let parsed = parse_uploaded_file("voice-message.aac", &fixture).await;
+        let input_path = parsed.request.input.file_path().unwrap();
         assert_eq!(
-            parsed
-                .request
-                .input_path
-                .extension()
-                .and_then(|ext| ext.to_str()),
+            input_path.extension().and_then(|ext| ext.to_str()),
             Some("aac")
         );
 
         let prepared = openasr_core::prepare_audio_input(
-            &parsed.request.input_path,
+            input_path,
             &openasr_core::AudioPreparationOptions::new(openasr_core::BackendKind::Native)
                 .with_native_non_wav_conversion(true),
         )

@@ -82,7 +82,7 @@ class LooksLikeErrorPageTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "config.json"
             path.write_bytes(
-                b'{"architectures": ["Wav2Vec2ForCTC"], "model_type": "wav2vec2", '
+                b'{"architectures": ["WhisperForConditionalGeneration"], "model_type": "whisper", '
                 b'"vocab_size": 32, "hidden_size": 768}'
             )
             self.assertIsNone(looks_like_error_page(str(path)))
@@ -93,7 +93,7 @@ class CheckRequiredFilesTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / "config.json").write_bytes(
-                b'{"architectures": ["Wav2Vec2ForCTC"], "model_type": "wav2vec2"}'
+                b'{"architectures": ["WhisperForConditionalGeneration"], "model_type": "whisper"}'
             )
             (root / "model.safetensors").write_bytes(b"\x00" * (WEIGHT_MIN_BYTES + 1))
             problems = check_required_files(str(root), ["config.json", "model.safetensors"])

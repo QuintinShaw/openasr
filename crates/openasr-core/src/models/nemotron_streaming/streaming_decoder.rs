@@ -8,7 +8,7 @@ use crate::models::native_execution_services::{
 };
 use crate::models::sentencepiece_word_timestamps::WORD_START_MARKER;
 
-use super::executor::RuntimeActor;
+use super::executor::RuntimeSession;
 use super::runtime::Stream;
 use super::tokenizer;
 
@@ -44,19 +44,19 @@ impl TextDelta {
 
 pub(super) struct IncrementalDecoder {
     request: GgmlAsrStreamingSessionRequest,
-    actor: RuntimeActor,
+    session: RuntimeSession,
     state: Option<(Stream, TextDelta)>,
 }
 
 impl IncrementalDecoder {
     pub(super) fn new(
         request: &GgmlAsrStreamingSessionRequest,
-        actor: RuntimeActor,
+        session: RuntimeSession,
         stream: Stream,
     ) -> Self {
         Self {
             request: request.clone(),
-            actor,
+            session,
             state: Some((stream, TextDelta::default())),
         }
     }
@@ -87,18 +87,21 @@ impl IncrementalDecoder {
             .ok_or_else(|| fail("inactive Nemotron stream".into()))?;
         let samples = samples.to_vec();
         let (stream, text, delta) = self
-            .actor
-            .call_mut_fallible(move |runtime| {
-                // Session cancellation stops the driver between frame submissions.
-                stream.push(runtime, &samples, finish, &|| false)?;
+            .session
+            .run_encoder(move |runtime, _| {
+                stream.push(
+                    runtime,
+                    &samples,
+                    finish,
+                    &crate::ggml_runtime::thread_job_cancel_requested,
+                )?;
                 let delta = text.append(&runtime.tokens, &stream.ids)?;
                 stream.ids.clear();
                 stream.frames.clear();
                 stream.probabilities.clear();
-                Ok::<_, String>((stream, text, delta))
+                Ok((stream, text, delta))
             })
-            .map_err(|error| fail(error.to_string()))?
-            .map_err(fail)?;
+            .map_err(|error| fail(error.to_string()))?;
         if !finish {
             self.state = Some((stream, text));
         }

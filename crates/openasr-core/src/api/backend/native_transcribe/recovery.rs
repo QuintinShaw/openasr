@@ -148,14 +148,7 @@ pub(super) fn try_recover_degenerate_repeat_slice(
         }
         cursor = slice.end_sample;
         *budget -= 1;
-        // Only explicitly transient dispatch failures can retain the parent.
-        // Cancellation, integrity, device and other fail-closed errors propagate.
-        let result = match decode(&slice) {
-            Err(BackendError::ServeBatchUnavailable {
-                retryable: true, ..
-            }) => return Ok(None),
-            result => result?,
-        };
+        let result = decode(&slice)?;
         if let Some(stop) = result.decode_truncation {
             // A single looping middle window may be omitted only after
             // the entire original prefix has been independently recovered.

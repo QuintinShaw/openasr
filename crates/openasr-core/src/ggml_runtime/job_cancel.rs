@@ -14,7 +14,7 @@
 //! Lives under `ggml_runtime` (not `api::backend`) so the graph runner can read
 //! it without a crate-internal module cycle.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::os::raw::c_void;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -25,6 +25,7 @@ thread_local! {
     /// this thread. The trampoline itself never reads this TLS -- it loads
     /// through the `data` pointer passed to the synchronous compute call.
     static ACTIVE_JOB_CANCEL: RefCell<Option<Arc<AtomicBool>>> = const { RefCell::new(None) };
+    static CANCEL_BETWEEN_DEVICE_GRAPHS: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Install or replace this thread's job cancel flag. Returns the previous flag
@@ -94,6 +95,32 @@ impl Drop for InheritedJobCancelGuard {
     }
 }
 
+/// While held, device graphs on this thread run without an abort callback and
+/// cancellation is observed before each graph instead of inside it. For models
+/// that run many short graphs, where the per-dispatch check outweighs the work.
+pub(crate) struct CancelBetweenDeviceGraphs(bool);
+
+impl CancelBetweenDeviceGraphs {
+    pub(crate) fn install() -> Self {
+        Self(CANCEL_BETWEEN_DEVICE_GRAPHS.replace(true))
+    }
+}
+
+impl Drop for CancelBetweenDeviceGraphs {
+    fn drop(&mut self) {
+        CANCEL_BETWEEN_DEVICE_GRAPHS.set(self.0);
+    }
+}
+
+/// The flag to hand to ggml for one graph compute, or `None` to run the graph
+/// without an abort callback.
+pub(super) fn graph_abort_flag(device: bool) -> Option<Arc<AtomicBool>> {
+    if device && CANCEL_BETWEEN_DEVICE_GRAPHS.get() {
+        return None;
+    }
+    thread_job_cancel_flag()
+}
+
 /// Wait-free cancel check used by the ggml abort trampoline.
 ///
 /// `data` is either null (defensive; callback-free production compute never
@@ -125,6 +152,20 @@ mod tests {
     use super::*;
     use std::sync::{Arc, Barrier};
     use std::thread;
+
+    #[test]
+    fn cancel_between_device_graphs_keeps_polling_and_cpu_aborts() {
+        let flag = Arc::new(AtomicBool::new(true));
+        let _job = InheritedJobCancelGuard::arm(&flag);
+        assert!(graph_abort_flag(true).is_some());
+        {
+            let _between = CancelBetweenDeviceGraphs::install();
+            assert!(graph_abort_flag(true).is_none());
+            assert!(graph_abort_flag(false).is_some());
+            assert!(thread_job_cancel_requested());
+        }
+        assert!(graph_abort_flag(true).is_some());
+    }
 
     #[test]
     fn arm_cancel_and_disarm_are_visible_on_thread_data_pointer() {

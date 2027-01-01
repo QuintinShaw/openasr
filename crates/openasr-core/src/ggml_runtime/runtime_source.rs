@@ -355,11 +355,8 @@ impl GgmlRuntimeSource {
         .map(|digest| format!("sha256:{digest}"))
     }
 
-    /// Hash the exact held mapping without consulting the process identity
-    /// memo. Mutable, user-supplied sidecar formats (for example `.oadp`)
-    /// call this on every cache lookup so an adversary cannot restore inode
-    /// length/mtime and obtain a stale content-key hit. Large immutable model
-    /// packs should continue to use [`Self::content_id`].
+    /// Test oracle: hash the held bytes without consulting the identity memo.
+    #[cfg(test)]
     pub(crate) fn freshly_hashed_content_id(&self) -> String {
         format!("sha256:{}", hex::encode(Sha256::digest(&self.mmap[..])))
     }
@@ -1106,7 +1103,7 @@ mod tests {
     #[cfg(unix)]
     fn fresh_content_id_ignores_an_exact_stat_identity_memo_collision() {
         let dir = tempdir().expect("tempdir");
-        let path = dir.path().join("mutable-sidecar.oadp");
+        let path = dir.path().join("mutable-pack.gguf");
         let content_a = b"GGUFmutable-content-a";
         let content_b = b"GGUFmutable-content-b";
         assert_eq!(content_a.len(), content_b.len());

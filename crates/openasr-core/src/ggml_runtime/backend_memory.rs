@@ -4,8 +4,6 @@
 //! It preserves the backend's native UUID/heap/kind claims for the process
 //! broker to map, reserve atomically, and reconcile after commit.
 
-#![allow(dead_code)]
-
 use std::{ffi::c_void, marker::PhantomData, mem, ptr};
 
 use thiserror::Error;
@@ -536,18 +534,6 @@ impl BackendMemoryAbi {
         })
     }
 
-    pub(crate) fn quarantine(
-        &self,
-        request: &ffi::GgmlBackendMemoryQuarantineV1,
-    ) -> Result<(), BackendMemoryAbiError> {
-        self.raw
-            .quarantine
-            .ok_or(BackendMemoryAbiError::Incompatible)?;
-        status("quarantine", unsafe {
-            ffi::ggml_backend_memory_api_quarantine_v1(self.raw, self.backend, request)
-        })
-    }
-
     fn validate_primary_backends(
         &self,
         requests: &[ffi::GgmlBackendMemoryRequestV1],
@@ -593,10 +579,6 @@ impl BackendMemoryQuote {
 
     pub(crate) fn claims(&self) -> &[ffi::GgmlBackendMemoryClaimV1] {
         &self.claims
-    }
-
-    pub(crate) fn is_provisional(&self) -> bool {
-        self.raw.flags & ffi::GGML_BACKEND_MEMORY_QUOTE_PROVISIONAL != 0
     }
 }
 
@@ -778,7 +760,6 @@ pub(crate) enum BackendTerminalStage {
     BackendPrivateReserve,
     EngineOwnedCommit,
     EngineOwnedReconcile,
-    EngineOwnedRelease,
     SchedulerPlanCommit,
 }
 

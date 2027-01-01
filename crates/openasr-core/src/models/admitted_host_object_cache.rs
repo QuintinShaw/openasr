@@ -6,7 +6,7 @@
 //! [`AdmittedHostObject`] values, while the heterogeneous auxiliary cache uses
 //! the same core behind an erased-but-still-owner-bound facade.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::Hash;
 use std::sync::{Arc, Condvar, Mutex};
 
@@ -74,6 +74,8 @@ struct WeightedState<K, V> {
     entries: HashMap<K, WeightedEntry<V>>,
     /// Ready keys only; front is least recently used.
     ready_lru: VecDeque<K>,
+    /// Logically detached, but dependent idle owners have not finished dropping.
+    retiring: HashSet<K>,
     ready_entries: usize,
     retained_weight: u64,
 }
@@ -83,16 +85,121 @@ impl<K, V> Default for WeightedState<K, V> {
         Self {
             entries: HashMap::new(),
             ready_lru: VecDeque::new(),
+            retiring: HashSet::new(),
             ready_entries: 0,
             retained_weight: 0,
         }
     }
 }
 
-#[derive(Debug)]
+type RetireLru<K> = Box<dyn Fn(&K) + Send + Sync>;
+type LruVictims<K, V> = Vec<(K, WeightedEntry<V>)>;
+
 struct SingleFlightWeightedCacheInner<K, V> {
     state: Mutex<WeightedState<K, V>>,
     limits: AdmittedHostObjectCacheLimits,
+    retire_lru: Option<RetireLru<K>>,
+    retired: Condvar,
+}
+
+impl<K, V> std::fmt::Debug for SingleFlightWeightedCacheInner<K, V> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SingleFlightWeightedCacheInner")
+            .field("limits", &self.limits)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<K: Clone + Eq + Hash, V> SingleFlightWeightedCacheInner<K, V> {
+    fn detach_lru(&self, state: &mut WeightedState<K, V>, selected: Vec<K>) -> LruVictims<K, V> {
+        selected
+            .into_iter()
+            .map(|key| {
+                let entry = detach_entry(state, &key).expect("selected LRU entry");
+                if self.retire_lru.is_some() {
+                    state.retiring.insert(key.clone());
+                }
+                (key, entry)
+            })
+            .collect()
+    }
+
+    fn publish_entry(
+        &self,
+        state: &mut WeightedState<K, V>,
+        key: &K,
+        slot: &Arc<WeightedSlot<V>>,
+        weight: u64,
+        retain: bool,
+    ) -> (LruVictims<K, V>, Option<WeightedEntry<V>>) {
+        if !state
+            .entries
+            .get(key)
+            .is_some_and(|entry| Arc::ptr_eq(&entry.slot, slot))
+        {
+            return (Vec::new(), None);
+        }
+        let selected = (retain
+            && self.limits.max_entries > 0
+            && weight <= self.limits.max_committed_requested_bytes)
+            .then(|| select_evictions(state, key, weight, self.limits))
+            .flatten();
+        let Some(selected) = selected else {
+            return (Vec::new(), detach_entry(state, key));
+        };
+        let victims = self.detach_lru(state, selected);
+        state
+            .entries
+            .get_mut(key)
+            .expect("attached publication")
+            .weight = Some(weight);
+        state.ready_entries = state.ready_entries.saturating_add(1);
+        state.retained_weight = state
+            .retained_weight
+            .checked_add(weight)
+            .expect("weighted eviction selection proved sum fits");
+        state.ready_lru.retain(|candidate| candidate != key);
+        state.ready_lru.push_back(key.clone());
+        (victims, None)
+    }
+
+    fn finish_lru(&self, victims: LruVictims<K, V>) {
+        let Some(retire) = &self.retire_lru else {
+            return;
+        };
+        if victims.is_empty() {
+            return;
+        }
+        // Leave a same-key barrier until both dependent sessions and cache
+        // owners have dropped. Neither callback nor destruction holds a lock.
+        let _fence = LruFence {
+            inner: self,
+            keys: victims.iter().map(|(key, _)| key.clone()).collect(),
+        };
+        for (key, entry) in victims {
+            retire(&key);
+            drop(entry);
+        }
+    }
+}
+
+struct LruFence<'a, K: Eq + Hash, V> {
+    inner: &'a SingleFlightWeightedCacheInner<K, V>,
+    keys: Vec<K>,
+}
+
+impl<K: Eq + Hash, V> Drop for LruFence<'_, K, V> {
+    fn drop(&mut self) {
+        let mut state = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for key in &self.keys {
+            state.retiring.remove(key);
+        }
+        self.inner.retired.notify_all();
+    }
 }
 
 /// Cache-neutral single-flight, entry-count and weighted LRU state machine.
@@ -145,10 +252,19 @@ where
     V: Clone,
 {
     pub(crate) fn new(limits: AdmittedHostObjectCacheLimits) -> Self {
+        Self::with_retirement(limits, None)
+    }
+
+    fn with_retirement(
+        limits: AdmittedHostObjectCacheLimits,
+        retire_lru: Option<RetireLru<K>>,
+    ) -> Self {
         Self {
             inner: Arc::new(SingleFlightWeightedCacheInner {
                 state: Mutex::new(WeightedState::default()),
                 limits,
+                retire_lru,
+                retired: Condvar::new(),
             }),
         }
     }
@@ -164,6 +280,13 @@ where
                 .state
                 .lock()
                 .map_err(|_| SingleFlightWeightedCacheError::Poisoned)?;
+            while state.retiring.contains(&key) {
+                state = self
+                    .inner
+                    .retired
+                    .wait(state)
+                    .map_err(|_| SingleFlightWeightedCacheError::Poisoned)?;
+            }
             Arc::clone(
                 &state
                     .entries
@@ -247,6 +370,16 @@ where
         // no-op; the returned owner clone remains valid on its own.
         self.touch_if_attached(key, &slot).ok()?;
         Some(value)
+    }
+
+    fn pin_ready(&self, key: &K, matches: impl FnOnce(&V) -> bool) -> Option<Arc<WeightedSlot<V>>> {
+        let state = self.inner.state.lock().ok()?;
+        let slot = &state.entries.get(key)?.slot;
+        let value = slot.state.lock().ok()?;
+        match &*value {
+            WeightedSlotState::Ready(value) if matches(value) => Some(Arc::clone(slot)),
+            _ => None,
+        }
     }
 
     pub(crate) fn clear(&self) {
@@ -399,12 +532,9 @@ where
             else {
                 return Ok(false);
             };
-            selected
-                .into_iter()
-                .filter_map(|candidate| detach_entry(&mut state, &candidate))
-                .collect::<Vec<_>>()
+            self.inner.detach_lru(&mut state, selected)
         };
-        drop(detached);
+        self.inner.finish_lru(detached);
         Ok(true)
     }
 
@@ -417,59 +547,28 @@ where
         actual_weight: u64,
         retain: bool,
     ) -> Result<(), SingleFlightWeightedCacheError> {
-        let detached = {
+        let (victims, uncached) = {
             let mut state = self
                 .inner
                 .state
                 .lock()
                 .map_err(|_| SingleFlightWeightedCacheError::Poisoned)?;
-            let attached = state
-                .entries
-                .get(&self.key)
-                .is_some_and(|entry| Arc::ptr_eq(&entry.slot, &self.slot));
-            let selected = (attached
-                && retain
-                && self.inner.limits.max_entries > 0
-                && actual_weight <= self.inner.limits.max_committed_requested_bytes)
-                .then(|| select_evictions(&state, &self.key, actual_weight, self.inner.limits))
-                .flatten();
-            let detached = if let Some(selected) = selected {
-                let detached = selected
-                    .into_iter()
-                    .filter_map(|candidate| detach_entry(&mut state, &candidate))
-                    .collect::<Vec<_>>();
-                let entry = state
-                    .entries
-                    .get_mut(&self.key)
-                    .expect("attached build permit retains its cache entry");
-                entry.weight = Some(actual_weight);
-                state.ready_entries = state.ready_entries.saturating_add(1);
-                state.retained_weight = state
-                    .retained_weight
-                    .checked_add(actual_weight)
-                    .expect("weighted eviction selection proved sum fits");
-                state.ready_lru.retain(|candidate| candidate != &self.key);
-                state.ready_lru.push_back(self.key.clone());
-                detached
-            } else if attached {
-                detach_entry(&mut state, &self.key)
-                    .into_iter()
-                    .collect::<Vec<_>>()
-            } else {
-                Vec::new()
-            };
-
             let mut slot_state = self
                 .slot
                 .state
                 .lock()
                 .map_err(|_| SingleFlightWeightedCacheError::Poisoned)?;
+            let detached =
+                self.inner
+                    .publish_entry(&mut state, &self.key, &self.slot, actual_weight, retain);
+
             *slot_state = WeightedSlotState::Ready(value);
             self.slot.ready.notify_all();
             self.armed = false;
             detached
         };
-        drop(detached);
+        self.inner.finish_lru(victims);
+        drop(uncached);
         Ok(())
     }
 
@@ -512,48 +611,12 @@ where
     V: Clone,
 {
     pub(crate) fn commit(mut self) -> Result<(), SingleFlightWeightedCacheError> {
-        let detached = {
+        let (victims, uncached) = {
             let mut state = self
                 .inner
                 .state
                 .lock()
                 .map_err(|_| SingleFlightWeightedCacheError::Poisoned)?;
-            let attached = state
-                .entries
-                .get(&self.key)
-                .is_some_and(|entry| Arc::ptr_eq(&entry.slot, &self.slot));
-            let selected = (attached
-                && self.retain
-                && self.inner.limits.max_entries > 0
-                && self.actual_weight <= self.inner.limits.max_committed_requested_bytes)
-                .then(|| select_evictions(&state, &self.key, self.actual_weight, self.inner.limits))
-                .flatten();
-            let detached = if let Some(selected) = selected {
-                let detached = selected
-                    .into_iter()
-                    .filter_map(|candidate| detach_entry(&mut state, &candidate))
-                    .collect::<Vec<_>>();
-                let entry = state
-                    .entries
-                    .get_mut(&self.key)
-                    .expect("attached staged publication retains its entry");
-                entry.weight = Some(self.actual_weight);
-                state.ready_entries = state.ready_entries.saturating_add(1);
-                state.retained_weight = state
-                    .retained_weight
-                    .checked_add(self.actual_weight)
-                    .expect("weighted eviction selection proved sum fits");
-                state.ready_lru.retain(|candidate| candidate != &self.key);
-                state.ready_lru.push_back(self.key.clone());
-                detached
-            } else if attached {
-                detach_entry(&mut state, &self.key)
-                    .into_iter()
-                    .collect::<Vec<_>>()
-            } else {
-                Vec::new()
-            };
-
             let mut slot_state = self
                 .slot
                 .state
@@ -570,12 +633,20 @@ where
                     return Err(SingleFlightWeightedCacheError::Poisoned);
                 }
             };
+            let detached = self.inner.publish_entry(
+                &mut state,
+                &self.key,
+                &self.slot,
+                self.actual_weight,
+                self.retain,
+            );
             *slot_state = WeightedSlotState::Ready(value);
             self.slot.ready.notify_all();
             self.armed = false;
             detached
         };
-        drop(detached);
+        self.inner.finish_lru(victims);
+        drop(uncached);
         Ok(())
     }
 }
@@ -737,6 +808,20 @@ where
         Self {
             core: SingleFlightWeightedCache::new(limits),
         }
+    }
+
+    pub(crate) fn with_lru_retirement(
+        limits: AdmittedHostObjectCacheLimits,
+        retire: impl Fn(&K) + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            core: SingleFlightWeightedCache::with_retirement(limits, Some(Box::new(retire))),
+        }
+    }
+
+    pub(crate) fn pin_current(&self, key: &K, owner: &AdmittedHostObject<T>) -> Option<impl Sized> {
+        self.core
+            .pin_ready(key, |current| Arc::ptr_eq(current, owner))
     }
 
     pub(crate) fn get_or_try_insert_with<E, Q, F, M, A>(

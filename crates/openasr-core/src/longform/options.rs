@@ -125,7 +125,7 @@ pub enum LongFormOptionsError {
     #[error("longform min_chunk_seconds must be finite and > 0, got {value}")]
     InvalidMinChunkSeconds { value: f32 },
     #[error(
-        "longform max_chunk_seconds must be finite, >= chunk_seconds and fit in a sample count, got {value}"
+        "longform max_chunk_seconds must be finite, >= chunk_seconds and fit in a sample offset, got {value}"
     )]
     InvalidMaxChunkSeconds { value: f32 },
     #[error(
@@ -135,9 +135,13 @@ pub enum LongFormOptionsError {
         min_chunk_seconds: f32,
         chunk_seconds: f32,
     },
-    #[error("longform padding_seconds must be finite and >= 0, got {value}")]
+    #[error(
+        "longform padding_seconds must be finite, >= 0 and fit in a sample offset, got {value}"
+    )]
     InvalidPaddingSeconds { value: f32 },
-    #[error("longform energy_split_search_seconds must be finite and > 0, got {value}")]
+    #[error(
+        "longform energy_split_search_seconds must be finite, > 0 and fit in a sample offset, got {value}"
+    )]
     InvalidEnergySearchSeconds { value: f32 },
     #[error("longform max_context_chars must be > 0")]
     InvalidMaxContextChars,
@@ -181,20 +185,24 @@ impl LongFormOptions {
                 chunk_seconds: self.chunk_seconds,
             });
         }
-        if self.max_chunk_seconds < self.chunk_seconds
-            || executor_window_limit_samples(self.max_chunk_seconds, rate).is_err()
-        {
+        // Offsets are added to positions in an audio slice before clipping.
+        // A slice spans at most isize::MAX bytes, so reserve that much headroom.
+        // The chunk bound also covers min_chunk_seconds and overlap_seconds.
+        let fits_offset = |seconds| {
+            executor_window_limit_samples(seconds, rate)
+                .is_ok_and(|samples| samples <= usize::MAX - isize::MAX as usize)
+        };
+        if self.max_chunk_seconds < self.chunk_seconds || !fits_offset(self.max_chunk_seconds) {
             return Err(LongFormOptionsError::InvalidMaxChunkSeconds {
                 value: self.max_chunk_seconds,
             });
         }
-        if !self.padding_seconds.is_finite() || self.padding_seconds < 0.0 {
+        if self.padding_seconds != 0.0 && !fits_offset(self.padding_seconds) {
             return Err(LongFormOptionsError::InvalidPaddingSeconds {
                 value: self.padding_seconds,
             });
         }
-        if !self.energy_split_search_seconds.is_finite() || self.energy_split_search_seconds <= 0.0
-        {
+        if !fits_offset(self.energy_split_search_seconds) {
             return Err(LongFormOptionsError::InvalidEnergySearchSeconds {
                 value: self.energy_split_search_seconds,
             });
@@ -229,13 +237,43 @@ mod tests {
     #[test]
     fn window_limit_rejects_durations_unrepresentable_even_at_one_hz() {
         let options = LongFormOptions {
-            max_chunk_seconds: 2_f32.powi(usize::BITS as i32),
+            max_chunk_seconds: 2_f32.powi(usize::BITS as i32 - 1).next_up(),
             ..LongFormOptions::default()
         };
         assert!(matches!(
             options.validate(),
             Err(LongFormOptionsError::InvalidMaxChunkSeconds { .. })
         ));
+    }
+
+    #[test]
+    fn reject_unaddressable_offsets_before_planning() {
+        let rate = NonZeroU32::new(16_000).unwrap();
+        for value in [f32::MAX, 2_f32.powi(usize::BITS as i32 - 12)] {
+            let padding = LongFormOptions {
+                padding_seconds: value,
+                ..Default::default()
+            };
+            let search = LongFormOptions {
+                energy_split_search_seconds: value,
+                ..Default::default()
+            };
+            assert_eq!(
+                padding.validate_for_rate(rate),
+                Err(LongFormOptionsError::InvalidPaddingSeconds { value })
+            );
+            assert_eq!(
+                search.validate_for_rate(rate),
+                Err(LongFormOptionsError::InvalidEnergySearchSeconds { value })
+            );
+            if value == f32::MAX {
+                assert!(padding.validate().is_err());
+                assert!(search.validate().is_err());
+            } else {
+                padding.validate().unwrap();
+                search.validate().unwrap();
+            }
+        }
     }
 
     #[test]

@@ -1,13 +1,9 @@
-mod batched_decode;
 pub(crate) mod capacity;
 mod decoder_graph;
 mod encoder_graph;
 mod frontend;
 mod ggml_executor;
 mod graph_config;
-mod lora;
-#[cfg(test)]
-mod lora_tests;
 mod package_import;
 mod prepared_runtime;
 pub(crate) mod runtime_contract;

@@ -21,7 +21,7 @@
 //! Only the third is a malfunction, and it is the one users assume in all
 //! three cases, because a number with no explanation reads as a broken
 //! feature. The refusal reason is therefore a **return value**, not a
-//! `OPENASR_DIARIZE_DEBUG` trace: the numbers behind the verdict already
+//! `OPENASR_DIAGNOSTICS=tokens` trace: the numbers behind the verdict already
 //! existed, they were merely unreachable from anywhere a user could see.
 //!
 //! # Contract

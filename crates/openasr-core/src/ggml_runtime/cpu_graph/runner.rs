@@ -15,8 +15,8 @@ use super::{
     Arc, BackendMemoryAbi, BackendReleaseProof, Cell, GgmlBackendCapabilities, GgmlCpuBinaryOp,
     GgmlCpuGraphBackend, GgmlCpuGraphBuilder, GgmlCpuGraphConfig, GgmlCpuGraphError,
     GgmlCpuGraphRunner, GgmlPersistentGraphSession, GgmlStaticTensorArena,
-    GgmlStaticTensorArenaUsage, HashSet, NEXT_EXECUTION_GRAPH_ID, NonNull, Ordering, PhantomData,
-    Rc, RequestBackendPreference, c_void, ffi, request_backend_override,
+    GgmlStaticTensorArenaUsage, NEXT_EXECUTION_GRAPH_ID, NonNull, Ordering, PhantomData, Rc,
+    RequestBackendPreference, c_void, ffi, request_backend_override,
 };
 
 /// Session-scoped grow-to-fit backend buffer for the CPU per-token decode
@@ -156,12 +156,6 @@ impl GgmlSameShapePersistentGraph {
             .as_mut()
             .expect("same-shape session is installed above");
         Ok((session.builder(), reused))
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn drop_session(&mut self) {
-        self.session = None;
-        self.shape = None;
     }
 
     pub(crate) fn has_session(&self) -> bool {
@@ -334,6 +328,7 @@ impl GgmlCpuGraphRunner {
             cpu_threads,
             backend,
             backend_kind: config.backend,
+            #[cfg(test)]
             backend_name,
             backend_capabilities,
             backend_graph_lifecycle,
@@ -414,6 +409,7 @@ impl GgmlCpuGraphRunner {
     /// Human-readable backend identity for diagnostics only. Family code gets
     /// no raw provider-name accessor; executable decisions must use typed
     /// capabilities so platform spelling cannot leak back into graph policy.
+    #[cfg(test)]
     pub(crate) fn backend_label(&self) -> String {
         format!("{:?}:{}", self.backend_kind, self.backend_name)
     }
@@ -526,7 +522,6 @@ impl GgmlCpuGraphRunner {
             frozen: false,
             prepared_graph: None,
             side_effect_roots: Vec::new(),
-            declared_output_tensors: HashSet::new(),
             poisoned_after_failed_compute: false,
             direct_graph_private_prepared: false,
             direct_graph_private_pending: Vec::new(),
@@ -790,7 +785,6 @@ impl GgmlCpuGraphRunner {
             frozen: false,
             prepared_graph: None,
             side_effect_roots: Vec::new(),
-            declared_output_tensors: HashSet::new(),
             poisoned_after_failed_compute: false,
             direct_graph_private_prepared: false,
             direct_graph_private_pending: Vec::new(),

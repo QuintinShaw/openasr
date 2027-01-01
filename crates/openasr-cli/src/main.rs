@@ -33,8 +33,8 @@ use openasr_core::{
 
 mod archive_cli;
 mod backend_plugin_cli;
+mod bench_entry_cli;
 mod bench_receipt_cli;
-mod bench_suite_cli;
 mod catalog_cli;
 mod cli_args;
 mod consent;
@@ -43,7 +43,6 @@ mod live;
 mod memory_pressure_helper;
 mod model_pack_cli;
 mod native_segment_cli;
-mod ownership_evidence_cli;
 mod panic_hook;
 mod parent_watchdog;
 mod progress;
@@ -178,14 +177,10 @@ async fn main() {
     }
 }
 
-/// Whether this command resolves, lists, or writes installed model packs.
-///
-/// Only these need the store converted first. Keeping the list explicit avoids
-/// paying a directory scan (and, on a first upgrade, a full verification pass)
-/// in commands like `config` or the manifest-signing helpers that never look at
-/// installed models. `serve` prepares its store via `ServerStartup` before
-/// resolving its launch pack, just once for the CLI and server combined.
-fn command_needs_cli_store_migration(command: &Command) -> bool {
+/// Home-backed commands prepare once. `serve` does this in ServerStartup
+/// before launch-pack resolution; explicit corrupt-selection recovery has its
+/// own version guard and must not be blocked by the normal startup check.
+fn command_needs_user_data(command: &Command) -> bool {
     matches!(
         command,
         Command::List { .. }
@@ -197,56 +192,26 @@ fn command_needs_cli_store_migration(command: &Command) -> bool {
             | Command::ModelPack { .. }
             | Command::Transcribe { .. }
             | Command::Align(_)
-            | Command::BenchSuite { .. }
+            | Command::BenchEntry(_)
             | Command::BenchReceipt { .. }
             | Command::Live { .. }
     )
 }
 
-/// Convert a pre-content-store model directory once, before any command reads
-/// it.
-///
-/// The store has exactly one readable layout, so this is what makes an upgrading
-/// user's packs visible at all. It is idempotent and costs a directory scan once
-/// converted, so running it ahead of every command is cheaper than teaching each
-/// command that touches models to remember.
-///
-/// Never fatal. A record that cannot be converted keeps its bytes on disk
-/// untouched; the only consequence is that it is not listed, and staying silent
-/// about that is what would make it look like data loss.
-fn migrate_model_store_once() {
-    let Ok(home) = openasr_home() else {
-        return;
-    };
-    let report = match openasr_core::migrate_model_store_at_startup(&home) {
-        Ok(report) => report,
-        Err(error) => {
-            eprintln!("warning: could not convert the model store: {error}");
-            return;
-        }
-    };
-    if !report.migrated.is_empty() {
-        eprintln!(
-            "Converted {} model pack(s) to content-addressed storage.",
-            report.migrated.len()
-        );
+fn prepare_cli_user_data(show_legacy_notices: bool) -> Result<()> {
+    let prepared = openasr_core::prepare_user_data(&openasr_home()?)?;
+    let notices = show_legacy_notices
+        .then_some(prepared.legacy_notices)
+        .into_iter()
+        .flatten();
+    for warning in prepared.warnings.into_iter().chain(notices) {
+        eprintln!("openasr: {warning}");
     }
-    if report.reclaimed_bytes > 0 {
-        eprintln!(
-            "Reclaimed {} bytes of superseded model copies.",
-            report.reclaimed_bytes
-        );
-    }
-    for failure in &report.failures {
-        eprintln!(
-            "warning: model store migration deferred for '{}': {}",
-            failure.path.display(),
-            failure.reason
-        );
-    }
+    Ok(())
 }
 
 async fn run() -> Result<()> {
+    openasr_core::ggml_runtime::configure_cli_logging();
     if let Some(result) = openasr_core::backend_distribution::maybe_run_local_check_child(
         native_segment_cli::configure_native_cpu_inference_threads,
     ) {
@@ -298,12 +263,6 @@ async fn run() -> Result<()> {
                 proportional_floor_basis_points,
                 timeout_seconds,
             });
-        }
-        Command::ValidateOwnershipEvidence {
-            artifact_dir,
-            envelopes,
-        } => {
-            return ownership_evidence_cli::validate_bundle(&artifact_dir, &envelopes);
         }
         Command::SignQualificationManifest {
             manifest,
@@ -380,7 +339,7 @@ async fn run() -> Result<()> {
                 cli_args::BackendPluginCommand::DescribeProvider { .. }
                     | cli_args::BackendPluginCommand::PrepareProvider { .. }
             ) {
-                migrate_model_store_once();
+                tokio::task::spawn_blocking(|| prepare_cli_user_data(false)).await??;
             }
             // Backend-pack installation uses the blocking catalog/download
             // client by design: the same implementation is shared with the
@@ -399,6 +358,20 @@ async fn run() -> Result<()> {
         }
         command => command,
     };
+    if command_needs_user_data(&command)
+        || matches!(
+            command,
+            Command::Config {
+                command: ConfigCommand::List
+                    | ConfigCommand::Get { .. }
+                    | ConfigCommand::Set { .. }
+                    | ConfigCommand::Unset { .. }
+            }
+        )
+    {
+        let show_legacy = matches!(command, Command::List { .. } | Command::Doctor);
+        tokio::task::spawn_blocking(move || prepare_cli_user_data(show_legacy)).await??;
+    }
     let native_execution_services = Arc::new(
         NativeExecutionServices::for_local_process()
             .context("Could not initialize native execution services")?,
@@ -413,14 +386,11 @@ async fn run() -> Result<()> {
     if matches!(command, Command::Serve { .. }) {
         panic_hook::install();
     }
-    if command_needs_cli_store_migration(&command) {
-        migrate_model_store_once();
-    }
     match command {
         Command::Archive(_) | Command::Skill { .. } => {
             unreachable!("handled before runtime initialization")
         }
-        Command::List { json } => pull_cli::list_installed(json, &native_execution_services),
+        Command::List { json } => pull_cli::list_installed(json),
         Command::Recommend(options) => tokio::task::spawn_blocking(move || {
             recommend_cli::run(&native_execution_services, options)
         })
@@ -471,9 +441,6 @@ async fn run() -> Result<()> {
         Command::MemoryPressureHelper { .. } => {
             unreachable!("handled before runtime initialization")
         }
-        Command::ValidateOwnershipEvidence { .. } => {
-            unreachable!("handled before runtime initialization")
-        }
         Command::GgufCParserProbe { path } => {
             let output = openasr_core::render_gguf_c_parser_sandbox_child_output(&path)?;
             println!("{output}");
@@ -514,7 +481,6 @@ async fn run() -> Result<()> {
             no_punctuate,
             word_timestamps,
             model_pack,
-            adapter,
             output,
             continue_on_error,
             jobs,
@@ -540,7 +506,6 @@ async fn run() -> Result<()> {
                     punctuate: !no_punctuate,
                     word_timestamps_mode: word_timestamps,
                     model_pack: model_pack.as_deref(),
-                    adapter: adapter.as_deref(),
                     output: output.as_deref(),
                     continue_on_error,
                     jobs,
@@ -582,28 +547,7 @@ async fn run() -> Result<()> {
         .await
         .context("openasr align worker task failed")?,
         Command::Apikey { command } => apikey_command(command),
-        Command::BenchSuite {
-            config,
-            baseline,
-            write_baseline,
-            format,
-            family,
-            runs,
-            ffmpeg_bin,
-            run_single_entry,
-        } => bench_suite_cli::bench_suite(
-            &native_execution_services,
-            BenchSuiteCommandOptions {
-                config: &config,
-                baseline: baseline.as_deref(),
-                write_baseline: write_baseline.as_deref(),
-                format,
-                family: family.as_deref(),
-                runs,
-                run_single_entry: run_single_entry.as_deref(),
-                runtime_paths: RuntimePathOverrides { ffmpeg_bin },
-            },
-        ),
+        Command::BenchEntry(args) => bench_entry_cli::bench_entry(&native_execution_services, args),
         Command::BenchReceipt { command } => match command {
             BenchReceiptCommand::ShortAudio {
                 model,
@@ -910,29 +854,11 @@ fn config_command(command: ConfigCommand) -> Result<()> {
     if matches!(&command, ConfigCommand::RecoverDefault) {
         let outcome = openasr_core::default_selection::recover_corrupt_v2_detailed(&home)
             .context("Could not recover the corrupt V2 default selection")?;
-        match outcome {
-            openasr_core::default_selection::DefaultSelectionRecoveryOutcome::Committed {
-                record,
-                ..
-            } => println!(
-                "Recovered default selection to {:?} (generation {}).",
-                record.status, record.selection_generation
-            ),
-            openasr_core::default_selection::DefaultSelectionRecoveryOutcome::ProjectionFailed {
-                record,
-                reason,
-                ..
-            } => {
-                eprintln!(
-                    "Warning: V2 default selection was recovered to {:?} (generation {}), but compatibility projection repair is pending: {reason}",
-                    record.status, record.selection_generation
-                );
-                println!(
-                    "Recovered default selection to {:?} (generation {}).",
-                    record.status, record.selection_generation
-                );
-            }
-        }
+        let record = outcome.into_record();
+        println!(
+            "Recovered default selection to {:?} (generation {}).",
+            record.status, record.selection_generation
+        );
         return Ok(());
     }
     let mut config = load_config(&home)?;
@@ -1266,7 +1192,14 @@ fn print_quant_preference_doctor(
     let Ok(document) = openasr_core::load_config_document(home) else {
         return;
     };
-    let preference = &document.preferences.quant_preference;
+    let selection = openasr_core::default_selection::read_active_model_selection_v2(home)
+        .ok()
+        .flatten();
+    let preference = selection
+        .as_ref()
+        .map_or(&document.preferences.quant_preference, |record| {
+            &record.quant_preference
+        });
     let preference_label = match preference {
         openasr_core::QuantPreference::Auto => "auto".to_string(),
         openasr_core::QuantPreference::Pinned { quant } => format!("pinned ({quant})"),
@@ -1479,7 +1412,7 @@ fn recording_requirements(
 ) -> openasr_core::RecordingRequirements {
     openasr_core::RecordingRequirements {
         diarize,
-        embedder: preferences.voice_id_embedder,
+        embedder: preferences.voice_id_embedder.clone(),
         segmenter: preferences.voice_id_segmenter,
         alignment: subtitles || matches!(mode, Some(WordTimestampsMode::Aligned)),
     }
@@ -1519,7 +1452,6 @@ fn transcribe(
     if options.benchmark
         && (separate
             || options.word_timestamps_mode.is_some()
-            || options.adapter.is_some()
             || options.rumble != openasr_core::RumbleOptions::default()
             || options.language.is_some()
             || options.task.is_some()
@@ -1527,7 +1459,7 @@ fn transcribe(
     {
         return Err(consent::CliExit::new(
             consent::ExitCode::InputError,
-            "--benchmark measures plain transcription timing; remove --diarize, --anonymous-diarize, --word-timestamps, --adapter, --hotword, --digits, --filler, --verbatim, --language, and --task.".to_string(),
+            "--benchmark measures plain transcription timing; remove --diarize, --anonymous-diarize, --word-timestamps, --hotword, --digits, --filler, --verbatim, --language, and --task.".to_string(),
         )
         .into());
     }
@@ -1538,7 +1470,6 @@ fn transcribe(
     let automatic = if backend == BackendKind::Native
         && options.model.is_none()
         && options.model_pack.is_none()
-        && options.adapter.is_none()
         && options.task != Some(openasr_core::TranscriptionTask::Translate)
         && options.phrase_bias.hotwords.is_empty()
         && openasr_core::default_selection::current_default_model(&home)?.is_none()
@@ -1600,14 +1531,10 @@ fn transcribe(
     }
     let phrase_bias = phrase_bias_options_from_cli(&options.phrase_bias)?;
     let batch_output = if per_file_output {
-        if options.word_timestamps_mode.is_some()
-            || options.adapter.is_some()
-            || phrase_bias.is_some()
-        {
+        if options.word_timestamps_mode.is_some() || phrase_bias.is_some() {
             return Err(consent::CliExit::new(
                 consent::ExitCode::InputError,
-                "--word-timestamps, --adapter, and --hotword apply to a single input only."
-                    .to_string(),
+                "--word-timestamps and --hotword apply to a single input only.".to_string(),
             )
             .into());
         }
@@ -1652,7 +1579,7 @@ fn transcribe(
                 model,
                 &config,
                 &options.consent,
-                requirements,
+                requirements.clone(),
                 options.anonymous_diarize,
                 json,
             )?;
@@ -1763,11 +1690,6 @@ fn transcribe(
         )
         .with_source_container(prepared.original().extension.clone())
         .with_model_pack_path(prepared_run.model_source.model_pack_path)
-        // OADP Phase 0: the adapter rides the request options into the native
-        // executor (the OPENASR_ADAPTER env var stays a server-side surface;
-        // mutating the process env here would race the tokio workers). The
-        // mock backend rejects adapters instead of silently ignoring them.
-        .with_adapter_path(options.adapter.map(Path::to_path_buf))
         .with_rumble(options.rumble)
         .with_language(options.language.clone())
         .with_task(options.task)
@@ -1875,7 +1797,6 @@ mod tests {
     }
 
     /// Clap's debug `Command::debug_assert` walks the full subcommand tree on
-    /// the calling thread. After WeSpeaker landed in `openasr-core`, several
     /// Linux CI parse tests overflowed the default stack (`SIGABRT`). Parse on
     /// a dedicated 16 MiB stack so the command tree stays testable.
     fn parse_cli<I, T>(args: I) -> Result<Cli, clap::error::Error>
@@ -2085,18 +2006,13 @@ mod tests {
     }
 
     #[test]
-    fn resolves_default_transcribe_model_from_config() {
+    fn resolves_default_transcribe_model_from_v2() {
         let cards = vec![
             test_card("whisper-small"),
             test_card("whisper-large-v3-turbo"),
         ];
-        let config = OpenAsrConfig {
-            default_model: Some("whisper-small".to_string()),
-            ..OpenAsrConfig::default()
-        };
-
         let home = tempfile::tempdir().unwrap();
-        save_config(home.path(), &config).unwrap();
+        openasr_core::testing::write_uninstalled_selection_fixture(home.path(), "whisper-small");
         let card = resolve_transcribe_model(&cards, None, home.path()).unwrap();
 
         assert_eq!(card.id, "whisper-small");
@@ -2149,11 +2065,13 @@ mod tests {
         let source = |s| openasr_core::DownloadSourcePref::parse_env_value(s).unwrap();
         for saved in [false, true] {
             let config = OpenAsrConfig {
-                default_model: saved.then(|| "whisper-tiny".to_string()),
                 download_source: source(if saved { "hf" } else { "auto" }),
                 ..OpenAsrConfig::default()
             };
             save_config(home, &config).unwrap();
+            if saved {
+                openasr_core::testing::write_uninstalled_selection_fixture(home, "whisper-tiny");
+            }
             let snapshot = || {
                 ["config.json", "default.json", "default-selection.json"]
                     .map(|name| std::fs::read(home.join(name)).map_err(|err| err.kind()))
@@ -2240,13 +2158,8 @@ mod tests {
             test_card("whisper-small"),
             test_card("whisper-large-v3-turbo"),
         ];
-        let config = OpenAsrConfig {
-            default_model: Some("whisper-small".to_string()),
-            ..OpenAsrConfig::default()
-        };
-
         let home = tempfile::tempdir().unwrap();
-        save_config(home.path(), &config).unwrap();
+        openasr_core::testing::write_uninstalled_selection_fixture(home.path(), "whisper-small");
         let card =
             resolve_transcribe_model(&cards, Some("whisper-large-v3-turbo"), home.path()).unwrap();
 
@@ -2259,13 +2172,8 @@ mod tests {
             test_card("whisper-small"),
             test_card("whisper-large-v3-turbo"),
         ];
-        let config = OpenAsrConfig {
-            default_model: Some("whisper-tiny".to_string()),
-            ..OpenAsrConfig::default()
-        };
-
         let home = tempfile::tempdir().unwrap();
-        save_config(home.path(), &config).unwrap();
+        openasr_core::testing::write_uninstalled_selection_fixture(home.path(), "whisper-tiny");
         let error = resolve_transcribe_model(&cards, None, home.path()).unwrap_err();
         assert!(error.to_string().contains("Unknown model: whisper-tiny"));
     }
@@ -2276,13 +2184,8 @@ mod tests {
             test_card("whisper-small"),
             test_card("whisper-large-v3-turbo"),
         ];
-        let config = OpenAsrConfig {
-            default_model: Some("whisper-tiny.en".to_string()),
-            ..OpenAsrConfig::default()
-        };
-
         let home = tempfile::tempdir().unwrap();
-        save_config(home.path(), &config).unwrap();
+        openasr_core::testing::write_uninstalled_selection_fixture(home.path(), "whisper-tiny.en");
         let error = resolve_transcribe_model(&cards, None, home.path()).unwrap_err();
         assert!(error.to_string().contains("Unknown model: whisper-tiny.en"));
     }
@@ -2298,12 +2201,9 @@ mod tests {
             "unknown-family:q5",
             "unknown-family:onnx",
         ] {
-            let config = OpenAsrConfig {
-                default_model: Some(alias.to_string()),
-                ..OpenAsrConfig::default()
-            };
             let home = tempfile::tempdir().unwrap();
-            save_config(home.path(), &config).unwrap();
+            let model = alias.split_once(':').unwrap().0;
+            openasr_core::testing::write_uninstalled_selection_fixture(home.path(), model);
             let error = resolve_transcribe_model(&cards, None, home.path()).unwrap_err();
             assert!(error.to_string().contains("Unknown model"), "{alias}");
         }
@@ -2315,13 +2215,8 @@ mod tests {
             test_card("whisper-small"),
             test_card("whisper-large-v3-turbo"),
         ];
-        let config = OpenAsrConfig {
-            default_model: Some("not-a-model".to_string()),
-            ..OpenAsrConfig::default()
-        };
-
         let home = tempfile::tempdir().unwrap();
-        save_config(home.path(), &config).unwrap();
+        openasr_core::testing::write_uninstalled_selection_fixture(home.path(), "not-a-model");
         let error = resolve_transcribe_model(&cards, None, home.path()).unwrap_err();
         assert!(error.to_string().contains("Unknown model: not-a-model"));
     }
@@ -2606,40 +2501,6 @@ mod tests {
         let error = parse_cli(base.into_iter().chain(["q4-k-m"]))
             .expect_err("q4_k_m must not become a second forced-aligner product identity");
         assert!(error.to_string().contains("invalid value 'q4-k-m'"));
-    }
-
-    #[test]
-    fn canary_import_cli_accepts_only_stage_one_quantization_tiers() {
-        let base = [
-            "openasr",
-            "model-pack",
-            "import",
-            "canary",
-            "source",
-            "canary.oasr",
-            "--package-id",
-            "canary-180m-flash",
-        ];
-        for (args, expected) in [
-            (&[][..], ImportCanaryQuantization::Fp16),
-            (
-                &["--quantization", "q8_0"][..],
-                ImportCanaryQuantization::Q8_0,
-            ),
-        ] {
-            let cli = parse_cli(base.into_iter().chain(args.iter().copied())).unwrap();
-            let Command::ModelPack {
-                command: ModelPackCommand::Import { command },
-            } = cli.command
-            else {
-                panic!("expected model-pack import command");
-            };
-            let ImportCommand::Canary { quantization, .. } = *command else {
-                panic!("expected Canary import command");
-            };
-            assert_eq!(quantization, expected);
-        }
-        assert!(parse_cli(base.into_iter().chain(["--quantization", "q4_k"])).is_err());
     }
 
     #[test]

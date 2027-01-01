@@ -1,4 +1,3 @@
-use super::super::config::QWEN3_LLM_NATIVE_GQA_ENV;
 use super::super::prefill::{
     QWEN3_LLM_DISCRETE_GPU_NONFLASH_PREFILL_QUERY_TOKENS,
     QWEN3_LLM_DISCRETE_GPU_SHORT_PREFILL_QUERY_TOKENS, QWEN3_LLM_GPU_SAFE_PREFILL_QUERY_TOKENS,
@@ -50,21 +49,13 @@ fn qwen_production_output_plan_is_full_logits_and_fresh_graph_without_evidence()
             !qwen_llm_uses_resident_kv_graph(resolved),
             "{provider:?} scheduler-off is placement, not resident-KV proof"
         );
-        assert_eq!(
-            qwen_host_kv_mode_for_resolved_runtime(resolved),
-            Qwen3AsrHostKvMode::Materialized,
-            "{provider:?} FreshGraph must materialize host KV; empty ResidentOnly owners fail on the growing-graph write path"
-        );
     }
     let cpu = ResolvedFamilyRuntimeInput::resolve(
         Some(RequestBackendPreference::CpuOnly),
         crate::ggml_runtime::AutoGpuPolicy::AllBackends,
     );
     assert_eq!(cpu.reuse_mode(), GgmlDecodeReuseMode::FreshGraph);
-    assert_eq!(
-        qwen_host_kv_mode_for_resolved_runtime(cpu),
-        Qwen3AsrHostKvMode::Materialized
-    );
+    assert!(!qwen_llm_uses_resident_kv_graph(cpu));
 }
 
 fn quote_test_layer_names(layer: usize) -> QwenFamilyLlmLayerTensorNames {
@@ -211,7 +202,7 @@ fn run_qwen2_scheduler_parity_fixture(
     use_scheduler: bool,
     hidden: &[f32],
     token_count: usize,
-) -> Qwen3AsrLlmWholeStepOutput {
+) -> LlmWholeStepOutput {
     crate::test_process_env::with_test_process_env(
         [
             ("OPENASR_GGML_BACKEND", Some("cpu".into())),
@@ -240,7 +231,7 @@ fn run_qwen2_scheduler_parity_fixture(
             )
             .expect("qwen2 parity executor");
             executor
-                .run_prefill(hidden, token_count, 1_000_000.0)
+                .run_stateless_prefill(hidden, token_count, 1_000_000.0)
                 .expect("qwen2 parity prefill")
         },
     )
@@ -299,13 +290,6 @@ fn qwen2_materialized_prefill_matches_with_and_without_scheduler() {
         run_qwen2_scheduler_parity_fixture(&preflight, &contract, true, &hidden, TOKEN_COUNT);
 
     assert_qwen2_scheduler_vectors_close("hidden", &scheduled.hidden, &direct.hidden);
-    assert_eq!(scheduled.layer_kv.len(), direct.layer_kv.len());
-    for (layer, ((scheduled_k, scheduled_v), (direct_k, direct_v))) in
-        scheduled.layer_kv.iter().zip(&direct.layer_kv).enumerate()
-    {
-        assert_qwen2_scheduler_vectors_close(&format!("layer {layer} K"), scheduled_k, direct_k);
-        assert_qwen2_scheduler_vectors_close(&format!("layer {layer} V"), scheduled_v, direct_v);
-    }
 }
 
 #[test]
@@ -314,8 +298,7 @@ fn resident_prefill_masks_use_absolute_positions_across_chunks_and_tail() {
     for (offset, width) in [(0, 32), (32, 128), (384, 21), (4095, 1)] {
         let positions = (offset..offset + width).collect::<Vec<_>>();
         let mask =
-            build_fixed_kv_attention_mask_bits_for_query_rows(capacity, width, 1, &positions)
-                .unwrap();
+            build_fixed_kv_attention_mask_bits_for_query_rows(capacity, width, &positions).unwrap();
         assert_eq!(mask.len(), capacity * width);
         for (row, position) in mask.chunks_exact(capacity).zip(positions) {
             assert!(row[..=position].iter().all(|&bit| bit == 0));
@@ -325,74 +308,12 @@ fn resident_prefill_masks_use_absolute_positions_across_chunks_and_tail() {
 }
 
 #[test]
-fn resident_prefill_chunk_preserves_each_sequence_token_span() {
-    const D_MODEL: usize = 2;
-    for n_seq in [2, 3] {
-        for token_count in [1, 255, 256, 257, 513] {
-            let values = (0..n_seq * token_count * D_MODEL)
-                .map(|value| value as f32)
-                .collect::<Vec<_>>();
-            for position_offset in (0..token_count).step_by(256) {
-                let chunk_tokens = (token_count - position_offset).min(256);
-                let actual = Qwen3AsrLlmWholeDecoderGraphExecutor::sequence_major_prefill_chunk(
-                    &values,
-                    token_count,
-                    n_seq,
-                    D_MODEL,
-                    position_offset,
-                    chunk_tokens,
-                )
-                .expect("valid sequence-major chunk");
-                let expected = (0..n_seq)
-                    .flat_map(|sequence_index| {
-                        let start = (sequence_index * token_count + position_offset) * D_MODEL;
-                        values[start..start + chunk_tokens * D_MODEL]
-                            .iter()
-                            .copied()
-                    })
-                    .collect::<Vec<_>>();
-                assert_eq!(
-                    actual, expected,
-                    "n_seq={n_seq}, token_count={token_count}, offset={position_offset}"
-                );
-            }
-        }
-    }
-}
-
-#[test]
 fn qwen_llm_native_gqa_default_is_on_for_cpu_metal_off_for_gpu() {
-    assert!(qwen_llm_native_gqa_default_for_backend(
-        GgmlCpuGraphBackend::Cpu
-    ));
-    assert!(qwen_llm_native_gqa_default_for_backend(
-        GgmlCpuGraphBackend::Metal
-    ));
+    assert!(qwen_llm_resolve_use_native_gqa(GgmlCpuGraphBackend::Cpu));
+    assert!(qwen_llm_resolve_use_native_gqa(GgmlCpuGraphBackend::Metal));
     // The discrete-GPU lane (HIP/CUDA/Vulkan) mis-computes native GQA on
     // RDNA4 (gfx1200), so it must default off.
-    assert!(!qwen_llm_native_gqa_default_for_backend(
-        GgmlCpuGraphBackend::Gpu
-    ));
-}
-
-#[test]
-fn qwen_llm_native_gqa_uses_backend_default_when_env_unset() {
-    assert!(qwen_llm_native_gqa_enabled(
-        None,
-        GgmlNativeGqaCapability::Validated
-    ));
-    assert!(qwen_llm_native_gqa_enabled(
-        Some("native"),
-        GgmlNativeGqaCapability::Validated
-    ));
-    assert!(!qwen_llm_native_gqa_enabled(
-        None,
-        GgmlNativeGqaCapability::Unsupported
-    ));
-    assert!(!qwen_llm_native_gqa_enabled(
-        Some("maybe"),
-        GgmlNativeGqaCapability::Unsupported
-    ));
+    assert!(!qwen_llm_resolve_use_native_gqa(GgmlCpuGraphBackend::Gpu));
 }
 
 #[test]
@@ -499,70 +420,13 @@ fn even_prefill_chunk_len_trims_odd_multi_token_widths() {
 }
 
 #[test]
-fn qwen_llm_native_gqa_env_can_disable_but_not_promote() {
-    assert!(!qwen_llm_native_gqa_enabled(
-        Some("0"),
-        GgmlNativeGqaCapability::Validated
-    ));
-    assert!(!qwen_llm_native_gqa_enabled(
-        Some("false"),
-        GgmlNativeGqaCapability::Validated
-    ));
-    for raw in [Some("1"), Some("true"), None] {
-        assert!(!qwen_llm_native_gqa_enabled(
-            raw,
-            GgmlNativeGqaCapability::Unsupported
-        ));
-    }
-    crate::test_process_env::with_test_process_env(
-        [(
-            QWEN3_LLM_NATIVE_GQA_ENV,
-            Some(std::ffi::OsString::from("0")),
-        )],
-        || {
-            assert_eq!(
-                qwen_llm_effective_native_gqa_capability(GgmlNativeGqaCapability::Validated),
-                GgmlNativeGqaCapability::Unsupported
-            );
-        },
-    );
-}
-
-#[test]
-fn qwen_llm_stack_config_never_promotes_multi_sequence_native_gqa() {
-    let dims = Qwen3AsrLlmDecodeDims {
-        d_model: 8,
-        q_width: 8,
-        k_width: 4,
-        v_width: 4,
-        head_dim: 4,
-        q_heads: 2,
-        kv_heads: 1,
-    };
-    let rope = GgmlRopeExtParams::qwen_neox(4, 8, 1_000_000.0).expect("rope");
-    let config = qwen_llm_stack_config(
-        dims,
-        rope,
-        false,
-        DEFAULT_RMS_NORM_EPSILON,
-        1,
-        2,
-        true,
-        GgmlFlashAttentionPrecision::Default,
-        LlmKvCacheSpec::DEFAULT,
-        false,
-    );
-    assert!(!config.use_native_gqa);
-}
-
-#[test]
 fn fused_logits_top1_selects_first_token_on_equal_logit_tie() {
     let config = GgmlCpuGraphConfig::default();
     let mut runner = GgmlCpuGraphRunner::new(config).expect("cpu graph runner should initialize");
     let mut arena = runner
         .start_static_tensor_arena(config.context_bytes)
         .expect("static arena should allocate");
-    let dims = Qwen3AsrLlmDecodeDims {
+    let dims = LlmDecodeDims {
         d_model: 2,
         q_width: 2,
         k_width: 2,
@@ -580,7 +444,7 @@ fn fused_logits_top1_selects_first_token_on_equal_logit_tie() {
         .iter()
         .flat_map(|value| value.to_le_bytes())
         .collect::<Vec<_>>();
-    let spec = Qwen3AsrLlmFusedLogitsHeadSpec {
+    let spec = LlmFusedLogitsHeadSpec {
         can_bind_token_embedding: false,
         d_model: 2,
         vocab_size: 3,
@@ -601,7 +465,7 @@ fn fused_logits_top1_selects_first_token_on_equal_logit_tie() {
         .new_tensor_2d_f32(2, 1, "synthetic_state")
         .expect("state tensor should allocate");
     graph.set_input(state).expect("state should be input");
-    let top1 = build_fused_logits_top1(&arena, &handles, &mut graph, state, 1)
+    let top1 = build_fused_logits_top1(&arena, &handles, &mut graph, state)
         .expect("fused top1 should build");
     graph.set_output(top1).expect("top1 should be output");
     graph
@@ -622,7 +486,7 @@ fn fused_logits_top1_selects_first_token_on_equal_logit_tie() {
 /// mul -> [d_model x vocab] projection -> first-max argmax), across many
 /// deterministic pseudo-random hidden rows. The host reference below is
 /// computed independently in-test, mirroring
-/// `logits_head::Qwen3AsrLlmLogitsHead`'s `VocabHidden` fallback math.
+/// `logits_head::LlmLogitsHead`'s `VocabHidden` fallback math.
 #[test]
 fn fused_logits_top1_matches_host_logits_argmax_over_many_hiddens() {
     const D_MODEL: usize = 8;
@@ -650,7 +514,7 @@ fn fused_logits_top1_matches_host_logits_argmax_over_many_hiddens() {
     let mut arena = runner
         .start_static_tensor_arena(config.context_bytes)
         .expect("static arena should allocate");
-    let dims = Qwen3AsrLlmDecodeDims {
+    let dims = LlmDecodeDims {
         d_model: D_MODEL,
         q_width: D_MODEL,
         k_width: D_MODEL,
@@ -659,7 +523,7 @@ fn fused_logits_top1_matches_host_logits_argmax_over_many_hiddens() {
         q_heads: 1,
         kv_heads: 1,
     };
-    let spec = Qwen3AsrLlmFusedLogitsHeadSpec {
+    let spec = LlmFusedLogitsHeadSpec {
         can_bind_token_embedding: false,
         d_model: D_MODEL,
         vocab_size: VOCAB,
@@ -709,7 +573,7 @@ fn fused_logits_top1_matches_host_logits_argmax_over_many_hiddens() {
             .new_tensor_2d_f32(D_MODEL, 1, "synthetic_state")
             .expect("state tensor should allocate");
         graph.set_input(state).expect("state should be input");
-        let top1 = build_fused_logits_top1(&arena, &handles, &mut graph, state, 1)
+        let top1 = build_fused_logits_top1(&arena, &handles, &mut graph, state)
             .expect("fused top1 should build");
         graph.set_output(top1).expect("top1 should be output");
         graph
@@ -735,7 +599,7 @@ fn fused_logits_top1_rejects_vocab_hidden_output_layout() {
     let mut arena = runner
         .start_static_tensor_arena(config.context_bytes)
         .expect("static arena should allocate");
-    let dims = Qwen3AsrLlmDecodeDims {
+    let dims = LlmDecodeDims {
         d_model: 2,
         q_width: 2,
         k_width: 2,
@@ -750,7 +614,7 @@ fn fused_logits_top1_rejects_vocab_hidden_output_layout() {
         .iter()
         .flat_map(|value| value.to_le_bytes())
         .collect::<Vec<_>>();
-    let spec = Qwen3AsrLlmFusedLogitsHeadSpec {
+    let spec = LlmFusedLogitsHeadSpec {
         can_bind_token_embedding: false,
         d_model: 2,
         vocab_size: 3,
@@ -770,7 +634,7 @@ fn fused_logits_top1_rejects_vocab_hidden_output_layout() {
         .new_tensor_2d_f32(2, 1, "synthetic_state")
         .expect("state");
     graph.set_input(state).expect("state input");
-    let top1 = build_fused_logits_top1(&arena, &handles, &mut graph, state, 1)
+    let top1 = build_fused_logits_top1(&arena, &handles, &mut graph, state)
         .expect("vocab-hidden fused top1 should build");
     graph.set_output(top1).expect("top1 output");
     graph
@@ -902,273 +766,13 @@ fn fused_qkv_projection_weight_concatenates_raw_ggml_payloads() {
 }
 
 #[test]
-fn qwen_batched_resident_kv_seed_packs_sequence_planes() {
-    let runner = GgmlCpuGraphRunner::new(GgmlCpuGraphConfig::default())
-        .expect("cpu graph runner should initialize");
-    let mut resident = allocate_zeroed_llm_resident_kv_arena(
-        &runner,
-        1,
-        2,
-        3,
-        1,
-        2,
-        "test_qwen_seed_kv",
-        LlmKvCacheSpec::DEFAULT,
-    )
-    .expect("resident kv arena should allocate");
-    // Host planes follow each request's logical bound and may be narrower
-    // than the shared resident span.
-    let mut seq0 = Qwen3AsrLayerKvCacheState::new(2, 1, 2);
-    seq0.write(0, &[1.0, 2.0], &[10.0, 20.0])
-        .expect("seq0 row0");
-    seq0.write(1, &[3.0, 4.0], &[30.0, 40.0])
-        .expect("seq0 row1");
-    let mut seq1 = Qwen3AsrLayerKvCacheState::new(1, 1, 2);
-    seq1.write(0, &[5.0, 6.0], &[50.0, 60.0])
-        .expect("seq1 row0");
-    let seq0_layers = vec![seq0];
-    let seq1_layers = vec![seq1];
-    let seeds: [&[Qwen3AsrLayerKvCacheState]; 2] = [&seq0_layers, &seq1_layers];
-
-    seed_qwen_batched_resident_kv_arena(
-        &mut resident,
-        2,
-        3,
-        1,
-        &[2, 1],
-        &seeds,
-        LlmKvCacheSpec::DEFAULT.resident,
-    )
-    .expect("seed should upload");
-
-    let layer = resident.layers[0];
-    let key_values = resident
-        .arena
-        .read_f16_bits_slice(layer.key, 12)
-        .expect("seeded key tensor should read back");
-    let value_values = resident
-        .arena
-        .read_f16_bits_slice(layer.value, 12)
-        .expect("seeded value tensor should read back");
-    // Every expected value is exactly representable in f16, so the seeded
-    // bits must equal the converted expectation bit-for-bit.
-    assert_eq!(
-        key_values,
-        f32_slice_to_f16_bits(&[1.0, 2.0, 3.0, 4.0, 0.0, 0.0, 5.0, 6.0, 0.0, 0.0, 0.0, 0.0])
-    );
-    assert_eq!(
-        value_values,
-        f32_slice_to_f16_bits(&[
-            10.0, 20.0, 30.0, 40.0, 0.0, 0.0, 50.0, 60.0, 0.0, 0.0, 0.0, 0.0
-        ])
-    );
-}
-
-#[test]
-fn qwen_batched_resident_kv_slot_seed_and_zero_touch_one_plane() {
-    let runner = GgmlCpuGraphRunner::new(GgmlCpuGraphConfig::default())
-        .expect("cpu graph runner should initialize");
-    let mut resident = allocate_zeroed_llm_resident_kv_arena(
-        &runner,
-        1,
-        2,
-        3,
-        1,
-        2,
-        "test_qwen_slot_seed_kv",
-        LlmKvCacheSpec::DEFAULT,
-    )
-    .expect("resident kv arena should allocate");
-    // The active slot's logical host plane is narrower than the stable
-    // three-position resident plane.
-    let mut seq1 = Qwen3AsrLayerKvCacheState::new(2, 1, 2);
-    seq1.write(0, &[1.0, 2.0], &[10.0, 20.0])
-        .expect("seq1 row0");
-    seq1.write(1, &[3.0, 4.0], &[30.0, 40.0])
-        .expect("seq1 row1");
-    let seq1_layers = vec![seq1];
-
-    seed_qwen_batched_resident_kv_slot(
-        &mut resident,
-        2,
-        3,
-        1,
-        1,
-        2,
-        &seq1_layers,
-        LlmKvCacheSpec::DEFAULT.resident,
-    )
-    .expect("slot seed should upload");
-
-    let layer = resident.layers[0];
-    let key_values = resident
-        .arena
-        .read_f16_bits_slice(layer.key, 12)
-        .expect("seeded key tensor should read back");
-    let value_values = resident
-        .arena
-        .read_f16_bits_slice(layer.value, 12)
-        .expect("seeded value tensor should read back");
-    assert_eq!(
-        key_values,
-        f32_slice_to_f16_bits(&[0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 2.0, 3.0, 4.0, 0.0, 0.0])
-    );
-    assert_eq!(
-        value_values,
-        f32_slice_to_f16_bits(&[
-            0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 10.0, 20.0, 30.0, 40.0, 0.0, 0.0
-        ])
-    );
-
-    assert!(resident.clear_slot(2).is_err());
-    resident.clear_slot(1).expect("slot zero should upload");
-    let key_values = resident
-        .arena
-        .read_f16_bits_slice(layer.key, 12)
-        .expect("zeroed key tensor should read back");
-    let value_values = resident
-        .arena
-        .read_f16_bits_slice(layer.value, 12)
-        .expect("zeroed value tensor should read back");
-    assert_eq!(key_values, vec![0_u16; 12]);
-    assert_eq!(value_values, vec![0_u16; 12]);
-}
-
-#[test]
-fn qwen_batched_resident_kv_q8_seed_checks_prefix_before_slot_upload() {
-    let runner = GgmlCpuGraphRunner::new(GgmlCpuGraphConfig::default()).unwrap();
-    let spec = LlmKvCacheSpec::Q8_0;
-    let mut resident =
-        allocate_zeroed_llm_resident_kv_arena(&runner, 1, 32, 3, 2, 2, "test_qwen_q8_seed", spec)
-            .unwrap();
-    let mut cache = Qwen3AsrLayerKvCacheState::new_with_element_type(2, 2, 32, spec.host).unwrap();
-    cache.write(0, &[1.0; 64], &[2.0; 64]).unwrap();
-    let layers = [cache];
-    seed_qwen_batched_resident_kv_arena(
-        &mut resident,
-        32,
-        3,
-        2,
-        &[1, 1],
-        &[&layers, &layers],
-        spec.resident,
-    )
-    .unwrap();
-    seed_qwen_batched_resident_kv_slot(&mut resident, 32, 3, 2, 1, 1, &layers, spec.resident)
-        .unwrap();
-    assert_eq!(
-        seed_qwen_batched_resident_kv_slot(&mut resident, 32, 3, 2, 1, 2, &layers, spec.resident),
-        Err(GgmlCpuGraphError::UnsupportedInputs {
-            reason: "batched resident KV q8 slot seed written prefix mismatch"
-        })
-    );
-}
-
-#[test]
-fn qwen_batched_resident_kv_seed_rejects_prefix_mismatch() {
-    let runner = GgmlCpuGraphRunner::new(GgmlCpuGraphConfig::default())
-        .expect("cpu graph runner should initialize");
-    let mut resident = allocate_zeroed_llm_resident_kv_arena(
-        &runner,
-        1,
-        2,
-        3,
-        1,
-        1,
-        "test_qwen_seed_kv",
-        LlmKvCacheSpec::DEFAULT,
-    )
-    .expect("resident kv arena should allocate");
-    let mut seq0 = Qwen3AsrLayerKvCacheState::new(3, 1, 2);
-    seq0.write(0, &[1.0, 2.0], &[10.0, 20.0])
-        .expect("seq0 row0");
-    let seq0_layers = vec![seq0];
-    let seeds: [&[Qwen3AsrLayerKvCacheState]; 1] = [&seq0_layers];
-
-    let error = seed_qwen_batched_resident_kv_arena(
-        &mut resident,
-        2,
-        3,
-        1,
-        &[2],
-        &seeds,
-        LlmKvCacheSpec::DEFAULT.resident,
-    )
-    .expect_err("prefix mismatch must fail closed");
-    assert!(matches!(
-        error,
-        GgmlCpuGraphError::UnsupportedInputs {
-            reason: "batched resident KV seed written prefix mismatch"
-        }
-    ));
-}
-
-#[test]
-fn qwen_batched_seed_written_prefix_lengths_reads_matching_layers() {
-    let mut seq0_layer0 = Qwen3AsrLayerKvCacheState::new(4, 1, 2);
-    seq0_layer0
-        .write(0, &[1.0, 2.0], &[10.0, 20.0])
-        .expect("seq0 layer0 row0");
-    seq0_layer0
-        .write(1, &[3.0, 4.0], &[30.0, 40.0])
-        .expect("seq0 layer0 row1");
-    let mut seq0_layer1 = Qwen3AsrLayerKvCacheState::new(4, 1, 2);
-    seq0_layer1
-        .write(0, &[5.0, 6.0], &[50.0, 60.0])
-        .expect("seq0 layer1 row0");
-    seq0_layer1
-        .write(1, &[7.0, 8.0], &[70.0, 80.0])
-        .expect("seq0 layer1 row1");
-    let mut seq1_layer0 = Qwen3AsrLayerKvCacheState::new(4, 1, 2);
-    seq1_layer0
-        .write(0, &[9.0, 10.0], &[90.0, 100.0])
-        .expect("seq1 layer0 row0");
-    let mut seq1_layer1 = Qwen3AsrLayerKvCacheState::new(4, 1, 2);
-    seq1_layer1
-        .write(0, &[11.0, 12.0], &[110.0, 120.0])
-        .expect("seq1 layer1 row0");
-    let seq0_layers = vec![seq0_layer0, seq0_layer1];
-    let seq1_layers = vec![seq1_layer0, seq1_layer1];
-    let seeds: [&[Qwen3AsrLayerKvCacheState]; 2] = [&seq0_layers, &seq1_layers];
-
-    let prefix_lengths = qwen_batched_seed_written_prefix_lengths(&seeds).expect("prefix lengths");
-    assert_eq!(prefix_lengths, vec![2, 1]);
-}
-
-#[test]
-fn qwen_batched_seed_written_prefix_lengths_rejects_layer_mismatch() {
-    let mut seq0_layer0 = Qwen3AsrLayerKvCacheState::new(4, 1, 2);
-    seq0_layer0
-        .write(0, &[1.0, 2.0], &[10.0, 20.0])
-        .expect("seq0 layer0 row0");
-    let mut seq0_layer1 = Qwen3AsrLayerKvCacheState::new(4, 1, 2);
-    seq0_layer1
-        .write(0, &[3.0, 4.0], &[30.0, 40.0])
-        .expect("seq0 layer1 row0");
-    seq0_layer1
-        .write(1, &[5.0, 6.0], &[50.0, 60.0])
-        .expect("seq0 layer1 row1");
-    let seq0_layers = vec![seq0_layer0, seq0_layer1];
-    let seeds: [&[Qwen3AsrLayerKvCacheState]; 1] = [&seq0_layers];
-
-    let error = qwen_batched_seed_written_prefix_lengths(&seeds)
-        .expect_err("layer prefix mismatch must fail closed");
-    assert!(matches!(
-        error,
-        GgmlCpuGraphError::UnsupportedInputs {
-            reason: "batched resident KV seed layer prefix mismatch"
-        }
-    ));
-}
-
-#[test]
 fn segmented_rms_norm_rejects_mismatched_width() {
     let mut values = vec![1.0, 2.0, 3.0];
     let error =
         apply_segmented_rms_norm_with_weight(&mut values, &[1.0, 2.0], 1e-6).expect_err("mismatch");
     assert!(matches!(
         error,
-        Qwen3AsrLlmTransformerError::QkNormWidthMismatch { .. }
+        LlmTransformerError::QkNormWidthMismatch { .. }
     ));
 }
 
@@ -1176,5 +780,5 @@ fn segmented_rms_norm_rejects_mismatched_width() {
 fn dense_projection_weight_is_send_sync() {
     fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<DenseProjectionWeight>();
-    assert_send_sync::<Qwen3AsrLlmLayerAttentionProjection>();
+    assert_send_sync::<LlmLayerAttentionProjection>();
 }

@@ -1,5 +1,3 @@
-use std::time::Instant;
-
 use thiserror::Error;
 
 use crate::audio::nemo_filterbank::{NemoMelFeatures, subsampled_dimension};
@@ -23,8 +21,6 @@ use super::runtime_contract::CohereTranscribeExecutionMetadata;
 
 const COHERE_ENCODER_LAYER_NORM_EPSILON: f32 = 1.0e-5;
 const GGML_TYPE_F16: i32 = 1;
-const COHERE_DEBUG_ENCODER_ENV: &str = "OPENASR_COHERE_DEBUG_ENCODER";
-const COHERE_DEBUG_ENCODER_BUILD_ENV: &str = "OPENASR_COHERE_DEBUG_ENCODER_BUILD";
 
 enum RuntimeWeightSource<'a> {
     Verified {
@@ -160,7 +156,7 @@ pub(crate) struct CohereTranscribeEncoderGraphRuntime {
     // Graph-visible handles and views must drop before their backing arena,
     // loaded roots, and backend runner, in that order.
     arena: GgmlStaticTensorArena,
-    loaded_weights: Option<GgmlLoadedWeightContext>,
+    _loaded_weights: Option<GgmlLoadedWeightContext>,
     runner: GgmlCpuGraphRunner,
 }
 
@@ -189,22 +185,6 @@ impl CohereTranscribeEncoderGraphRuntime {
             "cohere encoder runtime layer handles",
         )?;
         Ok(bytes.finish())
-    }
-
-    pub(crate) fn graph_lane(&self) -> (crate::ggml_runtime::GgmlCpuGraphBackend, bool) {
-        (self.runner.backend_kind(), self.runner.uses_scheduler())
-    }
-
-    pub(super) fn loaded_weight_context(&self) -> Option<&GgmlLoadedWeightContext> {
-        self.loaded_weights.as_ref()
-    }
-
-    pub(crate) fn loaded_weight_binding_identity(
-        &self,
-    ) -> Option<crate::ggml_runtime::GgmlLoadedWeightBindingIdentity> {
-        self.loaded_weights
-            .as_ref()
-            .map(|loaded| self.runner.loaded_weight_binding_identity(loaded))
     }
 
     pub(crate) fn retained_system_memory_bytes(&self) -> Result<u64, String> {
@@ -262,8 +242,6 @@ impl CohereTranscribeEncoderGraphRuntime {
         runtime_source: RuntimeWeightSource<'_>,
         backend: crate::ggml_runtime::GgmlCpuGraphBackend,
     ) -> Result<Self, CohereTranscribeEncoderError> {
-        let build_debug = std::env::var_os(COHERE_DEBUG_ENCODER_BUILD_ENV).is_some();
-        let runner_start = Instant::now();
         let mut config = cohere_encoder_graph_config(backend);
         // `no_alloc` metadata context: covers both the encoder's own forward
         // graph AND the arena's weight tensors (see
@@ -277,7 +255,6 @@ impl CohereTranscribeEncoderGraphRuntime {
                     config.graph_size,
                 ));
         let runner = GgmlCpuGraphRunner::new(config).map_err(build_err("runner_init"))?;
-        let runner_ms = runner_start.elapsed().as_secs_f64() * 1000.0;
         let (loaded_weights, fully_loaded) = match runtime_source {
             RuntimeWeightSource::Verified {
                 preflight,
@@ -293,7 +270,6 @@ impl CohereTranscribeEncoderGraphRuntime {
             #[cfg(test)]
             RuntimeWeightSource::Synthetic => (None, false),
         };
-        let arena_start = Instant::now();
         let arena_tensor_count = weights
             .layers
             .len()
@@ -305,7 +281,6 @@ impl CohereTranscribeEncoderGraphRuntime {
                 arena_tensor_count,
             ))
             .map_err(build_err("static_tensor_arena"))?;
-        let arena_ms = arena_start.elapsed().as_secs_f64() * 1000.0;
 
         let relative_position_inv = arena
             .new_tensor_2d_f32(
@@ -315,7 +290,6 @@ impl CohereTranscribeEncoderGraphRuntime {
             )
             .map_err(build_err("relative_position_inverse_timescales"))?;
 
-        let prelude_decl_start = Instant::now();
         let prelude = CohereEncoderPreludeRuntime {
             pre_conv0_weight: new_encoder_tensor_weight(
                 &arena,
@@ -438,9 +412,7 @@ impl CohereTranscribeEncoderGraphRuntime {
                 "enc_proj_bias",
             )?,
         };
-        let prelude_decl_ms = prelude_decl_start.elapsed().as_secs_f64() * 1000.0;
 
-        let layer_decl_start = Instant::now();
         let pointwise_weight = |weight: &super::weights::CohereTensorWeight, step: &'static str| {
             // These projections are reshaped for matmul, never folded like the depthwise
             // kernels. Reuse the live pack only when the static path would copy it verbatim.
@@ -734,9 +706,7 @@ impl CohereTranscribeEncoderGraphRuntime {
             };
             layers.push(runtime);
         }
-        let layer_decl_ms = layer_decl_start.elapsed().as_secs_f64() * 1000.0;
 
-        let prelude_upload_start = Instant::now();
         upload_static_f32(
             &mut arena,
             relative_position_inv,
@@ -844,18 +814,9 @@ impl CohereTranscribeEncoderGraphRuntime {
             &weights.encoder_projection_bias.values,
             "enc_proj_bias",
         )?;
-        let prelude_upload_ms = prelude_upload_start.elapsed().as_secs_f64() * 1000.0;
 
-        let layer_upload_start = Instant::now();
         for (layer, runtime) in weights.layers.iter().zip(layers.iter()) {
             upload_static_encoder_layer(&mut arena, layer, runtime)?;
-        }
-        let layer_upload_ms = layer_upload_start.elapsed().as_secs_f64() * 1000.0;
-        if build_debug {
-            eprintln!(
-                "openasr cohere encoder-build: runner_ms={runner_ms:.2} arena_ms={arena_ms:.2} prelude_decl_ms={prelude_decl_ms:.2} layer_decl_ms={layer_decl_ms:.2} prelude_upload_ms={prelude_upload_ms:.2} layer_upload_ms={layer_upload_ms:.2} layers={}",
-                weights.layers.len(),
-            );
         }
 
         Ok(Self {
@@ -864,7 +825,7 @@ impl CohereTranscribeEncoderGraphRuntime {
             prelude,
             layers,
             arena,
-            loaded_weights,
+            _loaded_weights: loaded_weights,
             runner,
         })
     }
@@ -1061,21 +1022,14 @@ impl CohereTranscribeEncoderGraphRuntime {
         state = graph
             .add(state, self.prelude.pre_out_bias.as_graph_tensor())
             .map_err(build_err("ggml_add(pre_out_bias)"))?;
-        let pre_subsample_state = state;
-
-        let capture_debug = std::env::var_os(COHERE_DEBUG_ENCODER_ENV).is_some();
-        let (next_state, layer0_debug) = compose_conformer_encoder_layer_stack(
+        state = compose_conformer_encoder_layer_stack(
             &mut graph,
             state,
             &self.layers,
             pos_enc,
             metadata,
             subsampled_frames,
-            capture_debug,
         )?;
-        state = next_state;
-
-        let pre_projection_state = state;
         state = graph
             .mul_mat(self.prelude.enc_proj_weight.as_graph_tensor(), state)
             .map_err(build_err("ggml_mul_mat(enc_proj)"))?;
@@ -1086,17 +1040,9 @@ impl CohereTranscribeEncoderGraphRuntime {
             .set_output(state)
             .map_err(build_err("ggml_set_output(enc_out)"))?;
 
-        // Peak-RSS lever: allocate the compute graph via the scheduler's gallocr
-        // (liveness-based buffer REUSE) before uploading inputs, collapsing the
-        // per-conformer-layer intermediate accumulation to the working-set peak.
-        // Only on the production path: the capture_debug path reads back many
-        // intermediate stages as outputs, which gallocr reuse would free.
-        if !capture_debug {
-            graph
-                .prepare_outputs_for_upload(&[state])
-                .map_err(build_err("ggml_prepare_outputs(enc_out)"))?;
-        }
-
+        graph
+            .prepare_outputs_for_upload(&[state])
+            .map_err(build_err("ggml_prepare_outputs(enc_out)"))?;
         upload_f32(&mut graph, mel, &mel_features.data, "cohere_mel")?;
         upload_f32(
             &mut graph,
@@ -1105,109 +1051,15 @@ impl CohereTranscribeEncoderGraphRuntime {
             "cohere_relative_positions",
         )?;
 
-        let rows = if capture_debug {
-            let pre_subsample_len = metadata
-                .encoder_d_model
-                .checked_mul(subsampled_frames)
-                .ok_or(CohereTranscribeEncoderError::ShapeOverflow)?;
-            let pre_projection_len = metadata
-                .encoder_d_model
-                .checked_mul(subsampled_frames)
-                .ok_or(CohereTranscribeEncoderError::ShapeOverflow)?;
-            let output_len = metadata
-                .decoder_d_model
-                .checked_mul(subsampled_frames)
-                .ok_or(CohereTranscribeEncoderError::ShapeOverflow)?;
-            let mut requested_outputs = vec![
-                (pre_subsample_state, pre_subsample_len),
-                (pre_projection_state, pre_projection_len),
-            ];
-            if let Some(debug) = layer0_debug {
-                requested_outputs.push((debug.ff1, pre_projection_len));
-                requested_outputs.push((debug.attn, pre_projection_len));
-                requested_outputs.push((debug.conv_glu, pre_projection_len));
-                requested_outputs.push((debug.conv_dw_act, pre_projection_len));
-                requested_outputs.push((debug.conv, pre_projection_len));
-                requested_outputs.push((debug.ff2, pre_projection_len));
-            }
-            requested_outputs.push((state, output_len));
-            let mut outputs = graph
-                .compute_outputs_f32(&requested_outputs)
-                .map_err(|error| CohereTranscribeEncoderError::GraphExecutionFailed {
-                    reason: error.to_string(),
-                })?;
-            let pre_subsample_rows = outputs.remove(0);
-            emit_cohere_debug_encoder_stage_preview(
-                "pre_subsample_out",
-                subsampled_frames,
-                metadata.encoder_d_model,
-                &pre_subsample_rows,
-            );
-            let pre_projection_rows = outputs.remove(0);
-            emit_cohere_debug_encoder_stage_preview(
-                "pre_proj",
-                subsampled_frames,
-                metadata.encoder_d_model,
-                &pre_projection_rows,
-            );
-            if layer0_debug.is_some() {
-                let ff1_rows = outputs.remove(0);
-                emit_cohere_debug_encoder_stage_preview(
-                    "L0_ff1",
-                    subsampled_frames,
-                    metadata.encoder_d_model,
-                    &ff1_rows,
-                );
-                let attn_rows = outputs.remove(0);
-                emit_cohere_debug_encoder_stage_preview(
-                    "L0_attn",
-                    subsampled_frames,
-                    metadata.encoder_d_model,
-                    &attn_rows,
-                );
-                let conv_glu_rows = outputs.remove(0);
-                emit_cohere_debug_encoder_stage_preview(
-                    "L0_conv_glu",
-                    subsampled_frames,
-                    metadata.encoder_d_model,
-                    &conv_glu_rows,
-                );
-                let conv_dw_act_rows = outputs.remove(0);
-                emit_cohere_debug_encoder_stage_preview(
-                    "L0_conv_dw_act",
-                    subsampled_frames,
-                    metadata.encoder_d_model,
-                    &conv_dw_act_rows,
-                );
-                let conv_rows = outputs.remove(0);
-                emit_cohere_debug_encoder_stage_preview(
-                    "L0_conv",
-                    subsampled_frames,
-                    metadata.encoder_d_model,
-                    &conv_rows,
-                );
-                let ff2_rows = outputs.remove(0);
-                emit_cohere_debug_encoder_stage_preview(
-                    "L0_ff2",
-                    subsampled_frames,
-                    metadata.encoder_d_model,
-                    &ff2_rows,
-                );
-            }
-            outputs.remove(0)
-        } else {
-            graph
-                .compute_output_f32(
-                    state,
-                    metadata
-                        .decoder_d_model
-                        .checked_mul(subsampled_frames)
-                        .ok_or(CohereTranscribeEncoderError::ShapeOverflow)?,
-                )
-                .map_err(|error| CohereTranscribeEncoderError::GraphExecutionFailed {
-                    reason: error.to_string(),
-                })?
-        };
+        let output_len = metadata
+            .decoder_d_model
+            .checked_mul(subsampled_frames)
+            .ok_or(CohereTranscribeEncoderError::ShapeOverflow)?;
+        let rows = graph
+            .compute_output_f32(state, output_len)
+            .map_err(|error| CohereTranscribeEncoderError::GraphExecutionFailed {
+                reason: error.to_string(),
+            })?;
         Ok(CohereTranscribeEncoderOutput {
             frame_count: subsampled_frames,
             hidden_size: metadata.decoder_d_model,
@@ -1263,21 +1115,6 @@ struct EncoderLayerGraphTensors<'a> {
     out_norm_bias: crate::ggml_runtime::GgmlCpuTensor<'a>,
 }
 
-#[derive(Clone, Copy)]
-struct EncoderLayerDebugTensors<'a> {
-    ff1: crate::ggml_runtime::GgmlCpuTensor<'a>,
-    attn: crate::ggml_runtime::GgmlCpuTensor<'a>,
-    conv_glu: crate::ggml_runtime::GgmlCpuTensor<'a>,
-    conv_dw_act: crate::ggml_runtime::GgmlCpuTensor<'a>,
-    conv: crate::ggml_runtime::GgmlCpuTensor<'a>,
-    ff2: crate::ggml_runtime::GgmlCpuTensor<'a>,
-}
-
-struct EncoderLayerRunResult<'a> {
-    output: crate::ggml_runtime::GgmlCpuTensor<'a>,
-    debug: Option<EncoderLayerDebugTensors<'a>>,
-}
-
 impl CohereEncoderLayerRuntime {
     fn as_graph_tensors(&self) -> EncoderLayerGraphTensors<'_> {
         EncoderLayerGraphTensors {
@@ -1320,16 +1157,7 @@ impl CohereEncoderLayerRuntime {
     }
 }
 
-/// Walk the cohere conformer encoder layer stack, emitting one
-/// `nn::encoder::conformer_block` block per resident layer and chaining `state`
-/// through them. This is the Seq2SeqEncoderDecoder shape's ConformerBlock-stage
-/// assembly (P4 data-driven): the layer COUNT comes from `layers` (built from
-/// `cohere_transcribe.encoder.n_layers`) and the block KIND is `conformer_block`
-/// (the descriptor's `ConformerBlock`). The encoder mirror of the qwen S2/S3
-/// composers; the emitted op sequence is unchanged. Returns the layer-0 debug
-/// tensors when `capture_debug` is set (encoder-debug env), matching the prior
-/// inline loop.
-#[allow(clippy::too_many_arguments)]
+/// Emit one shared Conformer block per resident layer.
 fn compose_conformer_encoder_layer_stack<'a>(
     graph: &mut crate::ggml_runtime::GgmlCpuGraphBuilder<'a>,
     mut state: crate::ggml_runtime::GgmlCpuTensor<'a>,
@@ -1337,32 +1165,18 @@ fn compose_conformer_encoder_layer_stack<'a>(
     pos_enc: crate::ggml_runtime::GgmlCpuTensor<'a>,
     metadata: CohereTranscribeExecutionMetadata,
     frame_count: usize,
-    capture_debug: bool,
-) -> Result<
-    (
-        crate::ggml_runtime::GgmlCpuTensor<'a>,
-        Option<EncoderLayerDebugTensors<'a>>,
-    ),
-    CohereTranscribeEncoderError,
-> {
-    let mut layer0_debug = None;
-    for (layer_idx, layer) in layers.iter().enumerate() {
-        let graph_tensors = layer.as_graph_tensors();
-        let result = run_encoder_layer(
+) -> Result<crate::ggml_runtime::GgmlCpuTensor<'a>, CohereTranscribeEncoderError> {
+    for layer in layers {
+        state = run_encoder_layer(
             graph,
             state,
             pos_enc,
             metadata,
             frame_count,
-            &graph_tensors,
-            capture_debug && layer_idx == 0,
+            &layer.as_graph_tensors(),
         )?;
-        state = result.output;
-        if layer_idx == 0 {
-            layer0_debug = result.debug;
-        }
     }
-    Ok((state, layer0_debug))
+    Ok(state)
 }
 
 fn run_encoder_layer<'a>(
@@ -1372,8 +1186,7 @@ fn run_encoder_layer<'a>(
     metadata: CohereTranscribeExecutionMetadata,
     frame_count: usize,
     layer: &EncoderLayerGraphTensors<'a>,
-    capture_debug: bool,
-) -> Result<EncoderLayerRunResult<'a>, CohereTranscribeEncoderError> {
+) -> Result<crate::ggml_runtime::GgmlCpuTensor<'a>, CohereTranscribeEncoderError> {
     use crate::nn::encoder::{ConformerBlockConfig, ConformerBlockWeights, conformer_block};
 
     let element = std::mem::size_of::<f32>();
@@ -1442,17 +1255,7 @@ fn run_encoder_layer<'a>(
         CohereTranscribeEncoderError::GraphBuildFailed { step, source }
     })?;
 
-    Ok(EncoderLayerRunResult {
-        output: block.output,
-        debug: capture_debug.then_some(EncoderLayerDebugTensors {
-            ff1: block.taps.ff1,
-            attn: block.taps.attn,
-            conv_glu: block.taps.conv_glu,
-            conv_dw_act: block.taps.conv_dw_act,
-            conv: block.taps.conv,
-            ff2: block.taps.ff2,
-        }),
-    })
+    Ok(block.output)
 }
 
 fn validate_mel_features(
@@ -1483,38 +1286,6 @@ fn validate_mel_features(
         });
     }
     Ok(())
-}
-
-fn emit_cohere_debug_encoder_stage_preview(
-    stage: &str,
-    frame_count: usize,
-    hidden_size: usize,
-    rows: &[f32],
-) {
-    if rows.is_empty() || hidden_size == 0 || frame_count == 0 {
-        return;
-    }
-
-    let first_values = rows
-        .iter()
-        .take(8)
-        .map(|value| format!("{value:.6}"))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let first_frame = &rows[..hidden_size.min(rows.len())];
-    let mut min_value = f32::INFINITY;
-    let mut max_value = f32::NEG_INFINITY;
-    let mut sum = 0.0_f64;
-    for value in first_frame {
-        min_value = min_value.min(*value);
-        max_value = max_value.max(*value);
-        sum += f64::from(*value);
-    }
-    let mean_value = sum / first_frame.len() as f64;
-    eprintln!(
-        "openasr cohere encoder {stage}: frames={} hidden={} first8=[{}] frame0_mean={:.6} frame0_min={:.6} frame0_max={:.6}",
-        frame_count, hidden_size, first_values, mean_value, min_value, max_value
-    );
 }
 
 fn new_static_tensor_1d_from_len(

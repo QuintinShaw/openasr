@@ -1,5 +1,4 @@
 use std::collections::BTreeMap;
-use std::ffi::OsString;
 
 use crate::models::mapped_token_embedding::load_mapped_token_embedding_table_from_reader;
 use crate::testing::{TinyGgufFixtureSpec, write_tiny_gguf_runtime_source};
@@ -13,7 +12,7 @@ fn logits_executor_drops_reusable_session_before_runner() {
     )
     .expect("read logits.rs");
     let struct_body = source
-        .split("struct Qwen3AsrLlmLogitsHeadGraphExecutor {")
+        .split("struct LlmLogitsHeadGraphExecutor {")
         .nth(1)
         .expect("executor struct")
         .split('}')
@@ -89,61 +88,55 @@ fn tied_embedding_and_logits_share_one_mmap_payload_range() {
         crate::validate_ggml_runtime_source_path(&runtime_path).expect("validate tied fixture");
     let reader = GgufTensorDataReader::from_runtime_source(&runtime_source).expect("reader");
 
-    crate::test_process_env::with_test_process_env(
-        [(OPENASR_QWEN3_LLM_LOGITS_GGML_ENV, Some(OsString::from("1")))],
-        || {
-            let embedding =
-                load_mapped_token_embedding_table_from_reader(&reader, tied_weight_name, 2, 3)
-                    .expect("mapped embedding");
-            let logits = load_llm_logits_head_from_reader_with_tensor_names(
-                &reader,
-                2,
-                3,
-                output_norm_name,
-                tied_weight_name,
-                DEFAULT_RMS_NORM_EPSILON,
-                GgmlCpuGraphBackend::Cpu,
-            )
-            .expect("mapped tied logits");
-            assert_eq!(
-                logits.fused_top1_spec().unwrap().output_weight_tensor_name,
-                tied_weight_name
-            );
-            let runner = GgmlCpuGraphRunner::new(GgmlCpuGraphConfig::default()).unwrap();
-            let loaded = runner.load_gguf_weight_context(&runtime_source).unwrap();
-            let mut tied = logits
-                .new_decoder_runtime(GgmlCpuGraphBackend::Cpu, Some(&loaded), false)
-                .unwrap();
-            assert!(matches!(
-                tied.executor.as_ref().unwrap().output_weight,
-                LlmWeightHandle::Loaded(_)
-            ));
-            drop(loaded);
-            let mut standalone = logits.new_runtime(GgmlCpuGraphBackend::Cpu).unwrap();
-            for hidden in [[1.0, 2.0], [-1.0, 0.25]] {
-                assert_eq!(
-                    tied.compute_logits_for_last_hidden(&logits, &hidden)
-                        .unwrap(),
-                    standalone
-                        .compute_logits_for_last_hidden(&logits, &hidden)
-                        .unwrap()
-                );
-            }
-            let embedding_payload = embedding.mapped_payload().expect("mapped embedding view");
-            let logits_payload = logits
-                .mapped_output_weight_payload()
-                .expect("mapped logits view");
-            assert!(
-                embedding_payload.shares_backing_range(logits_payload),
-                "tied consumers must retain views into one physical mmap range"
-            );
-        },
+    let embedding = load_mapped_token_embedding_table_from_reader(&reader, tied_weight_name, 2, 3)
+        .expect("mapped embedding");
+    let logits = load_llm_logits_head_from_reader_with_tensor_names(
+        &reader,
+        2,
+        3,
+        output_norm_name,
+        tied_weight_name,
+        DEFAULT_RMS_NORM_EPSILON,
+        GgmlCpuGraphBackend::Cpu,
+    )
+    .expect("mapped tied logits");
+    assert_eq!(
+        logits.fused_top1_spec().unwrap().output_weight_tensor_name,
+        tied_weight_name
+    );
+    let runner = GgmlCpuGraphRunner::new(GgmlCpuGraphConfig::default()).unwrap();
+    let loaded = runner.load_gguf_weight_context(&runtime_source).unwrap();
+    let mut tied = logits
+        .new_decoder_runtime(GgmlCpuGraphBackend::Cpu, Some(&loaded), false)
+        .unwrap();
+    assert!(matches!(
+        tied.executor.as_ref().unwrap().output_weight,
+        LlmWeightHandle::Loaded(_)
+    ));
+    drop(loaded);
+    let mut standalone = logits.new_runtime(GgmlCpuGraphBackend::Cpu).unwrap();
+    for hidden in [[1.0, 2.0], [-1.0, 0.25]] {
+        assert_eq!(
+            tied.compute_logits_for_last_hidden(&logits, &hidden)
+                .unwrap(),
+            standalone
+                .compute_logits_for_last_hidden(&logits, &hidden)
+                .unwrap()
+        );
+    }
+    let embedding_payload = embedding.mapped_payload().expect("mapped embedding view");
+    let logits_payload = logits
+        .mapped_output_weight_payload()
+        .expect("mapped logits view");
+    assert!(
+        embedding_payload.shares_backing_range(logits_payload),
+        "tied consumers must retain views into one physical mmap range"
     );
 }
 
 #[test]
 fn logits_head_hidden_vocab_layout_matches_manual_matmul() {
-    let head = Qwen3AsrLlmLogitsHead {
+    let head = LlmLogitsHead {
         runtime_identity: next_logits_head_runtime_identity(),
         d_model: 2,
         vocab_size: 3,
@@ -166,7 +159,7 @@ fn logits_head_hidden_vocab_layout_matches_manual_matmul() {
 
 #[test]
 fn logits_head_rejects_wrong_hidden_size() {
-    let head = Qwen3AsrLlmLogitsHead {
+    let head = LlmLogitsHead {
         runtime_identity: next_logits_head_runtime_identity(),
         d_model: 4,
         vocab_size: 8,
@@ -182,13 +175,13 @@ fn logits_head_rejects_wrong_hidden_size() {
         .expect_err("wrong hidden size must fail");
     assert!(matches!(
         error,
-        Qwen3AsrLlmLogitsHeadError::InvalidHiddenStateShape { .. }
+        LlmLogitsHeadError::InvalidHiddenStateShape { .. }
     ));
 }
 
 #[test]
 fn logits_head_host_batch_matches_concatenated_single_rows() {
-    let head = Qwen3AsrLlmLogitsHead {
+    let head = LlmLogitsHead {
         runtime_identity: next_logits_head_runtime_identity(),
         d_model: 2,
         vocab_size: 3,
@@ -225,27 +218,27 @@ fn logits_head_batch_rejects_empty_mismatched_and_non_finite_rows() {
         .expect("build explicit logits runtime");
     assert!(matches!(
         runtime.compute_top1_tokens_for_hidden_rows(&head, &[], 0),
-        Err(Qwen3AsrLlmLogitsHeadError::InvalidHiddenRowsShape { .. })
+        Err(LlmLogitsHeadError::InvalidHiddenRowsShape { .. })
     ));
     assert!(matches!(
         runtime.compute_logits_for_hidden_rows(&head, &[], 0),
-        Err(Qwen3AsrLlmLogitsHeadError::InvalidHiddenRowsShape { .. })
+        Err(LlmLogitsHeadError::InvalidHiddenRowsShape { .. })
     ));
     assert!(matches!(
         runtime.compute_top1_tokens_for_hidden_rows(&head, &[1.0, 2.0, 3.0], 2),
-        Err(Qwen3AsrLlmLogitsHeadError::InvalidHiddenRowsShape { .. })
+        Err(LlmLogitsHeadError::InvalidHiddenRowsShape { .. })
     ));
     assert!(matches!(
         runtime.compute_logits_for_hidden_rows(&head, &[1.0, 2.0, 3.0], 2),
-        Err(Qwen3AsrLlmLogitsHeadError::InvalidHiddenRowsShape { .. })
+        Err(LlmLogitsHeadError::InvalidHiddenRowsShape { .. })
     ));
     assert!(matches!(
         runtime.compute_top1_tokens_for_hidden_rows(&head, &[1.0, f32::NAN, 2.0, 3.0], 2,),
-        Err(Qwen3AsrLlmLogitsHeadError::NonFiniteInputs)
+        Err(LlmLogitsHeadError::NonFiniteInputs)
     ));
     assert!(matches!(
         runtime.compute_logits_for_hidden_rows(&head, &[1.0, f32::NAN, 2.0, 3.0], 2,),
-        Err(Qwen3AsrLlmLogitsHeadError::NonFiniteInputs)
+        Err(LlmLogitsHeadError::NonFiniteInputs)
     ));
 }
 
@@ -253,15 +246,15 @@ fn logits_head_batch_rejects_empty_mismatched_and_non_finite_rows() {
 fn logits_row_postcondition_rejects_wrong_shape_and_non_finite_outputs() {
     assert!(matches!(
         validate_logits_rows(vec![1.0, 2.0], 1, 3),
-        Err(Qwen3AsrLlmLogitsHeadError::InvalidLogitsRowsShape { .. })
+        Err(LlmLogitsHeadError::InvalidLogitsRowsShape { .. })
     ));
     assert!(matches!(
         validate_logits_rows(vec![1.0, f32::NAN, 2.0], 1, 3),
-        Err(Qwen3AsrLlmLogitsHeadError::NonFiniteOutputs)
+        Err(LlmLogitsHeadError::NonFiniteOutputs)
     ));
     assert!(matches!(
         validate_logits_rows(vec![1.0, f32::INFINITY, 2.0], 1, 3),
-        Err(Qwen3AsrLlmLogitsHeadError::NonFiniteOutputs)
+        Err(LlmLogitsHeadError::NonFiniteOutputs)
     ));
 }
 
@@ -280,34 +273,6 @@ fn logits_head_layout_resolves_vocab_hidden_for_transposed_dims() {
 }
 
 #[test]
-fn logits_head_env_flag_defaults_when_unset() {
-    assert!(parse_env_flag(None, true));
-    assert!(!parse_env_flag(None, false));
-}
-
-#[test]
-fn logits_head_env_flag_accepts_common_true_false_values() {
-    for value in ["1", "true", "yes", "on", " TRUE "] {
-        assert!(
-            parse_env_flag(Some(value), false),
-            "expected true for value {value}"
-        );
-    }
-    for value in ["0", "false", "no", "off", " Off "] {
-        assert!(
-            !parse_env_flag(Some(value), true),
-            "expected false for value {value}"
-        );
-    }
-}
-
-#[test]
-fn logits_head_env_flag_falls_back_to_default_for_unknown_values() {
-    assert!(parse_env_flag(Some("maybe"), true));
-    assert!(!parse_env_flag(Some("maybe"), false));
-}
-
-#[test]
 fn logits_head_ggml_default_enabled_for_all_backends() {
     assert!(logits_head_ggml_default_enabled_for_backend(
         GgmlCpuGraphBackend::Metal
@@ -323,10 +288,10 @@ fn logits_head_ggml_default_enabled_for_all_backends() {
 #[test]
 fn logits_head_is_send_sync() {
     fn assert_send_sync<T: Send + Sync>() {}
-    assert_send_sync::<Qwen3AsrLlmLogitsHead>();
+    assert_send_sync::<LlmLogitsHead>();
 }
 
-fn ggml_logits_head(output_norm_weight: Vec<f32>) -> Qwen3AsrLlmLogitsHead {
+fn ggml_logits_head(output_norm_weight: Vec<f32>) -> LlmLogitsHead {
     // A valid rank-2 [d_model x vocab_size] f32 weight for d_model=2,
     // vocab_size=3, matching the fused-logits fixture in
     // `test_support::tests::fused_logits_top1_selects_first_token_on_equal_logit_tie`.
@@ -335,7 +300,7 @@ fn ggml_logits_head(output_norm_weight: Vec<f32>) -> Qwen3AsrLlmLogitsHead {
         0.3, 0.0, //
         0.3, 0.0,
     ];
-    Qwen3AsrLlmLogitsHead {
+    LlmLogitsHead {
         runtime_identity: next_logits_head_runtime_identity(),
         d_model: 2,
         vocab_size: 3,
@@ -401,7 +366,7 @@ fn explicit_runtime_reuses_one_native_graph_and_rejects_head_aliasing() {
     let distinct_head = ggml_logits_head(vec![1.0, 1.0]);
     assert!(matches!(
         runtime.compute_top1_token_for_last_hidden(&distinct_head, &[1.0, 2.0]),
-        Err(Qwen3AsrLlmLogitsHeadError::RuntimeHeadMismatch)
+        Err(LlmLogitsHeadError::RuntimeHeadMismatch)
     ));
 }
 

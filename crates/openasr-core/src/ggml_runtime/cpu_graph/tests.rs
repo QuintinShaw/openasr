@@ -9,10 +9,10 @@ use crate::nn::half::f32_to_f16_bits as f32_to_f16_bits_for_test;
 use super::{
     AutoGpuPolicy, GPU_PROBE_NEGATIVE_TTL, GgmlBackendCapabilities, GgmlContextGuard,
     GgmlCpuBinaryOp, GgmlCpuGraphBackend, GgmlCpuGraphConfig, GgmlCpuGraphCpuAcceleratorPolicy,
-    GgmlCpuGraphError, GgmlCpuGraphOutputSpec, GgmlCpuGraphOutputValue, GgmlCpuGraphRunner,
-    GgmlCpuGraphThreadingWorkload, GgmlCpuTensor, GgmlGraphLifecycleState, GgmlLstmGateOrder,
-    GgmlMatmulPrecision, GgmlNativeGraphObservationPhase, GgmlPersistentGraphSession,
-    GgmlRopeExtParams, GgmlRunnerExecutionIdentity, GgmlStaticTensor, GgmlWeightMaterialization,
+    GgmlCpuGraphError, GgmlCpuGraphRunner, GgmlCpuGraphThreadingWorkload, GgmlCpuTensor,
+    GgmlGraphLifecycleState, GgmlLstmGateOrder, GgmlMatmulPrecision,
+    GgmlNativeGraphObservationPhase, GgmlPersistentGraphSession, GgmlRopeExtParams,
+    GgmlRunnerExecutionIdentity, GgmlStaticTensor, GgmlWeightMaterialization,
     GgmlWeightMaterializationKind, GpuProbeCache, GpuProbeOutcome, GpuProbeState,
     METAL_FLASH_ATTN_EXT_SUPPORTED_HEAD_DIMS, backend_satisfies_execution_placement,
     flash_attn_ext_head_dim_supported_on_backend, ggml_gallocr_commit_evidence,
@@ -2802,8 +2802,7 @@ fn resolved_family_runtime_output_plan_never_uses_provider_name_as_capability() 
 fn shipped_planner_cpu_supports_op_selects_native_first_max() {
     use super::{
         GgmlDecodeOutputContract, GgmlDecodeOutputPlan, RequestBackendPreference,
-        ResolvedFamilyRuntimeInput, native_argmax_first_op_supported_for_name,
-        native_first_max_compact_is_proven,
+        ResolvedFamilyRuntimeInput, native_first_max_compact_is_proven,
     };
     use crate::ggml_runtime::{GgmlBackendKind, ggml_available_devices};
 
@@ -2815,10 +2814,6 @@ fn shipped_planner_cpu_supports_op_selects_native_first_max() {
         cpu_device.supports_argmax_first(),
         "CPU must declare GGML_OP_ARGMAX_FIRST"
     );
-    assert!(native_argmax_first_op_supported_for_name(
-        GgmlCpuGraphBackend::Cpu,
-        &cpu_device.name,
-    ));
     assert!(native_first_max_compact_is_proven(
         GgmlCpuGraphBackend::Cpu,
         crate::device::execution_route::ExecutionProvider::Cpu,
@@ -3311,101 +3306,7 @@ fn resolve_family_runtime_backend_except_metal_gates_only_metal() {
 }
 
 #[test]
-fn declared_heterogeneous_outputs_compute_once_and_preserve_declaration_order() {
-    reset_test_compute_gate_attempt_count();
-    reset_test_native_graph_submission_count();
-    let mut runner = GgmlCpuGraphRunner::new(GgmlCpuGraphConfig::conservative_default())
-        .expect("runner should initialize");
-    let mut graph = runner.start_graph();
-    let input = graph.new_tensor_1d_f32(3, "input").expect("input");
-    graph.set_input(input).expect("input flag");
-    let doubled = graph.add(input, input).expect("doubled output");
-    let winner = graph.top1_argmax(input).expect("i32 output");
-    graph.set_output(doubled).expect("f32 output flag");
-    graph.set_output(winner).expect("i32 output flag");
-    graph
-        .set_f32_slice(input, &[1.0, 3.0, 2.0], "input")
-        .expect("input upload");
-
-    let outputs = graph
-        .compute_declared_outputs(&[
-            GgmlCpuGraphOutputSpec::F32 {
-                tensor: doubled,
-                expected_len: 3,
-            },
-            GgmlCpuGraphOutputSpec::I32 {
-                tensor: winner,
-                expected_len: 1,
-            },
-        ])
-        .expect("one heterogeneous graph compute");
-
-    assert_eq!(test_compute_gate_attempt_count(), 1);
-    assert_eq!(test_native_graph_submission_count(), 1);
-    assert_eq!(
-        outputs,
-        vec![
-            GgmlCpuGraphOutputValue::F32(vec![2.0, 6.0, 4.0]),
-            GgmlCpuGraphOutputValue::I32(vec![1]),
-        ]
-    );
-}
-
-#[test]
-fn declared_output_validation_rejects_type_size_output_and_duplicates_before_compute() {
-    // Keep each builder in its own scope: the test seam proves validation
-    // failures have not reached the native compute submission.
-    for case in ["type", "size", "non-output", "duplicate"] {
-        reset_test_compute_gate_attempt_count();
-        let mut runner = GgmlCpuGraphRunner::new(GgmlCpuGraphConfig::conservative_default())
-            .expect("runner should initialize");
-        let mut graph = runner.start_graph();
-        let input = graph.new_tensor_1d_f32(2, "input").expect("input");
-        graph.set_input(input).expect("input flag");
-        let output = graph.add(input, input).expect("output");
-        if case != "non-output" {
-            graph.set_output(output).expect("output flag");
-        }
-        graph
-            .set_f32_slice(input, &[1.0, 2.0], "input")
-            .expect("input upload");
-
-        let result = match case {
-            "type" => graph.compute_declared_outputs(&[GgmlCpuGraphOutputSpec::I32 {
-                tensor: output,
-                expected_len: 2,
-            }]),
-            "size" => graph.compute_declared_outputs(&[GgmlCpuGraphOutputSpec::F32 {
-                tensor: output,
-                expected_len: 1,
-            }]),
-            "non-output" => graph.compute_declared_outputs(&[GgmlCpuGraphOutputSpec::F32 {
-                tensor: output,
-                expected_len: 2,
-            }]),
-            "duplicate" => graph.compute_declared_outputs(&[
-                GgmlCpuGraphOutputSpec::F32 {
-                    tensor: output,
-                    expected_len: 2,
-                },
-                GgmlCpuGraphOutputSpec::F32 {
-                    tensor: output,
-                    expected_len: 2,
-                },
-            ]),
-            _ => unreachable!(),
-        };
-        assert!(result.is_err(), "{case} declaration must fail");
-        assert_eq!(
-            test_compute_gate_attempt_count(),
-            0,
-            "{case} must not compute"
-        );
-    }
-}
-
-#[test]
-fn declared_output_terminal_failure_poison_prevents_recompute() {
+fn output_terminal_failure_poison_prevents_recompute() {
     reset_test_compute_gate_attempt_count();
     let mut runner = GgmlCpuGraphRunner::new(GgmlCpuGraphConfig::conservative_default())
         .expect("runner should initialize");
@@ -3420,25 +3321,19 @@ fn declared_output_terminal_failure_poison_prevents_recompute() {
     install_test_graph_compute_status_override(ffi::GGML_STATUS_BACKEND_POISONED);
 
     assert!(matches!(
-        graph.compute_declared_outputs(&[GgmlCpuGraphOutputSpec::F32 {
-            tensor: output,
-            expected_len: 1,
-        }]),
+        graph.compute_output_f32(output, 1),
         Err(GgmlCpuGraphError::BackendPoisoned)
     ));
     assert_eq!(test_compute_gate_attempt_count(), 1);
     assert!(matches!(
-        graph.compute_declared_outputs(&[GgmlCpuGraphOutputSpec::F32 {
-            tensor: output,
-            expected_len: 1,
-        }]),
+        graph.compute_output_f32(output, 1),
         Err(GgmlCpuGraphError::GraphSessionPoisoned)
     ));
     assert_eq!(test_compute_gate_attempt_count(), 1);
 }
 
 #[test]
-fn declared_output_readback_failure_poisons_without_resubmitting() {
+fn output_readback_failure_poisons_without_resubmitting() {
     reset_test_compute_gate_attempt_count();
     reset_test_native_graph_submission_count();
     reset_test_tensor_readback_count();
@@ -3455,10 +3350,7 @@ fn declared_output_readback_failure_poisons_without_resubmitting() {
     install_test_tensor_readback_status_override(ffi::GGML_STATUS_EXECUTION_FAILED);
 
     assert!(matches!(
-        graph.compute_declared_outputs(&[GgmlCpuGraphOutputSpec::F32 {
-            tensor: output,
-            expected_len: 1,
-        }]),
+        graph.compute_output_f32(output, 1),
         Err(GgmlCpuGraphError::ExecutionFailed)
     ));
     assert_eq!(test_compute_gate_attempt_count(), 1);
@@ -3466,10 +3358,7 @@ fn declared_output_readback_failure_poisons_without_resubmitting() {
     assert_eq!(test_tensor_readback_count(), 1);
 
     assert!(matches!(
-        graph.compute_declared_outputs(&[GgmlCpuGraphOutputSpec::F32 {
-            tensor: output,
-            expected_len: 1,
-        }]),
+        graph.compute_output_f32(output, 1),
         Err(GgmlCpuGraphError::GraphSessionPoisoned)
     ));
     // `finish_readback_status` does not revisit compute, admission, or the
@@ -3494,9 +3383,7 @@ fn extended_unary_math_ops_compute_expected_values() {
     let sqr = graph.sqr(input).expect("sqr should build");
     let sqrt = graph.sqrt(input).expect("sqrt should build");
     let log = graph.log(input).expect("log should build");
-    let exp = graph.exp(input).expect("exp should build");
-    let softplus = graph.softplus(input).expect("softplus should build");
-    for output in [sqr, sqrt, log, exp, softplus] {
+    for output in [sqr, sqrt, log] {
         graph
             .set_output(output)
             .expect("set_output should succeed before allocation");
@@ -3511,16 +3398,12 @@ fn extended_unary_math_ops_compute_expected_values() {
             (sqr, values.len()),
             (sqrt, values.len()),
             (log, values.len()),
-            (exp, values.len()),
-            (softplus, values.len()),
         ])
         .expect("extended unary graph should compute");
 
     assert_f32_close(&outputs[0], &values.map(|value| value * value), 1.0e-6);
     assert_f32_close(&outputs[1], &values.map(f32::sqrt), 1.0e-6);
     assert_f32_close(&outputs[2], &values.map(f32::ln), 1.0e-6);
-    assert_f32_close(&outputs[3], &values.map(f32::exp), 1.0e-5);
-    assert_f32_close(&outputs[4], &values.map(softplus_reference), 1.0e-6);
 }
 
 #[test]
@@ -3664,10 +3547,9 @@ fn extended_reduction_and_binary_ops_compute_expected_values() {
 
     let sub = graph.sub(input, scalar).expect("sub should build");
     let div = graph.div(input, scalar).expect("div should build");
-    let sum = graph.sum(input).expect("sum should build");
     let sum_rows = graph.sum_rows(input).expect("sum_rows should build");
     let mean_rows = graph.mean_rows(input).expect("mean_rows should build");
-    for output in [sub, div, sum, sum_rows, mean_rows] {
+    for output in [sub, div, sum_rows, mean_rows] {
         graph
             .set_output(output)
             .expect("set_output should succeed before allocation");
@@ -3681,14 +3563,13 @@ fn extended_reduction_and_binary_ops_compute_expected_values() {
         .set_f32_slice(scalar, &[2.0], "scalar")
         .expect("scalar upload should succeed");
     let outputs = graph
-        .compute_outputs_f32(&[(sub, 6), (div, 6), (sum, 1), (sum_rows, 2), (mean_rows, 2)])
+        .compute_outputs_f32(&[(sub, 6), (div, 6), (sum_rows, 2), (mean_rows, 2)])
         .expect("extended reduction graph should compute");
 
     assert_f32_close(&outputs[0], &[-1.0, 0.0, 1.0, 2.0, 3.0, 4.0], 1.0e-6);
     assert_f32_close(&outputs[1], &[0.5, 1.0, 1.5, 2.0, 2.5, 3.0], 1.0e-6);
-    assert_f32_close(&outputs[2], &[21.0], 1.0e-6);
-    assert_f32_close(&outputs[3], &[6.0, 15.0], 1.0e-6);
-    assert_f32_close(&outputs[4], &[2.0, 5.0], 1.0e-6);
+    assert_f32_close(&outputs[2], &[6.0, 15.0], 1.0e-6);
+    assert_f32_close(&outputs[3], &[2.0, 5.0], 1.0e-6);
 }
 
 #[test]
@@ -4199,11 +4080,6 @@ fn same_shape_persistent_graph_reuses_until_shape_changes() {
         graph.compute_output_f32(out, 2).expect("compute resized"),
         vec![9.0, 16.0]
     );
-    reuse.drop_session();
-    let (_, reused) = reuse
-        .builder_for_shape(&mut runner, super::GgmlGraphShapeKey::new(2, 1, 0, 0))
-        .expect("drop_session must force a rebuild");
-    assert!(!reused, "dropping the session must not reuse it");
 }
 
 #[test]
@@ -4574,10 +4450,6 @@ fn builder_graph_mul_mats_a_zero_copy_loaded_weight_leaf() {
         loaded.resident_host_import_capability().is_some(),
         "mmap-backed host materialization must sign as host import"
     );
-    assert!(
-        loaded.resident_device_copy_capability().is_none(),
-        "host-import materialization must not sign as device copy"
-    );
     let shared_loaded = runner
         .load_gguf_weight_context(&runtime_source)
         .expect("share the live pack-wide weight context");
@@ -4758,7 +4630,6 @@ fn transient_weight_subset_filters_before_allocation_and_isolates_full_pack_cach
         .load_transient_weight_subset(&preflight, "audio.")
         .unwrap();
 
-    assert!(subset.resident_device_copy_capability().is_some());
     for (name, expected) in [("audio.weight", 2.0f32), ("audio.bias", 4.0f32)] {
         let tensor = subset.tensor(name).unwrap();
         let mut values = [0.0f32; 4];
@@ -4955,7 +4826,6 @@ fn shipped_load_gguf_weight_context_host_import_and_copy_are_distinct_owners() {
         .load_gguf_weight_context_from_preflight(&preflight)
         .expect("host-import owner");
     assert!(host.resident_host_import_capability().is_some());
-    assert!(host.resident_device_copy_capability().is_none());
     let after_host = system_memory_committed(&services);
     let host_receipts = services.runtime_receipts().summary();
 
@@ -4963,7 +4833,6 @@ fn shipped_load_gguf_weight_context_host_import_and_copy_are_distinct_owners() {
     let copied = runner
         .load_gguf_weight_context_from_preflight(&preflight)
         .expect("copied-weight owner");
-    assert!(copied.resident_device_copy_capability().is_some());
     assert!(copied.resident_host_import_capability().is_none());
     assert!(
         !host.shares_storage_with(&copied),
@@ -7426,7 +7295,7 @@ fn depthwise_conv_2d_executes_on_metal_backend() {
 }
 
 /// `group_norm` with `n_groups == n_channels` (per-channel instance norm),
-/// the wav2vec2 `feat_extract_norm=="group"` case. Input is `[ne0=2, ne1=1,
+/// a per-channel group norm. Input is `[ne0=2, ne1=1,
 /// ne2=2 channels]`; each channel's 2 elements are normalized to mean 0 /
 /// var 1. Reference computed in numpy (eps 1e-5).
 #[test]
@@ -7459,7 +7328,7 @@ fn group_norm_per_channel_matches_numpy_reference() {
 }
 
 /// `concat` two `[d, n]` tensors along the channel axis (dim 1): the building
-/// block that stitches the per-group conv outputs of the wav2vec2 grouped
+/// block that stitches the per-group conv outputs of a grouped
 /// pos-conv back into one tensor.
 #[test]
 fn concat_along_dim1_stacks_rows() {
@@ -7489,7 +7358,7 @@ fn concat_along_dim1_stacks_rows() {
 }
 
 /// Grouped Conv1d emulated by a per-group loop of `conv_1d` over channel-sliced
-/// views + `concat` — the exact construction the wav2vec2 grouped positional
+/// views + `concat` — the exact construction a grouped positional
 /// conv uses (groups != 1 and != channels). Tiny case: in=4, out=4, groups=2,
 /// kernel=2, T=3, no padding/bias. Reference computed with a PyTorch grouped
 /// `nn.Conv1d` (values embedded below in ggml kernel layout `[K, in/g, out/g]`).
@@ -7526,7 +7395,7 @@ fn grouped_conv_1d_via_per_group_loop_matches_pytorch_reference() {
         .start_static_tensor_arena(GgmlCpuGraphConfig::conservative_default().context_bytes)
         .expect("static arena should initialize");
     // Stage the per-group kernels as f16 arena tensors (the layout the
-    // wav2vec2 graph uses for conv kernels). Allocate ALL tensors first (the
+    // the grouped convolution uses for kernels). Allocate ALL tensors first (the
     // arena freezes on the first upload), then upload.
     let kernel_handles: Vec<_> = (0..G)
         .map(|_| {
@@ -7587,7 +7456,7 @@ fn grouped_conv_1d_via_per_group_loop_matches_pytorch_reference() {
     }
 }
 
-/// LayerNorm OVER CHANNELS — the wav2vec2 `feat_extract_norm=="layer"` case.
+/// LayerNorm OVER CHANNELS on a channel-first tensor.
 /// Conv output is `[T, C]` (T-fastest); HF normalizes over the channel dim C
 /// for each time step, then applies an affine gamma/beta `[C]`. The graph
 /// does this by transposing to `[C, T]`, `norm` over ne0=C, scale+shift,
@@ -8103,40 +7972,6 @@ fn greedy_block_binds_only_the_score_buffer_and_checks_the_ids() {
         assert_eq!(test_tensor_readback_count(), 4);
         assert_eq!(test_compute_gate_attempt_count(), 2);
     }
-}
-
-#[test]
-fn independent_mixed_outputs_keep_their_readbacks() {
-    let collector = GgmlGraphLifecycleCollector::new();
-    let _guard = collector.install();
-    let mut runner = GgmlCpuGraphRunner::new(GgmlCpuGraphConfig::conservative_default()).unwrap();
-    let mut g = runner.start_graph();
-    let scores = g.new_tensor_2d_f32(2, 1, "scores").unwrap();
-    g.set_input(scores).unwrap();
-    let ids = g.top1_argmax_first_max(scores).unwrap();
-    g.set_output(scores).unwrap();
-    g.set_output(ids).unwrap();
-    g.prepare_outputs_for_upload(&[scores, ids]).unwrap();
-    g.set_f32_slice(scores, &[1.0, 2.0], "scores").unwrap();
-    let (values, indices) = g
-        .compute_outputs_f32_i32(&[(scores, 2)], &[(ids, 1)])
-        .unwrap();
-    assert_eq!(values, [vec![1.0, 2.0]]);
-    assert_eq!(indices, [vec![1]]);
-    assert_eq!(
-        g.compute_outputs_f32_i32(&[], &[(ids, 1)]).unwrap().1,
-        [vec![1]]
-    );
-    let bytes: Vec<_> = collector
-        .snapshot()
-        .events
-        .iter()
-        .filter_map(|e| match e.kind {
-            GgmlGraphLifecycleEventKind::OutputRead { bytes, .. } => Some(bytes),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(bytes, [8, 4, 4]);
 }
 
 #[test]
@@ -8784,7 +8619,7 @@ fn ssm_conv_rejects_invalid_type_and_shape_before_native_assertions() {
 }
 
 #[test]
-fn lstm_seq_builds_real_seg3_layer_shapes_for_both_gate_orders_and_directions() {
+fn lstm_seq_builds_real_seg3_layer_shapes_for_both_directions() {
     let mut runner = GgmlCpuGraphRunner::new(GgmlCpuGraphConfig::default())
         .expect("cpu graph runner should initialize");
     let graph = runner.start_graph();
@@ -8808,8 +8643,8 @@ fn lstm_seq_builds_real_seg3_layer_shapes_for_both_gate_orders_and_directions() 
         .lstm_seq(x, w, r, input_bias, GgmlLstmGateOrder::Iofc, false)
         .expect("IOFC forward LSTM graph should build");
     let reverse = graph
-        .lstm_seq(x, w, r, recurrent_bias, GgmlLstmGateOrder::Ifgo, true)
-        .expect("IFGO reverse LSTM graph should build");
+        .lstm_seq(x, w, r, recurrent_bias, GgmlLstmGateOrder::Iofc, true)
+        .expect("IOFC reverse LSTM graph should build");
     assert_eq!(
         graph
             .tensor_shape_4d(forward)
@@ -8846,7 +8681,7 @@ fn lstm_seq_builds_real_seg3_layer_shapes_for_both_gate_orders_and_directions() 
 }
 
 #[test]
-fn lstm_seq_rust_ffi_executes_ifgo_reverse_with_recurrent_bias() {
+fn lstm_seq_rust_ffi_executes_iofc_reverse_with_recurrent_bias() {
     let mut runner = GgmlCpuGraphRunner::new(GgmlCpuGraphConfig::default())
         .expect("cpu graph runner should initialize");
     let mut graph = runner.start_graph();
@@ -8863,21 +8698,21 @@ fn lstm_seq_rust_ffi_executes_ifgo_reverse_with_recurrent_bias() {
         .new_tensor_1d_f32(8, "lstm_e2e_b")
         .expect("recurrent bias allocation should succeed");
     let output = graph
-        .lstm_seq(x, w, r, b, GgmlLstmGateOrder::Ifgo, true)
-        .expect("reverse IFGO graph should build");
+        .lstm_seq(x, w, r, b, GgmlLstmGateOrder::Iofc, true)
+        .expect("reverse IOFC graph should build");
     graph.set_input(x).expect("mark x as input");
     graph.set_input(w).expect("mark w as input");
     graph.set_input(r).expect("mark r as input");
     graph.set_input(b).expect("mark b as input");
     graph.set_output(output).expect("mark output");
 
-    // IFGO weights: only the candidate gate reads x. Both halves of the
+    // IOFC weights: only the candidate gate reads x. Both halves of the
     // 8H bias are non-zero so this also verifies Wb + Rb semantics.
     graph
         .set_f32_slice(x, &[1.0, 2.0], "lstm_e2e_x")
         .expect("upload input");
     graph
-        .set_f32_slice(w, &[0.0, 0.0, 1.0, 0.0], "lstm_e2e_w")
+        .set_f32_slice(w, &[0.0, 0.0, 0.0, 1.0], "lstm_e2e_w")
         .expect("upload input weights");
     graph
         .set_f32_slice(r, &[0.0; 4], "lstm_e2e_r")
@@ -8885,7 +8720,7 @@ fn lstm_seq_rust_ffi_executes_ifgo_reverse_with_recurrent_bias() {
     graph
         .set_f32_slice(
             b,
-            &[0.1, -0.1, 0.2, -0.2, 0.1, -0.2, 0.2, 0.3],
+            &[0.1, -0.2, -0.1, 0.2, 0.1, 0.3, -0.2, 0.2],
             "lstm_e2e_b",
         )
         .expect("upload recurrent bias");

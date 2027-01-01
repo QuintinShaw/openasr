@@ -17,16 +17,11 @@ const QWEN_PACK_HOME_RELATIVE_PATH: &str =
     ".openasr/models/qwen3-asr-0.6b/q8_0/qwen3-asr-0.6b-q8_0.oasr";
 const MOONSHINE_PACK_HOME_RELATIVE_PATH: &str =
     ".openasr/models/moonshine-tiny/q8_0/moonshine-tiny-q8_0.oasr";
-const QWEN_PACK_ENV_NAMES: [&str; 3] = [
+const QWEN_PACK_ENV_NAMES: [&str; 2] = [
     "OPENASR_HOTWORD_QWEN_REAL_PACK",
-    "OPENASR_QWEN_SERVE_BATCH_REAL_PACK",
     "OPENASR_QWEN_PREFILL_REAL_PACK",
 ];
-const MOONSHINE_PACK_ENV_NAMES: [&str; 3] = [
-    "OPENASR_HOTWORD_MOONSHINE_REAL_PACK",
-    "OPENASR_MOONSHINE_SERVE_BATCH_REAL_PACK",
-    "OPENASR_MOONSHINE_BATCH_REAL_PACK",
-];
+const MOONSHINE_PACK_ENV_NAMES: [&str; 1] = ["OPENASR_HOTWORD_MOONSHINE_REAL_PACK"];
 const CJK_NAME_AUDIO_ENV_NAME: &str = "OPENASR_HOTWORD_CJK_NAME_REAL_AUDIO";
 const CJK_NAME_AUDIO_TMP_RELATIVE_PATH: &str = "tmp/hotword-real-case-1781250960.wav";
 const QWEN_BASELINE: &str = "欢迎大家来体验达摩院推出的语音识别模型。";

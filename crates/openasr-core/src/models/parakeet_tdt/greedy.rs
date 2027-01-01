@@ -1,23 +1,12 @@
 //! TDT (Token-and-Duration Transducer) greedy decode.
 //!
-//! Per step the joint head produces one fused logit row over
-//! `[vocab+blank | durations]`: the token half is argmaxed for the emission
-//! and the duration half is argmaxed (separately — it is trained as an n-way
-//! classifier) for the frame skip. Semantics follow NeMo's
-//! `GreedyTDTInfer._greedy_decode` (cross-checked against the CrispASR ggml
-//! reimplementation):
-//!
-//! - blank, duration > 0: no emission; advance `t` by the duration.
-//! - blank, duration = 0: no emission and no advance; the retry counts
-//!   toward the shared per-frame `max_symbols_per_step` budget.
-//! - token, duration >= 0: emit; advance the predictor by the token; advance
-//!   `t` by the duration (0 keeps decoding more symbols on this frame).
-//!
-//! LOOP INVARIANT (progress guarantee): every outer iteration either advances
-//! `t` by at least 1 (any duration > 0, or the forced `t += 1` when the inner
-//! budget is exhausted by duration-0 steps), so the decode terminates after
-//! at most `frames * max_symbols_per_step` joint evaluations.
+//! The joint head predicts a token and an independent duration. Even a blank
+//! can advance by zero; the frame's joint-evaluation budget then guarantees
+//! progress. This follows NeMo's greedy TDT decoder.
 
+use crate::models::frame_sync_streaming_driver::{
+    FrameSyncDecodeState, TransducerStep, TransducerStepExecutor,
+};
 use crate::models::seq2seq_greedy_decode::token_softmax_probability;
 
 use super::encoder_weights::ParakeetTdtJointWeights;
@@ -244,76 +233,80 @@ pub(crate) fn tdt_greedy_decode_with_backend(
             backend.output_rows()
         ));
     }
-    let blank = metadata.blank_token_id;
-    let max_symbols = metadata.max_symbols_per_step.max(1);
+    // NeMo starts the LSTM from zeros by feeding the blank embedding.
+    backend.begin(metadata.blank_token_id)?;
+    let mut search = TdtSearch {
+        backend,
+        metadata,
+        enc_features,
+        frame_count,
+        emitted: Vec::new(),
+    };
+    FrameSyncDecodeState::default()
+        .decode(
+            frame_count,
+            metadata.max_symbols_per_step.max(1),
+            &mut search,
+            is_canceled,
+            |completed| {
+                if let Some(observer) = decode_work_progress {
+                    observer.report(completed, frame_count);
+                }
+            },
+        )
+        .map_err(|e| e.to_string())?;
+    Ok(search.emitted)
+}
 
-    let mut emitted = Vec::new();
-    // SOS: feed the blank through the LSTM from the zero state (NeMo
-    // convention; the blank embedding row is the trained padding_idx zeros).
-    backend.begin(blank)?;
+struct TdtSearch<'a, B> {
+    backend: &'a mut B,
+    metadata: &'a ParakeetTdtExecutionMetadata,
+    enc_features: &'a [f32],
+    frame_count: usize,
+    emitted: Vec<ParakeetTdtEmittedToken>,
+}
 
-    let mut t = 0usize;
-    while t < frame_count {
-        if is_canceled() {
-            return Err(format!("parakeet-tdt decode canceled at encoder frame {t}"));
+impl<B: ParakeetTdtDecodeBackend> TransducerStepExecutor for TdtSearch<'_, B> {
+    const POLL_EACH_SYMBOL: bool = true;
+
+    fn step(&mut self, frame: usize) -> Result<TransducerStep, String> {
+        let width = self.metadata.joint_hidden;
+        let TdtLogits { scores, compute } = self
+            .backend
+            .logits(&self.enc_features[frame * width..(frame + 1) * width])?;
+        let vocab = self.metadata.vocab_size;
+        let (token_scores, duration_scores) = scores.split_at(vocab);
+        let id = argmax(token_scores).ok_or("parakeet-tdt joint produced no token logits")?;
+        let duration = argmax(&duration_scores[..self.metadata.n_durations])
+            .ok_or("parakeet-tdt joint produced no duration logits")?;
+        if let Some(compute) = compute {
+            let receipt =
+                crate::models::native_execution_services::current_execution_receipt_collector()
+                    .ok_or("parakeet-tdt selection has no request collector")?;
+            receipt.commit_transducer_step(compute, id, token_scores);
         }
-        let enc_frame = &enc_features[t * joint_hidden..(t + 1) * joint_hidden];
-        let mut symbols_this_frame = 0usize;
-        // Inner loop: symbols decoded without leaving frame `t`. Exits when a
-        // duration > 0 advances `t`, or the budget forces `t += 1`.
-        loop {
-            if is_canceled() {
-                return Err(format!(
-                    "parakeet-tdt decode canceled at encoder frame {t}, symbol {symbols_this_frame}"
-                ));
-            }
-            let TdtLogits {
-                scores: logits,
-                compute,
-            } = backend.logits(enc_frame)?;
-            let token_id = argmax(&logits[..vocab])
-                .ok_or_else(|| "parakeet-tdt joint produced no token logits".to_string())?;
-            let duration = argmax(&logits[vocab..vocab + n_durations])
-                .ok_or_else(|| "parakeet-tdt joint produced no duration logits".to_string())?
-                as usize; // durations are the contiguous range 0..n (validated)
-
-            if let Some(compute) = compute {
-                let receipt =
-                    crate::models::native_execution_services::current_execution_receipt_collector()
-                        .ok_or("parakeet-tdt selection has no request collector")?;
-                receipt.commit_transducer_step(compute, token_id, &logits[..vocab]);
-            }
-
-            if token_id != blank {
-                let probability = token_softmax_probability(&logits[..vocab], token_id as usize);
-                emitted.push(ParakeetTdtEmittedToken {
-                    token_id,
-                    start_frame: t,
-                    end_frame: (t + duration).min(frame_count),
-                    probability,
-                });
-                backend.accept_token(token_id)?;
-            }
-
-            if duration > 0 {
-                t += duration;
-                break;
-            }
-            // duration == 0 (blank or token): stay on this frame, but count
-            // against the budget so a degenerate joint cannot spin forever.
-            symbols_this_frame += 1;
-            if symbols_this_frame >= max_symbols {
-                // Forced progress: NeMo's `if symbols_added == max_symbols:
-                // time_idx += 1` guard.
-                t += 1;
-                break;
-            }
-        }
-        if let Some(observer) = decode_work_progress {
-            observer.report(t.min(frame_count), frame_count);
-        }
+        Ok(TransducerStep {
+            token: (id != self.metadata.blank_token_id)
+                .then(|| (id, token_softmax_probability(token_scores, id as usize))),
+            advance: duration as usize,
+        })
     }
-    Ok(emitted)
+
+    fn accept_token(
+        &mut self,
+        frame: usize,
+        id: u32,
+        probability: f32,
+        duration: usize,
+    ) -> Result<(), String> {
+        self.emitted.push(ParakeetTdtEmittedToken {
+            token_id: id,
+            start_frame: frame,
+            end_frame: frame + duration.min(self.frame_count - frame),
+            probability,
+        });
+        self.backend.accept_token(id)
+    }
 }
 
 fn argmax(values: &[f32]) -> Option<u32> {

@@ -22,8 +22,6 @@ pub(crate) const FIRERED_PUNC_BLOCK_COUNT_KEY: &str = "firered-punc.block_count"
 pub(crate) const FIRERED_PUNC_EMBEDDING_LENGTH_KEY: &str = "firered-punc.embedding_length";
 pub(crate) const FIRERED_PUNC_FEED_FORWARD_LENGTH_KEY: &str = "firered-punc.feed_forward_length";
 pub(crate) const FIRERED_PUNC_ATTENTION_HEAD_COUNT_KEY: &str = "firered-punc.attention.head_count";
-pub(crate) const FIRERED_PUNC_ATTENTION_LAYER_NORM_EPSILON_KEY: &str =
-    "firered-punc.attention.layer_norm_epsilon";
 pub(crate) const FIRERED_PUNC_CONTEXT_LENGTH_KEY: &str = "firered-punc.context_length";
 pub(crate) const FIRERED_PUNC_VOCAB_SIZE_KEY: &str = "firered-punc.vocab_size";
 pub(crate) const FIRERED_PUNC_LABEL_COUNT_KEY: &str = "firered-punc.label_count";
@@ -38,7 +36,6 @@ pub(crate) const FIRERED_PUNC_EXPECTED_FFN_DIM: usize = 3072;
 pub(crate) const FIRERED_PUNC_EXPECTED_HEADS: usize = 12;
 pub(crate) const FIRERED_PUNC_EXPECTED_VOCAB_SIZE: usize = 21_128;
 pub(crate) const FIRERED_PUNC_EXPECTED_MAX_POSITIONS: usize = 512;
-pub(crate) const FIRERED_PUNC_TYPE_VOCAB_SIZE: usize = 2;
 pub(crate) const FIRERED_PUNC_LAYER_NORM_EPSILON: f32 = 1.0e-12;
 
 /// The five punctuation classes from upstream `out_dict`, in label-id order.
@@ -86,8 +83,6 @@ pub enum FireRedPuncConfigError {
         got: usize,
         expected: usize,
     },
-    #[error("firered-punc embedding_length {d_model} is not divisible by head_count {heads}")]
-    HeadDimNotDivisible { d_model: usize, heads: usize },
 }
 
 impl FireRedPuncExecutionMetadata {

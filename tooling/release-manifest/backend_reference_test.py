@@ -77,7 +77,7 @@ class ReferenceTests(unittest.TestCase):
                 return result
 
         old, new = b"100644 blob old", b"100644 blob new"
-        allowed = ["RELEASING.md", "tooling/release-manifest/README.md",
+        allowed = ["docs/RELEASING.md", "tooling/release-manifest/README.md",
                    ".github/workflows/deploy-catalog.yml", "scripts/deploy-catalog-edgeone.sh"]
         before, after = (dict.fromkeys(allowed, value) for value in (old, new))
         self.assertEqual(compare(before, after), "original")

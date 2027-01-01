@@ -2,31 +2,26 @@ use super::decoder_test_support::load_qwen3_llm_attention_projections_from_reade
 use super::runtime_contract::Qwen3AsrExecutionMetadata;
 use super::tensor_names::llm_layer_tensor_names;
 use crate::ggml_runtime::{
-    GgmlCpuGraphBackend, GgmlCpuGraphConfig, GgmlKvElementType, GgufTensorDataReader,
-    ResolvedFamilyRuntimeInput,
+    GgmlCpuGraphBackend, GgmlCpuGraphConfig, GgufTensorDataReader, ResolvedFamilyRuntimeInput,
 };
 use crate::nn::causal_lm::test_support;
 use crate::nn::causal_lm::{
-    Qwen3AsrLayerKvCacheState, Qwen3AsrLlmLayerAttentionProjection,
-    Qwen3AsrLlmWholeDecoderGraphExecutor, Qwen3AsrLlmWholeStepOutput, QwenWholeDecoderPlan,
-    qwen_llm_uses_resident_kv_graph, test_support::deterministic_prefill_hidden,
+    LlmLayerAttentionProjection, LlmWholeDecoderGraphExecutor, LlmWholeStepOutput,
+    QwenWholeDecoderPlan, qwen_llm_uses_resident_kv_graph,
+    test_support::deterministic_prefill_hidden,
 };
 use crate::nn::decoder::LlmKvCachePolicy;
 use std::{collections::BTreeMap, path::PathBuf};
 
 use crate::models::qwen::runtime_contract::parse_qwen3_execution_metadata;
 
-use crate::testing::{
-    TinyGgufFixtureSpec, with_forced_cpu_backend_for_test, write_tiny_gguf_runtime_source,
-};
+use crate::testing::{TinyGgufFixtureSpec, write_tiny_gguf_runtime_source};
 
 use crate::{read_gguf_metadata_from_runtime_source, validate_ggml_runtime_source_path};
 
 const QWEN_PREFILL_REAL_PACK_ENV: &str = "OPENASR_QWEN_PREFILL_REAL_PACK";
 
 const QWEN_PREFILL_TOKENS_ENV: &str = "OPENASR_QWEN_PREFILL_TOKENS";
-
-const QWEN_PREFILL_CHUNK_TOKENS_ENV: &str = "OPENASR_QWEN_PREFILL_CHUNK_TOKENS";
 
 fn metadata_only_decoder_fixture(
     k_as_f16: bool,
@@ -61,6 +56,8 @@ fn metadata_only_decoder_fixture(
     let k_weight_name = names.attn_k_weight.clone();
     let mut spec = TinyGgufFixtureSpec::new(BTreeMap::new())
         .with_tensor_shape(super::tensor_names::TOKEN_EMBD_WEIGHT, [16_u64, 32_u64])
+        .with_tensor_shape(super::tensor_names::OUTPUT_NORM_WEIGHT, [16_u64])
+        .with_tensor_shape(super::tensor_names::OUTPUT_WEIGHT, [16_u64, 32_u64])
         .with_tensor_shape(names.attn_norm_weight, [16_u64])
         .with_tensor_shape(names.attn_q_weight, [16_u64, 16_u64])
         .with_tensor_shape(k_weight_name.clone(), [16_u64, 16_u64])
@@ -81,6 +78,131 @@ fn metadata_only_decoder_fixture(
     write_tiny_gguf_runtime_source(&path, &spec).expect("write decoder fixture");
     let source = validate_ggml_runtime_source_path(&path).expect("validate decoder fixture");
     (temp, source, metadata)
+}
+
+#[test]
+fn serial_session_recovers_from_cancel_and_compute_failure() {
+    use crate::ggml_runtime::{AutoGpuPolicy, RequestBackendPreference};
+    use crate::models::seq2seq_greedy_decode::{
+        Seq2SeqGreedyDecodeError, Seq2SeqGreedyDecodeStepExecutor, Seq2SeqGreedyDecodeStepInput,
+    };
+    use crate::nn::causal_lm::{
+        LlmKvCacheCapacity, LlmPromptTokenInput, LlmSerialPrefill, SerialDecodeOptions,
+        SerialDecodeSession,
+    };
+    let (_temp, source, metadata) = metadata_only_decoder_fixture(false);
+    let reader = GgufTensorDataReader::from_runtime_source(&source).unwrap();
+    let plan = QwenWholeDecoderPlan::for_qwen3_asr(&reader, metadata).unwrap();
+    let preflight = crate::models::runtime_preflight::load_runtime_source_metadata_and_tensor_index_from_source(&source).unwrap();
+    let runtime = ResolvedFamilyRuntimeInput::resolve(
+        Some(RequestBackendPreference::CpuOnly),
+        AutoGpuPolicy::AllBackends,
+    );
+    let embedding =
+        super::token_embedding::load_qwen3_token_embedding_table_from_reader(&reader, metadata)
+            .unwrap();
+    let head = super::load_qwen3_llm_logits_head_from_reader(
+        &reader,
+        &source,
+        metadata,
+        GgmlCpuGraphBackend::Cpu,
+    )
+    .unwrap();
+    let mut logits = head.new_runtime(GgmlCpuGraphBackend::Cpu).unwrap();
+    let prompt = [2, 4, 3];
+    let first = Seq2SeqGreedyDecodeStepInput {
+        initial_prompt_tokens: &prompt,
+        generated_tokens: &[],
+        step_index: 0,
+    };
+    let next = Seq2SeqGreedyDecodeStepInput {
+        initial_prompt_tokens: &prompt,
+        generated_tokens: &[1],
+        step_index: 1,
+    };
+    let active = crate::TranscriptionControl::new();
+    let canceled = crate::TranscriptionControl::new();
+    canceled.request_cancel();
+    for (runtime, prefill) in [
+        (runtime, LlmSerialPrefill::Whole),
+        (
+            runtime.for_serial_cpu_resident_kv(),
+            LlmSerialPrefill::Resident,
+        ),
+    ] {
+        let mut decoder =
+            LlmWholeDecoderGraphExecutor::new_from_plan_with_preflight(&plan, &preflight, runtime)
+                .unwrap();
+        macro_rules! start {
+            ($control:expr) => {
+                SerialDecodeSession::new(
+                    &mut decoder,
+                    &head,
+                    &mut logits,
+                    &embedding,
+                    LlmPromptTokenInput {
+                        token_ids: prompt.to_vec(),
+                        audio_rows: vec![0.25; metadata.llm_d_model],
+                        audio_positions: vec![1],
+                    },
+                    LlmKvCacheCapacity::new(8, 32).unwrap(),
+                    $control,
+                    SerialDecodeOptions {
+                        rope_theta: 1_000_000.0,
+                        prefill,
+                        allow_top1: false,
+                        profile: None,
+                    },
+                )
+                .unwrap()
+            };
+        }
+        {
+            let mut session = start!(&canceled);
+            assert!(matches!(
+                session.decode_step_logits(first.clone()),
+                Err(Seq2SeqGreedyDecodeError::Canceled)
+            ));
+        }
+        decoder.release_session_scoped_buffers();
+        let first_logits = {
+            let mut session = start!(&active);
+            let expected = session.decode_step_logits(first.clone()).unwrap();
+            if prefill == LlmSerialPrefill::Whole {
+                let skipped_row = session.decode_step_logits(Seq2SeqGreedyDecodeStepInput {
+                    initial_prompt_tokens: &prompt,
+                    generated_tokens: &[1, 1],
+                    step_index: 2,
+                });
+                assert!(matches!(
+                    skipped_row,
+                    Err(Seq2SeqGreedyDecodeError::DecoderStepFailed { .. })
+                ));
+            }
+            crate::ggml_runtime::install_test_graph_compute_status_override(
+                crate::ggml_runtime::ffi::GGML_STATUS_FAILED,
+            );
+            assert!(matches!(
+                session.decode_step_logits(next.clone()),
+                Err(Seq2SeqGreedyDecodeError::DecoderStepFailed { .. })
+            ));
+            expected
+        };
+        decoder.release_session_scoped_buffers();
+        let mut session = start!(&active);
+        assert_eq!(
+            session.decode_step_logits(first.clone()).unwrap(),
+            first_logits
+        );
+        assert_eq!(
+            session
+                .decode_step_logits(next.clone())
+                .unwrap()
+                .logits
+                .len(),
+            metadata.vocab_size
+        );
+    }
 }
 
 #[test]
@@ -108,39 +230,6 @@ fn split_loaded_qkv_binds_pack_roots_and_matches_fused_prefill() {
 }
 
 #[test]
-fn stateless_prefill_matches_full_hidden_without_materializing_kv() {
-    let (_temp, source, metadata) = metadata_only_decoder_fixture(false);
-    let reader = GgufTensorDataReader::from_runtime_source(&source).expect("reader");
-    let projections = load_qwen3_llm_attention_projections_from_reader(&reader, metadata)
-        .expect("synthetic projections");
-    let hidden = deterministic_prefill_hidden(metadata.llm_d_model, 7);
-
-    let mut full = Qwen3AsrLlmWholeDecoderGraphExecutor::new(
-        &projections,
-        Some(&source),
-        GgmlCpuGraphBackend::Cpu,
-    )
-    .expect("full prefill executor");
-    let full = full
-        .run_prefill(&hidden, 7, 1_000_000.0)
-        .expect("full prefill");
-
-    let mut stateless = Qwen3AsrLlmWholeDecoderGraphExecutor::new(
-        &projections,
-        Some(&source),
-        GgmlCpuGraphBackend::Cpu,
-    )
-    .expect("stateless prefill executor");
-    let stateless = stateless
-        .run_stateless_prefill(&hidden, 7, 1_000_000.0)
-        .expect("stateless prefill");
-
-    assert_eq!(stateless.hidden, full.hidden);
-    assert!(stateless.layer_kv.is_empty());
-    assert_eq!(full.layer_kv.len(), metadata.llm_layers);
-}
-
-#[test]
 fn prepared_plan_compile_seam_is_the_sole_backend_materialize_entry() {
     // Structural-adoption gate: the shared compile request is the only
     // way Qwen-shaped adapters turn a host-owned plan into a monomorphic
@@ -158,22 +247,6 @@ fn whole_decoder_plan_uses_split_qkv_when_storage_types_differ() {
     let reader = GgufTensorDataReader::from_runtime_source(&source).expect("reader");
     let plan = QwenWholeDecoderPlan::for_qwen3_asr(&reader, metadata).expect("decoder plan");
     test_support::check_split_qkv_storage(plan);
-}
-
-#[test]
-#[ignore = "manual real-pack harness: set OPENASR_QWEN_PREFILL_REAL_PACK to a qwen .oasr model pack"]
-fn qwen_llm_prefill_real_pack_cpu_matches_serial() {
-    with_forced_cpu_backend_for_test(|| {
-        let report = run_qwen_real_pack_prefill_parity(Qwen3AsrPrefillParityMode::Whole);
-        report.assert_close();
-    });
-}
-
-#[test]
-#[ignore = "manual real-pack diagnostic: set OPENASR_QWEN_PREFILL_REAL_PACK and OPENASR_GGML_BACKEND=hip/vulkan/cuda/metal"]
-fn qwen_llm_prefill_real_pack_selected_backend_diagnostics() {
-    let report = run_qwen_real_pack_prefill_parity(Qwen3AsrPrefillParityMode::Whole);
-    report.assert_finite();
 }
 
 #[test]
@@ -220,42 +293,6 @@ fn qwen_llm_prefill_real_pack_selected_backend_matches_cpu() {
         hidden_stats.cosine(),
     );
     assert!(hidden_stats.is_finite(), "hidden diff stats must be finite");
-    assert_eq!(selected.layer_kv.len(), cpu.layer_kv.len());
-    for (layer, ((selected_k, selected_v), (cpu_k, cpu_v))) in
-        selected.layer_kv.iter().zip(&cpu.layer_kv).enumerate()
-    {
-        let mut key_stats = VectorDiffStats::default();
-        key_stats.extend_pairs(selected_k, cpu_k);
-        let mut value_stats = VectorDiffStats::default();
-        value_stats.extend_pairs(selected_v, cpu_v);
-        eprintln!(
-            "qwen cross-backend layer={layer} key_max_abs={:.6} key_cosine={:.9} value_max_abs={:.6} value_cosine={:.9}",
-            key_stats.max_abs,
-            key_stats.cosine(),
-            value_stats.max_abs,
-            value_stats.cosine(),
-        );
-        assert!(
-            key_stats.is_finite() && value_stats.is_finite(),
-            "layer {layer} KV diff stats must be finite"
-        );
-    }
-}
-
-#[test]
-#[ignore = "manual real-pack GPU harness: set OPENASR_QWEN_PREFILL_REAL_PACK and OPENASR_GGML_BACKEND=hip/vulkan/cuda/metal"]
-fn qwen_llm_chunked_prefill_real_pack_selected_backend_matches_serial() {
-    let report = run_qwen_real_pack_prefill_parity(Qwen3AsrPrefillParityMode::Chunked {
-        chunk_size: qwen_prefill_chunk_size(),
-    });
-    report.assert_close();
-}
-
-#[test]
-#[ignore = "manual real-pack GPU harness: set OPENASR_QWEN_PREFILL_REAL_PACK and OPENASR_GGML_BACKEND=hip/vulkan/cuda/metal"]
-fn qwen_llm_policy_prefill_real_pack_selected_backend_matches_serial() {
-    let report = run_qwen_real_pack_prefill_parity(Qwen3AsrPrefillParityMode::Policy);
-    report.assert_close();
 }
 
 #[test]
@@ -273,10 +310,9 @@ fn metal_resident_prefill_matches_incremental_prefixes_and_resets() {
     );
     assert_eq!(runtime.backend(), GgmlCpuGraphBackend::Metal);
     assert!(qwen_llm_uses_resident_kv_graph(runtime));
-    let mut decoder = Qwen3AsrLlmWholeDecoderGraphExecutor::new_from_plan_with_preflight(
-        &plan, &preflight, runtime,
-    )
-    .unwrap();
+    let mut decoder =
+        LlmWholeDecoderGraphExecutor::new_from_plan_with_preflight(&plan, &preflight, runtime)
+            .unwrap();
     let control = std::sync::Arc::new(crate::TranscriptionControl::new());
     let width = metadata.llm_d_model;
     let mut hidden = deterministic_prefill_hidden(width, 514);
@@ -341,100 +377,6 @@ fn metal_resident_prefill_matches_incremental_prefixes_and_resets() {
         }
     }
 }
-
-#[test]
-#[ignore = "manual real-pack harness: set OPENASR_QWEN_PREFILL_REAL_PACK to a qwen .oasr model pack"]
-fn qwen_llm_seed_only_reset_real_pack_rebuilds_reuse_graph() {
-    let runtime_path = qwen_prefill_real_pack_path();
-    let runtime_source =
-        validate_ggml_runtime_source_path(&runtime_path).expect("valid qwen runtime source");
-    let metadata = read_gguf_metadata_from_runtime_source(&runtime_source)
-        .expect("read qwen runtime metadata");
-    let metadata = qwen_prefill_execution_metadata(&metadata);
-    let token_count = qwen_prefill_token_count(metadata).min(8);
-    let hidden = deterministic_prefill_hidden(metadata.llm_d_model, token_count);
-    let reader =
-        GgufTensorDataReader::from_path(runtime_source.path()).expect("qwen tensor reader");
-    let projections =
-        load_qwen3_llm_attention_projections_from_reader(&reader, metadata).expect("llm layers");
-    let serial = run_qwen_serial_prefill(&projections, &runtime_source, metadata, &hidden);
-    let seeds_two: [&[Qwen3AsrLayerKvCacheState]; 2] =
-        [&serial.layer_kv_caches, &serial.layer_kv_caches];
-    let seeds_one: [&[Qwen3AsrLayerKvCacheState]; 1] = [&serial.layer_kv_caches];
-
-    let mut decoder = Qwen3AsrLlmWholeDecoderGraphExecutor::new(
-        &projections,
-        Some(&runtime_source),
-        GgmlCpuGraphConfig::runtime_default().backend,
-    )
-    .expect("qwen decoder");
-    decoder
-        .set_kv_cache_policy(LlmKvCachePolicy::Default)
-        .expect("pin f32 KV for seed-only reset harness");
-    decoder
-        .reset_reused_batched_seeded(&seeds_two, 1_000_000.0, token_count)
-        .expect("seed-only reset n_seq=2");
-    let reuse = decoder.reuse_for_test().expect("reuse graph after n_seq=2");
-    assert_eq!(reuse.n_seq, 2);
-    assert_eq!(reuse.max_positions, token_count);
-
-    decoder
-        .reset_reused_batched_seeded(&seeds_one, 1_000_000.0, token_count)
-        .expect("seed-only reset n_seq=1");
-    let reuse = decoder.reuse_for_test().expect("reuse graph after n_seq=1");
-    assert_eq!(reuse.n_seq, 1);
-    assert_eq!(reuse.max_positions, token_count);
-}
-
-enum Qwen3AsrPrefillParityMode {
-    Whole,
-    Chunked { chunk_size: usize },
-    Policy,
-}
-
-struct Qwen3AsrPrefillParityReport {
-    backend: crate::ggml_runtime::GgmlCpuGraphBackend,
-    token_count: usize,
-    chunk_size: Option<usize>,
-    hidden: VectorDiffStats,
-    kv: VectorDiffStats,
-}
-
-impl Qwen3AsrPrefillParityReport {
-    fn assert_finite(&self) {
-        eprintln!(
-            "qwen real-pack prefill parity backend={:?} token_count={} chunk_size={:?} hidden_max_abs={:.6} hidden_cosine={:.9} kv_max_abs={:.6} kv_cosine={:.9}",
-            self.backend,
-            self.token_count,
-            self.chunk_size,
-            self.hidden.max_abs,
-            self.hidden.cosine(),
-            self.kv.max_abs,
-            self.kv.cosine()
-        );
-        assert!(
-            self.hidden.is_finite() && self.kv.is_finite(),
-            "qwen prefill parity produced non-finite stats"
-        );
-    }
-
-    fn assert_close(&self) {
-        self.assert_finite();
-        assert!(
-            self.hidden.max_abs <= 1.0e-3 && self.hidden.cosine() > 0.999,
-            "qwen prefill hidden drift too far: max_abs={:.6} cosine={:.9}",
-            self.hidden.max_abs,
-            self.hidden.cosine()
-        );
-        assert!(
-            self.kv.max_abs <= 1.0e-3 && self.kv.cosine() > 0.999,
-            "qwen prefill KV drift too far: max_abs={:.6} cosine={:.9}",
-            self.kv.max_abs,
-            self.kv.cosine()
-        );
-    }
-}
-
 #[derive(Debug, Default, Clone, Copy)]
 struct VectorDiffStats {
     count: usize,
@@ -479,210 +421,20 @@ impl VectorDiffStats {
     }
 }
 
-fn run_qwen_real_pack_prefill_parity(
-    mode: Qwen3AsrPrefillParityMode,
-) -> Qwen3AsrPrefillParityReport {
-    let runtime_path = qwen_prefill_real_pack_path();
-    let runtime_source =
-        validate_ggml_runtime_source_path(&runtime_path).expect("valid qwen runtime source");
-    let metadata = read_gguf_metadata_from_runtime_source(&runtime_source)
-        .expect("read qwen runtime metadata");
-    let metadata = qwen_prefill_execution_metadata(&metadata);
-    let token_count = qwen_prefill_token_count(metadata);
-    let hidden = deterministic_prefill_hidden(metadata.llm_d_model, token_count);
-    let reader =
-        GgufTensorDataReader::from_path(runtime_source.path()).expect("qwen tensor reader");
-    let projections =
-        load_qwen3_llm_attention_projections_from_reader(&reader, metadata).expect("llm layers");
-
-    let serial = run_qwen_serial_prefill(&projections, &runtime_source, metadata, &hidden);
-    let mut selected_chunk_size = None;
-    let prefill = match mode {
-        Qwen3AsrPrefillParityMode::Whole => {
-            run_qwen_whole_prefill(&projections, &runtime_source, token_count, &hidden)
-        }
-        Qwen3AsrPrefillParityMode::Chunked { chunk_size } => {
-            selected_chunk_size = Some(chunk_size);
-            run_qwen_chunked_prefill(
-                &projections,
-                &runtime_source,
-                metadata,
-                token_count,
-                chunk_size,
-                &hidden,
-            )
-        }
-        Qwen3AsrPrefillParityMode::Policy => {
-            let chunk_size =
-                qwen_policy_prefill_chunk_size(&projections, &runtime_source, token_count)
-                    .expect("qwen policy should return a chunk size for native GQA");
-            selected_chunk_size = Some(chunk_size);
-            run_qwen_chunked_prefill(
-                &projections,
-                &runtime_source,
-                metadata,
-                token_count,
-                chunk_size,
-                &hidden,
-            )
-        }
-    };
-
-    let hidden_size = metadata.llm_d_model;
-    let final_hidden_start = token_count
-        .checked_sub(1)
-        .and_then(|idx| idx.checked_mul(hidden_size))
-        .expect("final hidden offset");
-    let final_hidden_end = final_hidden_start
-        .checked_add(hidden_size)
-        .expect("final hidden end");
-    let mut hidden_stats = VectorDiffStats::default();
-    hidden_stats.extend_pairs(
-        &prefill.hidden[final_hidden_start..final_hidden_end],
-        &serial.final_hidden,
-    );
-
-    let kv_width = metadata
-        .llm_kv_heads
-        .checked_mul(metadata.llm_head_dim)
-        .expect("kv width");
-    let mut kv_stats = VectorDiffStats::default();
-    for layer_index in 0..metadata.llm_layers {
-        let (prefill_k, prefill_v) = &prefill.layer_kv[layer_index];
-        for position in 0..token_count {
-            let prefill_row_start = position.checked_mul(kv_width).expect("prefill row start");
-            let prefill_row_end = prefill_row_start
-                .checked_add(kv_width)
-                .expect("prefill row end");
-            let serial_key = serial_layer_kv_row(
-                &serial.layer_kv_caches[layer_index],
-                position,
-                kv_width,
-                KvRowKind::Key,
-            );
-            let serial_value = serial_layer_kv_row(
-                &serial.layer_kv_caches[layer_index],
-                position,
-                kv_width,
-                KvRowKind::Value,
-            );
-            kv_stats.extend_pairs(&prefill_k[prefill_row_start..prefill_row_end], &serial_key);
-            kv_stats.extend_pairs(
-                &prefill_v[prefill_row_start..prefill_row_end],
-                &serial_value,
-            );
-        }
-    }
-
-    Qwen3AsrPrefillParityReport {
-        backend: GgmlCpuGraphConfig::runtime_default().backend,
-        token_count,
-        chunk_size: selected_chunk_size,
-        hidden: hidden_stats,
-        kv: kv_stats,
-    }
-}
-
-struct Qwen3AsrSerialPrefillOutput {
-    final_hidden: Vec<f32>,
-    layer_kv_caches: Vec<Qwen3AsrLayerKvCacheState>,
-}
-
-fn run_qwen_serial_prefill(
-    projections: &[Qwen3AsrLlmLayerAttentionProjection],
-    runtime_source: &crate::GgmlRuntimeSource,
-    metadata: Qwen3AsrExecutionMetadata,
-    hidden: &[f32],
-) -> Qwen3AsrSerialPrefillOutput {
-    let token_count = hidden
-        .len()
-        .checked_div(metadata.llm_d_model)
-        .expect("hidden token count");
-    let mut decoder = Qwen3AsrLlmWholeDecoderGraphExecutor::new(
-        projections,
-        Some(runtime_source),
-        GgmlCpuGraphConfig::runtime_default().backend,
-    )
-    .expect("serial qwen decoder");
-    // Prefill parity compares against f32 host history rows. Pin Default so
-    // production Q8 does not silently break the manual harness.
-    decoder
-        .set_kv_cache_policy(LlmKvCachePolicy::Default)
-        .expect("pin f32 KV for prefill parity");
-    let mut layer_kv_caches = (0..metadata.llm_layers)
-        .map(|_| {
-            Qwen3AsrLayerKvCacheState::new(
-                token_count,
-                metadata.llm_kv_heads,
-                metadata.llm_head_dim,
-            )
-        })
-        .collect::<Vec<_>>();
-    let mut final_hidden = Vec::new();
-    let kv_width = metadata
-        .llm_kv_heads
-        .checked_mul(metadata.llm_head_dim)
-        .expect("kv width");
-    for position in 0..token_count {
-        let hidden_start = position
-            .checked_mul(metadata.llm_d_model)
-            .expect("hidden start");
-        let hidden_end = hidden_start
-            .checked_add(metadata.llm_d_model)
-            .expect("hidden end");
-        let step = decoder
-            .run_step(
-                &hidden[hidden_start..hidden_end],
-                position,
-                &layer_kv_caches,
-                1_000_000.0,
-            )
-            .expect("serial qwen prefill step");
-        for (layer_index, (key, value)) in step.layer_kv.iter().enumerate() {
-            assert_eq!(key.len(), kv_width, "serial key width mismatch");
-            assert_eq!(value.len(), kv_width, "serial value width mismatch");
-            layer_kv_caches[layer_index]
-                .write(position, key, value)
-                .expect("serial KV write");
-        }
-        final_hidden = step.hidden;
-    }
-    Qwen3AsrSerialPrefillOutput {
-        final_hidden,
-        layer_kv_caches,
-    }
-}
-
-fn run_qwen_whole_prefill(
-    projections: &[Qwen3AsrLlmLayerAttentionProjection],
-    runtime_source: &crate::GgmlRuntimeSource,
-    token_count: usize,
-    hidden: &[f32],
-) -> Qwen3AsrLlmWholeStepOutput {
-    run_qwen_whole_prefill_on_backend(
-        projections,
-        runtime_source,
-        token_count,
-        hidden,
-        GgmlCpuGraphConfig::runtime_default().backend,
-    )
-}
-
 fn run_qwen_whole_prefill_on_backend(
-    projections: &[Qwen3AsrLlmLayerAttentionProjection],
+    projections: &[LlmLayerAttentionProjection],
     runtime_source: &crate::GgmlRuntimeSource,
     token_count: usize,
     hidden: &[f32],
     backend: crate::ggml_runtime::GgmlCpuGraphBackend,
-) -> Qwen3AsrLlmWholeStepOutput {
-    let mut decoder =
-        Qwen3AsrLlmWholeDecoderGraphExecutor::new(projections, Some(runtime_source), backend)
-            .expect("prefill qwen decoder");
+) -> LlmWholeStepOutput {
+    let mut decoder = LlmWholeDecoderGraphExecutor::new(projections, Some(runtime_source), backend)
+        .expect("prefill qwen decoder");
     decoder
         .set_kv_cache_policy(LlmKvCachePolicy::Default)
         .expect("pin f32 KV for prefill parity");
     decoder
-        .run_prefill(hidden, token_count, 1_000_000.0)
+        .run_stateless_prefill(hidden, token_count, 1_000_000.0)
         .expect("qwen whole-prompt prefill")
 }
 
@@ -710,149 +462,6 @@ fn qwen_prefill_execution_metadata(
     }
 }
 
-fn run_qwen_chunked_prefill(
-    projections: &[Qwen3AsrLlmLayerAttentionProjection],
-    runtime_source: &crate::GgmlRuntimeSource,
-    metadata: Qwen3AsrExecutionMetadata,
-    token_count: usize,
-    chunk_size: usize,
-    hidden: &[f32],
-) -> Qwen3AsrLlmWholeStepOutput {
-    assert!(chunk_size > 0, "chunk size must be positive");
-    let mut decoder = Qwen3AsrLlmWholeDecoderGraphExecutor::new(
-        projections,
-        Some(runtime_source),
-        GgmlCpuGraphConfig::runtime_default().backend,
-    )
-    .expect("chunked prefill qwen decoder");
-    decoder
-        .set_kv_cache_policy(LlmKvCachePolicy::Default)
-        .expect("pin f32 KV for prefill parity");
-    let mut layer_kv_caches = (0..metadata.llm_layers)
-        .map(|_| {
-            Qwen3AsrLayerKvCacheState::new(
-                token_count,
-                metadata.llm_kv_heads,
-                metadata.llm_head_dim,
-            )
-        })
-        .collect::<Vec<_>>();
-    let kv_width = metadata
-        .llm_kv_heads
-        .checked_mul(metadata.llm_head_dim)
-        .expect("kv width");
-    let mut full_hidden = Vec::with_capacity(metadata.llm_d_model * token_count);
-    let mut full_layer_kv = (0..metadata.llm_layers)
-        .map(|_| {
-            (
-                Vec::with_capacity(kv_width * token_count),
-                Vec::with_capacity(kv_width * token_count),
-            )
-        })
-        .collect::<Vec<_>>();
-    let mut position_offset = 0usize;
-    while position_offset < token_count {
-        let chunk_len = (token_count - position_offset).min(chunk_size);
-        let hidden_start = position_offset
-            .checked_mul(metadata.llm_d_model)
-            .expect("chunk hidden start");
-        let hidden_end = hidden_start
-            .checked_add(chunk_len * metadata.llm_d_model)
-            .expect("chunk hidden end");
-        let total_token_count = position_offset
-            .checked_add(chunk_len)
-            .expect("chunk token span");
-        let step = decoder
-            .run_prefill_chunk(
-                &hidden[hidden_start..hidden_end],
-                chunk_len,
-                position_offset,
-                total_token_count,
-                &layer_kv_caches,
-                1_000_000.0,
-            )
-            .expect("chunked qwen prefill");
-        full_hidden.extend_from_slice(&step.hidden);
-        for (layer_index, (projected_k, projected_v)) in step.layer_kv.iter().enumerate() {
-            full_layer_kv[layer_index].0.extend_from_slice(projected_k);
-            full_layer_kv[layer_index].1.extend_from_slice(projected_v);
-            for chunk_position in 0..chunk_len {
-                let row_start = chunk_position
-                    .checked_mul(kv_width)
-                    .expect("chunk row start");
-                let row_end = row_start.checked_add(kv_width).expect("chunk row end");
-                layer_kv_caches[layer_index]
-                    .write(
-                        position_offset + chunk_position,
-                        &projected_k[row_start..row_end],
-                        &projected_v[row_start..row_end],
-                    )
-                    .expect("chunked KV write");
-            }
-        }
-        position_offset = total_token_count;
-    }
-    Qwen3AsrLlmWholeStepOutput {
-        hidden: full_hidden,
-        fused_logits: None,
-        layer_kv: full_layer_kv,
-        build_micros: 0,
-        compute_micros: 0,
-    }
-}
-
-fn qwen_policy_prefill_chunk_size(
-    projections: &[Qwen3AsrLlmLayerAttentionProjection],
-    runtime_source: &crate::GgmlRuntimeSource,
-    token_count: usize,
-) -> Option<usize> {
-    let decoder = Qwen3AsrLlmWholeDecoderGraphExecutor::new(
-        projections,
-        Some(runtime_source),
-        GgmlCpuGraphConfig::runtime_default().backend,
-    )
-    .expect("policy qwen decoder");
-    decoder.safe_multi_query_prefill_chunk_size_for(token_count)
-}
-
-#[derive(Clone, Copy)]
-enum KvRowKind {
-    Key,
-    Value,
-}
-
-fn serial_layer_kv_row(
-    cache: &Qwen3AsrLayerKvCacheState,
-    position: usize,
-    kv_width: usize,
-    kind: KvRowKind,
-) -> Vec<f32> {
-    let history = cache.full_history_storage().expect("serial history");
-    assert!(position < history.written_positions, "unwritten serial row");
-    assert_eq!(history.kv_heads * history.head_dim, kv_width);
-    assert!(
-        matches!(history.element_type, GgmlKvElementType::F32),
-        "serial_layer_kv_row helper is f32-only"
-    );
-    let storage = match kind {
-        KvRowKind::Key => history.keys_f32.expect("f32 keys"),
-        KvRowKind::Value => history.values_f32.expect("f32 values"),
-    };
-    let mut row = Vec::with_capacity(kv_width);
-    for kv_head in 0..history.kv_heads {
-        let row_start = kv_head
-            .checked_mul(history.max_positions)
-            .and_then(|base| base.checked_add(position))
-            .and_then(|slot| slot.checked_mul(history.head_dim))
-            .expect("serial row start");
-        let row_end = row_start
-            .checked_add(history.head_dim)
-            .expect("serial row end");
-        row.extend_from_slice(&storage[row_start..row_end]);
-    }
-    row
-}
-
 fn qwen_prefill_real_pack_path() -> PathBuf {
     std::env::var_os(QWEN_PREFILL_REAL_PACK_ENV)
         .map(PathBuf::from)
@@ -868,12 +477,4 @@ fn qwen_prefill_token_count(metadata: Qwen3AsrExecutionMetadata) -> usize {
         .filter(|&value| value > 1)
         .unwrap_or(8);
     requested.min(metadata.llm_max_positions).max(2)
-}
-
-fn qwen_prefill_chunk_size() -> usize {
-    std::env::var(QWEN_PREFILL_CHUNK_TOKENS_ENV)
-        .ok()
-        .and_then(|raw| raw.parse::<usize>().ok())
-        .filter(|&value| value > 0)
-        .unwrap_or(1)
 }

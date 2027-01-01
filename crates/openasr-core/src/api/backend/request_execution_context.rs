@@ -5,8 +5,7 @@
 //! now removed) as the way a decode boundary observes cancellation. A
 //! thread-local only works when the decode that owns a request's cancel
 //! control also owns the thread checking it; once a request can be admitted
-//! onto a serve-batch owner thread it did not submit from (or a realtime
-//! worker that picked it up from a queue), the submitting thread's TLS
+//! onto a resident compute owner or realtime worker, the submitting thread's TLS
 //! binding is invisible to the thread actually running the decode, and a
 //! cancel silently stops meaning anything.
 //!
@@ -17,7 +16,6 @@
 //!
 //! Every dispatch surface that can run a decode requires one (never
 //! `Option`): [`crate::models::ggml_asr_executor::GgmlAsrExecutionViewRequest`],
-//! the generic seq2seq serve-batch `Envelope`, each family's serve-batch job,
 //! and [`crate::realtime::RealtimeBackendWorkItem`]. A caller with nothing to
 //! cancel (a CLI single-shot transcribe, an internal test) still constructs a
 //! concrete context via [`RequestExecutionContext::uncancellable`] rather
@@ -121,7 +119,7 @@ pub enum RequestAttemptIdError {
 /// Cloneable request-local completed-work observer.
 ///
 /// Unlike a thread-local callback, this value travels with the request into
-/// resident actors, serve-batch workers, and auxiliary-model pipelines. The
+/// resident actors and auxiliary-model pipelines. The
 /// callback is immutable; aggregation belongs to its captured reporter, so
 /// sharing it is safe and does not serialize hot loops behind an extra mutex.
 #[derive(Clone)]
@@ -159,12 +157,17 @@ impl fmt::Debug for UnstableDecodeTextObserver {
 }
 
 impl UnstableDecodeTextObserver {
-    #[allow(dead_code)] // installed only by tests; live Poll must not fan prefixes
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "model decode tests install observers; production Poll does not"
+        )
+    )]
     pub(crate) fn new(observer: impl Fn(&str) + Send + Sync + 'static) -> Self {
         Self(Arc::new(observer))
     }
 
-    #[allow(dead_code)] // paired with `new`; production Poll leaves the observer unset
     pub(crate) fn report(&self, text: &str) {
         (self.0)(text);
     }
@@ -273,7 +276,7 @@ impl RequestExecutionContext {
         self.decode_work_progress.as_ref()
     }
 
-    #[allow(dead_code)] // reserved for a live mid-decode flush; snapshot Poll must not fan out prefixes
+    #[cfg(test)]
     pub(crate) fn with_unstable_decode_text_observer(
         &self,
         observer: UnstableDecodeTextObserver,

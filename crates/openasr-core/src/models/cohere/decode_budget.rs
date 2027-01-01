@@ -7,9 +7,6 @@
 
 use thiserror::Error;
 
-pub(crate) const COHERE_MAX_GENERATED_TOKENS_OVERRIDE_ENV: &str =
-    "OPENASR_COHERE_MAX_GENERATED_TOKENS_OVERRIDE";
-
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub(crate) enum CohereDecodeBudgetError {
     #[error("cohere decode prompt must contain at least one token")]
@@ -21,8 +18,6 @@ pub(crate) enum CohereDecodeBudgetError {
         prompt_positions: usize,
         decoder_position_cap: usize,
     },
-    #[error("{COHERE_MAX_GENERATED_TOKENS_OVERRIDE_ENV} must be a positive integer, got '{value}'")]
-    InvalidOverride { value: String },
     #[error("cohere causal decode schedule is invalid: {reason}")]
     InvalidCausalSchedule { reason: String },
 }
@@ -52,20 +47,7 @@ pub(crate) fn cohere_decode_budget(
     // Existing family semantics: allow four output tokens per encoder frame,
     // with a short-audio floor and a runaway ceiling.
     let audio_budget = encoder_frame_count.saturating_mul(4).clamp(64, 512);
-    let mut max_generated_tokens = context_budget.min(audio_budget);
-    if let Some(raw) = std::env::var_os(COHERE_MAX_GENERATED_TOKENS_OVERRIDE_ENV) {
-        let value = raw.to_string_lossy().trim().to_string();
-        if !value.is_empty() {
-            let override_value = value
-                .parse::<usize>()
-                .ok()
-                .filter(|&value| value > 0)
-                .ok_or_else(|| CohereDecodeBudgetError::InvalidOverride {
-                    value: value.clone(),
-                })?;
-            max_generated_tokens = max_generated_tokens.min(override_value);
-        }
-    }
+    let max_generated_tokens = context_budget.min(audio_budget);
     let self_kv_positions = crate::capacity::topology::causal_prefix_positions_with_context_cap(
         "cohere.decoder.self_kv",
         prompt_positions,

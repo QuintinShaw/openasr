@@ -32,13 +32,6 @@ pub(crate) const MOSS_TD_DECODER_STATE_STREAMS: &[Stream] =
 pub(crate) fn plan_moss_td_decoder_state(
     input: &GgmlAsrDecoderStatePlanningInput<'_>,
 ) -> Result<crate::capacity::topology::DecoderStatePlan, GgmlAsrDecoderStatePlanningError> {
-    plan_with_prompt_count(input, None)
-}
-
-pub(super) fn plan_with_prompt_count(
-    input: &GgmlAsrDecoderStatePlanningInput<'_>,
-    cached_default: Option<usize>,
-) -> Result<crate::capacity::topology::DecoderStatePlan, GgmlAsrDecoderStatePlanningError> {
     let family = "moss-transcribe-diarize";
     let metadata = input.preflight.metadata.as_ref();
     let encoder = super::runtime_contract::parse_encoder_metadata(metadata)
@@ -47,20 +40,13 @@ pub(super) fn plan_with_prompt_count(
         .map_err(planning::metadata_error(family))?;
     let adaptor = super::runtime_contract::parse_adaptor_metadata(metadata)
         .map_err(planning::metadata_error(family))?;
-    // Phrase bias changes the prompt even when the model generation is identical.
-    let fixed_prompt_tokens = if let Some(count) =
-        cached_default.filter(|_| input.request_options.phrase_bias.is_none())
-    {
-        count
-    } else {
-        let tokenizer = super::tokenizer::MossTdTokenizer::from_gguf_metadata(metadata)
-            .map_err(planning::prompt_error(family))?;
-        super::decode_prompt::moss_td_fixed_prompt_token_count(
-            &tokenizer,
-            input.request_options.phrase_bias.as_ref(),
-        )
-        .map_err(planning::prompt_error(family))?
-    };
+    let tokenizer = super::tokenizer::MossTdTokenizer::from_gguf_metadata(metadata)
+        .map_err(planning::prompt_error(family))?;
+    let fixed_prompt_tokens = super::decode_prompt::moss_td_fixed_prompt_token_count(
+        &tokenizer,
+        input.request_options.phrase_bias.as_ref(),
+    )
+    .map_err(planning::prompt_error(family))?;
     let spec = input.qwen_kv_spec(moss_td_kv_geometry(&decoder));
     let topology = MossTdDecoderStateTopology::new(
         encoder,

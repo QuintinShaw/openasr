@@ -102,8 +102,7 @@ struct PackWeightResidencyInner {
     /// Owns the exact mapping whose Arc allocation address forms `key`.
     /// Keeping this clone until the last residency handle drops makes address
     /// reuse impossible while the table can still upgrade `live`.
-    #[allow(dead_code)]
-    mapping_owner: Option<Arc<memmap2::Mmap>>,
+    _mapping_owner: Option<Arc<memmap2::Mmap>>,
 }
 
 /// One owner of a shared pack-weight residency charge. Clone freely; the
@@ -112,8 +111,7 @@ struct PackWeightResidencyInner {
 #[derive(Debug, Clone)]
 pub(crate) struct PackWeightResidencyHandle {
     /// Load-bearing: keeps the shared residency Arc alive until the last stage
-    /// that bound this mapping drops. Not read outside Drop of the Arc.
-    #[allow(dead_code)]
+    /// that bound this mapping drops.
     inner: Arc<PackWeightResidencyInner>,
     #[cfg(test)]
     charged_bytes: u64,
@@ -321,7 +319,7 @@ impl DeviceMemoryBrokerSet {
             key: key.clone(),
             generation,
             receipt: seeded_receipt,
-            mapping_owner,
+            _mapping_owner: mapping_owner,
         });
         let handle = PackWeightResidencyHandle {
             inner: Arc::clone(&inner),

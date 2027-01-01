@@ -181,23 +181,9 @@ impl<'a> BatchDiarizer<'a> {
             .iter()
             .map(|region| region.context)
             .collect();
-        let mut labels = self
+        let labels = self
             .clusterer
             .cluster_with_context(&embeddings, &context, hint);
-        if let Some(refined) =
-            super::vbx::refine_labels(&embeddings, &context, &labels, self.embedder)
-        {
-            labels = refined;
-        }
-        if let Some(refined) = super::vbx::refine_dense_labels(
-            samples,
-            sample_rate_hz,
-            self.embedder,
-            &context,
-            &labels,
-        ) {
-            labels = refined;
-        }
         let centroids = speaker_centroids(&labels, &embeddings);
         let turn_regions = labeled_turn_regions(speech, &embedded_regions, &labels);
         let turns = build_speaker_turns(&turn_regions, centroids.len());

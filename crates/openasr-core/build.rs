@@ -51,7 +51,6 @@ fn main() {
     let feat_cuda = env::var("CARGO_FEATURE_CUDA").is_ok();
     let feat_vulkan = env::var("CARGO_FEATURE_VULKAN").is_ok();
     let feat_hip = env::var("CARGO_FEATURE_HIP").is_ok();
-    let feat_sycl = env::var("CARGO_FEATURE_SYCL").is_ok();
     let feat_openmp = env::var("CARGO_FEATURE_OPENMP").is_ok();
     let feat_native = env::var("CARGO_FEATURE_NATIVE").is_ok();
     let is_windows = target.contains("windows");
@@ -115,14 +114,6 @@ fn main() {
     // optional-provider release leg; the neutral host must not register GPU
     // code that can bypass signed activation.
     let build_vulkan = feat_vulkan;
-    println!(
-        "cargo:rustc-env=OPENASR_WINDOWS_GGML_TOPOLOGY={}",
-        if use_backend_dl {
-            "neutral-backend-dl"
-        } else {
-            "platform-static"
-        }
-    );
     let (backend_host_abi_fingerprint, backend_host_abi_json) =
         emit_backend_host_abi(&manifest_dir, &source_dir, &target, use_backend_dl);
     // GGML_CPU_ALL_VARIANTS compiles the multi-ISA CPU dispatch set (sse42/avx/
@@ -174,7 +165,7 @@ fn main() {
     let effective_openmp = openmp_requested && !openmp_unsupported_target;
     let selective_sgemm = target == "x86_64-unknown-linux-gnu"
         && effective_openmp
-        && !(feat_cuda || feat_vulkan || feat_hip || feat_sycl);
+        && !(feat_cuda || feat_vulkan || feat_hip);
     let selective_q8 = selective_sgemm && !ggml_native;
     // The pinned CPU backend further gates the direct kernel by ISA and shape.
     let selective_f16 = selective_sgemm && env_bool_or("OPENASR_F16_SGEMM", true);
@@ -282,7 +273,7 @@ fn main() {
             ("GGML_CUDA", on_off(feat_cuda)),
             ("GGML_VULKAN", on_off(build_vulkan)),
             ("GGML_HIP", on_off(feat_hip)),
-            ("GGML_SYCL", on_off(feat_sycl)),
+            ("GGML_SYCL", on_off(false)),
             (
                 "OPENASR_BACKEND_ABI_V1",
                 backend_host_abi_fingerprint.clone(),
@@ -356,7 +347,7 @@ fn main() {
         .arg("-DGGML_CUDA_GRAPHS=OFF")
         .arg(cmake_flag("GGML_VULKAN", build_vulkan))
         .arg(cmake_flag("GGML_HIP", feat_hip))
-        .arg(cmake_flag("GGML_SYCL", feat_sycl))
+        .arg(cmake_flag("GGML_SYCL", false))
         .arg(format!(
             "-DOPENASR_BACKEND_ABI_V1={backend_host_abi_fingerprint}"
         ))
@@ -396,8 +387,7 @@ fn main() {
     // different Cargo OUT_DIRs and stage both sets of DLLs beside one exe.
     // Keep the neutral host (SHARED) and CPU/Vulkan plugins (MODULE) byte-identical
     // across those links. The embedded PE contract still covers timestamps.
-    if use_backend_dl && target == "x86_64-pc-windows-msvc" && !(feat_cuda || feat_hip || feat_sycl)
-    {
+    if use_backend_dl && target == "x86_64-pc-windows-msvc" && !(feat_cuda || feat_hip) {
         for kind in ["SHARED", "MODULE"] {
             configure.arg(format!(
                 "-DCMAKE_{kind}_LINKER_FLAGS_RELEASE=/INCREMENTAL:NO /Brepro"
@@ -675,11 +665,6 @@ fn main() {
             cmake_list_path(&cmake_prefix_paths)
         ));
     }
-    if feat_sycl {
-        configure
-            .arg("-DCMAKE_C_COMPILER=icx")
-            .arg("-DCMAKE_CXX_COMPILER=icpx");
-    }
     if let Some(tool) = msvc_tool.as_ref() {
         // The windows-arm64 cross pins clang-cl (+ its --target) above because
         // ggml's ARM CPU backend rejects MSVC cl; here it only needs the arm64
@@ -765,7 +750,6 @@ fn main() {
             build_vulkan,
             feat_cuda,
             feat_hip,
-            feat_sycl,
             ggml_cpu_all_variants,
             ggml_native,
             effective_openmp,
@@ -900,10 +884,6 @@ fn main() {
         }
     }
 
-    if feat_sycl && !use_backend_dl {
-        println!("cargo:rustc-link-lib=static=ggml-sycl");
-    }
-
     if target.contains("apple") || target.contains("freebsd") || target.contains("openbsd") {
         println!("cargo:rustc-link-lib=dylib=c++");
     } else if is_android {
@@ -1007,14 +987,6 @@ fn main() {
         "cargo:rustc-env=OPENASR_HIP_TUNING={}",
         if feat_hip {
             hip_tuning.summary()
-        } else {
-            "disabled".to_string()
-        }
-    );
-    println!(
-        "cargo:rustc-env=OPENASR_CUDA_TUNING={}",
-        if feat_cuda {
-            cuda_tuning.summary()
         } else {
             "disabled".to_string()
         }
@@ -1430,7 +1402,6 @@ fn stage_windows_backend_dl_artifacts(
     feat_vulkan: bool,
     feat_cuda: bool,
     feat_hip: bool,
-    feat_sycl: bool,
     ggml_cpu_all_variants: bool,
     ggml_native: bool,
     effective_openmp: bool,
@@ -1535,7 +1506,6 @@ fn stage_windows_backend_dl_artifacts(
         )
     };
     let bundled_cpu_contract_sha256 = provider_contract("cpu");
-    println!("cargo:rustc-env=OPENASR_BUNDLED_BACKEND_CONTRACT_SHA256={bundled_contract_sha256}");
     println!("cargo:rustc-env=OPENASR_BUNDLED_CPU_CONTRACT_SHA256={bundled_cpu_contract_sha256}");
     let mut bundled_manifest = serde_json::to_vec(&serde_json::json!({
         "schema_version": 4,
@@ -1561,7 +1531,6 @@ fn stage_windows_backend_dl_artifacts(
             "vulkan": feat_vulkan,
             "cuda": feat_cuda,
             "hip": feat_hip,
-            "sycl": feat_sycl,
         },
         "backend_targets": {
             // Vulkan SPIR-V is artifact-generic. Physical device UUID and

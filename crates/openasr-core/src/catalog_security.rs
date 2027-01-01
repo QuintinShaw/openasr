@@ -179,7 +179,7 @@ pub fn default_catalog_degraded_marker_path(openasr_home: impl AsRef<Path>) -> P
 /// explicit local/bundled catalog file). Read by `openasr doctor` and the
 /// server's `/health` so an operator can see "catalog degraded" instead of
 /// silently running on stale data with no visible signal -- see
-/// `RELEASING.md#catalog-compatibility`.
+/// `docs/RELEASING.md#catalog-compatibility`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CatalogDegradedStatus {
     /// Which fallback tier is currently serving: `"cache"` or `"embedded"`.
@@ -498,7 +498,7 @@ pub enum BootEpochOutcome {
 /// NOT advanced (the caller must not call [`record_catalog_epoch_for_verified`]
 /// for a `BelowFloor` outcome) -- so a later, genuinely fresher network
 /// catalog is still held to the real (unmoved) floor. See
-/// `RELEASING.md#catalog-compatibility`.
+/// `docs/RELEASING.md#catalog-compatibility`.
 pub(crate) fn enforce_boot_catalog_epoch_for_verified(
     openasr_home: &Path,
     verified: &VerifiedCatalogSignature,
@@ -951,7 +951,7 @@ mod tests {
 
     #[test]
     fn boot_epoch_degrades_below_floor_while_strict_enforcement_stays_fail_closed() {
-        // Boot epoch floor (RELEASING.md#catalog-compatibility):
+        // Boot epoch floor (docs/RELEASING.md#catalog-compatibility):
         // pins the core behavioral distinction the boot-path fix rests on, for
         // the SAME (production-key, below-floor) verified signature --
         // `enforce_catalog_epoch_for_verified` (the network fetch and on-disk

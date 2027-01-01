@@ -7,7 +7,7 @@ use crate::{
 
 /// Raw 16 kHz mono PCM samples fed directly to the conv stem.
 ///
-/// Moonshine sets `do_normalize=false`, so unlike wav2vec2-960h there is NO zero-mean /
+/// Moonshine sets `do_normalize=false`, so there is no zero-mean /
 /// unit-variance normalization: the raw f32 waveform is the feature input.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct MoonshineWaveformFeatures {

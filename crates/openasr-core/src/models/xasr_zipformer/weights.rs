@@ -99,12 +99,6 @@ impl StoredLinear {
         Ok(())
     }
 
-    pub(crate) fn apply(&self, input: &[f32], bias: Option<&[f32]>) -> Result<Vec<f32>, String> {
-        let mut output = vec![0.0_f32; self.output_dim];
-        self.apply_into(input, bias, &mut output)?;
-        Ok(output)
-    }
-
     /// Matrix-vector product into a caller-owned buffer. The greedy RNN-T loop
     /// calls this thousands of times per utterance, so the kernel uses four
     /// independent accumulators (breaking the FP-add latency chain so the
@@ -531,7 +525,10 @@ mod tests {
             values: vec![1.0, 2.0, 3.0, 10.0, 20.0, 30.0],
             native: None,
         };
-        let output = weight.apply(&[1.0, 1.0, 1.0], Some(&[0.5, -1.0])).unwrap();
+        let mut output = vec![0.0_f32; weight.output_dim];
+        weight
+            .apply_into(&[1.0, 1.0, 1.0], Some(&[0.5, -1.0]), &mut output)
+            .unwrap();
         assert_eq!(output, vec![6.5, 59.0]);
     }
 }

@@ -63,17 +63,14 @@ pub(super) fn mul_mat_requires_f32_precision_to_preserve_range(
 /// hides ggml's C enum from model graph code; the FFI conversion is explicit at
 /// the checked boundary below.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(dead_code)]
 pub(crate) enum GgmlLstmGateOrder {
     Iofc,
-    Ifgo,
 }
 
 impl GgmlLstmGateOrder {
     const fn as_ffi(self) -> c_int {
         match self {
             Self::Iofc => ffi::GGML_LSTM_GATE_ORDER_IOFC,
-            Self::Ifgo => ffi::GGML_LSTM_GATE_ORDER_IFGO,
         }
     }
 }
@@ -84,7 +81,6 @@ pub enum GgmlCpuBinaryOp {
     Mul,
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct GgmlRopeExtParams {
     pub n_dims: usize,
@@ -98,7 +94,6 @@ pub(crate) struct GgmlRopeExtParams {
     pub beta_slow: f32,
 }
 
-#[allow(dead_code)]
 impl GgmlRopeExtParams {
     pub(crate) fn qwen_neox(
         n_dims: usize,
@@ -402,8 +397,6 @@ impl<'a> GgmlCpuGraphBuilder<'a> {
     ) -> Result<(), GgmlCpuGraphError> {
         self.ensure_can_extend_graph("ggml_set_output")?;
         self.preserve_output_storage(tensor);
-        self.declared_output_tensors
-            .insert(tensor.raw.as_ptr() as usize);
         Ok(())
     }
 
@@ -456,7 +449,6 @@ impl<'a> GgmlCpuGraphBuilder<'a> {
         self.new_tensor_checked(raw, "ggml_add")
     }
 
-    #[allow(dead_code)]
     pub(crate) fn sub(
         &self,
         lhs: GgmlCpuTensor<'a>,
@@ -495,7 +487,6 @@ impl<'a> GgmlCpuGraphBuilder<'a> {
         self.new_tensor_checked(raw, "ggml_mul")
     }
 
-    #[allow(dead_code)]
     pub(crate) fn div(
         &self,
         lhs: GgmlCpuTensor<'a>,
@@ -515,7 +506,6 @@ impl<'a> GgmlCpuGraphBuilder<'a> {
         self.new_tensor_checked(raw, "ggml_div")
     }
 
-    #[allow(dead_code)]
     pub(crate) fn sqr(
         &self,
         input: GgmlCpuTensor<'a>,
@@ -526,7 +516,6 @@ impl<'a> GgmlCpuGraphBuilder<'a> {
         self.new_tensor_checked(raw, "ggml_sqr")
     }
 
-    #[allow(dead_code)]
     pub(crate) fn sqrt(
         &self,
         input: GgmlCpuTensor<'a>,
@@ -547,7 +536,6 @@ impl<'a> GgmlCpuGraphBuilder<'a> {
         self.new_tensor_checked(raw, "ggml_abs")
     }
 
-    #[allow(dead_code)]
     pub(crate) fn log(
         &self,
         input: GgmlCpuTensor<'a>,
@@ -745,7 +733,6 @@ impl<'a> GgmlCpuGraphBuilder<'a> {
         self.new_tensor_checked(raw, "ggml_get_rows")
     }
 
-    #[allow(dead_code)] // last-max primitive; unused until a native last-max lane is authorized
     pub(crate) fn top1_argmax(
         &self,
         input: GgmlCpuTensor<'a>,
@@ -856,18 +843,6 @@ impl<'a> GgmlCpuGraphBuilder<'a> {
         self.new_tensor_checked(raw, "ggml_scale")
     }
 
-    #[allow(dead_code)]
-    pub(crate) fn sum(
-        &self,
-        input: GgmlCpuTensor<'a>,
-    ) -> Result<GgmlCpuTensor<'a>, GgmlCpuGraphError> {
-        self.ensure_can_extend_graph("ggml_sum")?;
-        self.ensure_tensor_type(input, ffi::GGML_TYPE_F32, "ggml_sum input")?;
-        let raw = unsafe { ffi::ggml_sum(self.context.as_ptr(), input.raw.as_ptr()) };
-        self.new_tensor_checked(raw, "ggml_sum")
-    }
-
-    #[allow(dead_code)]
     pub(crate) fn sum_rows(
         &self,
         input: GgmlCpuTensor<'a>,
@@ -878,7 +853,6 @@ impl<'a> GgmlCpuGraphBuilder<'a> {
         self.new_tensor_checked(raw, "ggml_sum_rows")
     }
 
-    #[allow(dead_code)]
     pub(crate) fn mean_rows(
         &self,
         input: GgmlCpuTensor<'a>,
@@ -906,10 +880,7 @@ impl<'a> GgmlCpuGraphBuilder<'a> {
     }
 
     /// GroupNorm over `ne0*ne1*n_groups` (ggml semantics): the channel axis is
-    /// `ne2`, split into `n_groups` groups. wav2vec2 base's first feature-extractor
-    /// conv layer uses `feat_extract_norm=="group"` with `n_groups == n_channels`
-    /// (per-channel instance norm). The gamma/beta affine is applied separately by
-    /// the caller. Input must be f32.
+    /// `ne2`, split into `n_groups` groups. Input must be f32.
     pub(crate) fn group_norm(
         &self,
         input: GgmlCpuTensor<'a>,
@@ -979,7 +950,6 @@ impl<'a> GgmlCpuGraphBuilder<'a> {
         self.new_tensor_checked(raw, "ggml_concat")
     }
 
-    #[allow(dead_code)]
     pub(crate) fn rms_norm(
         &self,
         input: GgmlCpuTensor<'a>,
@@ -996,7 +966,6 @@ impl<'a> GgmlCpuGraphBuilder<'a> {
         self.new_tensor_checked(raw, "ggml_rms_norm")
     }
 
-    #[allow(dead_code)]
     pub(crate) fn repeat(
         &self,
         input: GgmlCpuTensor<'a>,
@@ -1021,7 +990,6 @@ impl<'a> GgmlCpuGraphBuilder<'a> {
         self.new_tensor_checked(raw, "ggml_repeat")
     }
 
-    #[allow(dead_code)]
     pub(crate) fn repeat_4d(
         &self,
         input: GgmlCpuTensor<'a>,
@@ -1370,17 +1338,6 @@ impl<'a> GgmlCpuGraphBuilder<'a> {
         self.new_tensor_checked(raw, "ggml_sigmoid")
     }
 
-    #[allow(dead_code)]
-    pub(crate) fn softplus(
-        &self,
-        input: GgmlCpuTensor<'a>,
-    ) -> Result<GgmlCpuTensor<'a>, GgmlCpuGraphError> {
-        self.ensure_can_extend_graph("ggml_softplus")?;
-        self.ensure_tensor_type(input, ffi::GGML_TYPE_F32, "ggml_softplus input")?;
-        let raw = unsafe { ffi::ggml_softplus(self.context.as_ptr(), input.raw.as_ptr()) };
-        self.new_tensor_checked(raw, "ggml_softplus")
-    }
-
     pub(crate) fn swoosh(
         &self,
         input: GgmlCpuTensor<'a>,
@@ -1406,17 +1363,6 @@ impl<'a> GgmlCpuGraphBuilder<'a> {
             )
         };
         self.new_tensor_checked(raw, "ggml_swoosh")
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn exp(
-        &self,
-        input: GgmlCpuTensor<'a>,
-    ) -> Result<GgmlCpuTensor<'a>, GgmlCpuGraphError> {
-        self.ensure_can_extend_graph("ggml_exp")?;
-        self.ensure_tensor_type(input, ffi::GGML_TYPE_F32, "ggml_exp input")?;
-        let raw = unsafe { ffi::ggml_exp(self.context.as_ptr(), input.raw.as_ptr()) };
-        self.new_tensor_checked(raw, "ggml_exp")
     }
 
     pub(crate) fn pad_first_axis_f32(
@@ -1514,7 +1460,6 @@ impl<'a> GgmlCpuGraphBuilder<'a> {
         self.new_tensor_checked(raw, "ggml_silu")
     }
 
-    #[allow(dead_code)]
     pub(crate) fn cast(
         &self,
         input: GgmlCpuTensor<'a>,
@@ -1769,7 +1714,6 @@ impl<'a> GgmlCpuGraphBuilder<'a> {
         self.new_tensor_checked(raw, "ggml_view_3d")
     }
 
-    #[allow(dead_code)]
     pub(crate) fn view_4d(
         &self,
         input: GgmlCpuTensor<'a>,
@@ -1956,7 +1900,6 @@ impl<'a> GgmlCpuGraphBuilder<'a> {
         self.new_tensor_checked(raw, "ggml_cpy")
     }
 
-    #[allow(dead_code)]
     pub(crate) fn cpy_into_view(
         &self,
         src: GgmlCpuTensor<'a>,
@@ -1970,7 +1913,6 @@ impl<'a> GgmlCpuGraphBuilder<'a> {
         self.new_tensor_checked(raw, "ggml_cpy")
     }
 
-    #[allow(dead_code)]
     pub(crate) fn set_rows(
         &self,
         dst: GgmlCpuTensor<'a>,
@@ -2104,7 +2046,6 @@ impl<'a> GgmlCpuGraphBuilder<'a> {
         self.new_tensor_checked(raw, "ggml_permute")
     }
 
-    #[allow(dead_code)]
     pub(crate) fn rope_ext(
         &self,
         input: GgmlCpuTensor<'a>,
@@ -2334,7 +2275,6 @@ impl<'a> GgmlCpuGraphBuilder<'a> {
     /// ggml validates this contract with native assertions. Keep those
     /// assertions behind this checked boundary so malformed model graphs fail
     /// closed instead of terminating the process.
-    #[allow(dead_code)]
     pub(crate) fn ssm_conv(
         &self,
         state_and_input: GgmlCpuTensor<'a>,
@@ -2366,7 +2306,6 @@ impl<'a> GgmlCpuGraphBuilder<'a> {
     ///
     /// Keep ggml's assertion-heavy contract behind this checked boundary so
     /// malformed model graphs fail closed rather than terminating the process.
-    #[allow(dead_code)]
     pub(crate) fn lstm_seq(
         &self,
         x: GgmlCpuTensor<'a>,

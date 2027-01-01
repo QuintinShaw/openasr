@@ -47,7 +47,6 @@ impl GgmlStaticTensorArenaUsage {
     }
 }
 
-#[allow(dead_code)]
 pub(super) enum GgmlWeightMaterialization {
     HostImported {
         source_identity: crate::ggml_runtime::StrongFileIdentity,
@@ -56,19 +55,16 @@ pub(super) enum GgmlWeightMaterialization {
         _pack_weight_residency: Option<PackWeightResidencyHandle>,
     },
     DeviceCopied {
-        lane: crate::models::native_execution_services::ExecutionLaneKey,
         _buffer: GgmlBackendBufferGuard,
     },
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum GgmlWeightMaterializationKind {
     HostImported,
     DeviceCopied,
 }
 
-#[allow(dead_code)]
 impl GgmlWeightMaterialization {
     fn kind(&self) -> GgmlWeightMaterializationKind {
         match self {
@@ -114,7 +110,6 @@ impl GgmlWeightMaterialization {
 }
 
 pub(super) struct GgmlLoadedWeightContextInner {
-    #[allow(dead_code)]
     pub(super) materialization: GgmlWeightMaterialization,
     pub(super) _context: GgmlContextGuard,
     tensors: HashMap<String, GgmlLoadedTensor>,
@@ -137,54 +132,9 @@ pub(crate) struct ResidentHostImportCapability {
     source_identity: crate::ggml_runtime::StrongFileIdentity,
 }
 
-/// Opaque proof that a real GGML device-copy allocation has been selected on
-/// one concrete execution lane. Only the backend seam can construct it.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub(crate) struct ResidentDeviceCopyCapability {
-    lane: crate::models::native_execution_services::ExecutionLaneKey,
-}
-
 impl GgmlLoadedWeightContext {
-    #[allow(dead_code)]
     pub(crate) fn resident_host_import_capability(&self) -> Option<ResidentHostImportCapability> {
         self.inner.materialization.host_import_capability()
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn resident_device_copy_capability(&self) -> Option<ResidentDeviceCopyCapability> {
-        match &self.inner.materialization {
-            GgmlWeightMaterialization::HostImported { .. } => None,
-            GgmlWeightMaterialization::DeviceCopied { lane, .. } => {
-                Some(ResidentDeviceCopyCapability { lane: lane.clone() })
-            }
-        }
-    }
-}
-
-impl ResidentHostImportCapability {
-    pub(crate) fn proves_preflight(
-        self,
-        preflight: &crate::ggml_runtime::GgufRuntimeSourcePreflight,
-    ) -> bool {
-        self.source_identity == preflight.runtime_source().strong_file_identity()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn for_test(source_identity: crate::ggml_runtime::StrongFileIdentity) -> Self {
-        Self { source_identity }
-    }
-}
-
-impl ResidentDeviceCopyCapability {
-    pub(crate) fn lane(&self) -> &crate::models::native_execution_services::ExecutionLaneKey {
-        &self.lane
-    }
-
-    #[cfg(test)]
-    pub(crate) fn for_test(
-        lane: crate::models::native_execution_services::ExecutionLaneKey,
-    ) -> Self {
-        Self { lane }
     }
 }
 
@@ -416,7 +366,6 @@ impl GgmlCpuGraphRunner {
             &preflight.runtime_source,
             &reader,
             self.backend.raw,
-            self.backend_kind,
             self.backend_kind.is_gpu_class() && self.scheduler.is_none(),
             Some(prefix),
         )
@@ -456,7 +405,6 @@ impl GgmlCpuGraphRunner {
             source,
             &reader,
             self.backend.raw,
-            self.backend_kind,
             require_direct_backend_matmul_support,
             None,
         )?;
@@ -535,7 +483,6 @@ impl GgmlLoadedWeightContext {
         source: &GgmlRuntimeSource,
         reader: &GgufTensorDataReader,
         backend: NonNull<c_void>,
-        backend_kind: GgmlCpuGraphBackend,
         require_direct_backend_matmul_support: bool,
         prefix: Option<&str>,
     ) -> Result<Self, GgmlCpuGraphError> {
@@ -601,9 +548,6 @@ impl GgmlLoadedWeightContext {
                 _pack_weight_residency: residency,
             },
             None => GgmlWeightMaterialization::DeviceCopied {
-                lane: crate::models::native_execution_services::current_execution_lane_key(
-                    backend_kind,
-                ),
                 _buffer: GgmlBackendBufferGuard::allocate_weights(context.raw, backend)?,
             },
         };
@@ -785,7 +729,6 @@ impl GgmlStaticTensorArena {
         self.new_tensor_2d_typed(ne0, ne1, ffi::GGML_TYPE_F32, tensor_name)
     }
 
-    #[allow(dead_code)]
     pub(crate) fn new_tensor_3d_f32(
         &self,
         ne0: usize,
@@ -796,7 +739,6 @@ impl GgmlStaticTensorArena {
         self.new_tensor_3d_typed(ne0, ne1, ne2, ffi::GGML_TYPE_F32, tensor_name)
     }
 
-    #[allow(dead_code)]
     pub(crate) fn new_tensor_3d_f16(
         &self,
         ne0: usize,
@@ -807,7 +749,6 @@ impl GgmlStaticTensorArena {
         self.new_tensor_3d_typed(ne0, ne1, ne2, ffi::GGML_TYPE_F16, tensor_name)
     }
 
-    #[allow(dead_code)]
     pub(crate) fn new_tensor_3d_typed(
         &self,
         ne0: usize,
@@ -836,7 +777,6 @@ impl GgmlStaticTensorArena {
         )
     }
 
-    #[allow(dead_code)]
     pub(crate) fn new_tensor_from_weight_payload(
         &self,
         payload: &GgufWeightTensorPayload<'_>,
@@ -890,7 +830,6 @@ impl GgmlStaticTensorArena {
         }
     }
 
-    #[allow(dead_code)]
     pub(crate) fn new_tensor_4d_f32(
         &self,
         ne0: usize,
@@ -902,7 +841,6 @@ impl GgmlStaticTensorArena {
         self.new_tensor_4d_typed(ne0, ne1, ne2, ne3, ffi::GGML_TYPE_F32, tensor_name)
     }
 
-    #[allow(dead_code)]
     pub(crate) fn new_tensor_4d_f16(
         &self,
         ne0: usize,
@@ -914,7 +852,6 @@ impl GgmlStaticTensorArena {
         self.new_tensor_4d_typed(ne0, ne1, ne2, ne3, ffi::GGML_TYPE_F16, tensor_name)
     }
 
-    #[allow(dead_code)]
     pub(crate) fn new_tensor_4d_typed(
         &self,
         ne0: usize,
@@ -1340,34 +1277,6 @@ impl GgmlStaticTensorArena {
         )
     }
 
-    pub(crate) fn set_f16_bits_slice_with_offset(
-        &mut self,
-        tensor: GgmlStaticTensor,
-        offset_elements: usize,
-        values: &[u16],
-        tensor_name: &'static str,
-    ) -> Result<(), GgmlCpuGraphError> {
-        self.ensure_backend_buffer()?;
-        let offset_bytes = offset_elements.checked_mul(F16_WIDTH_BYTES).ok_or(
-            GgmlCpuGraphError::UnsupportedInputs {
-                reason: "tensor byte offset overflow",
-            },
-        )?;
-        let expected = values.len().checked_mul(F16_WIDTH_BYTES).ok_or(
-            GgmlCpuGraphError::UnsupportedInputs {
-                reason: "tensor byte width overflow",
-            },
-        )?;
-        self.write_tensor_bytes_checked(
-            tensor,
-            values.as_ptr().cast::<c_void>(),
-            offset_bytes,
-            expected,
-            tensor_name,
-            true,
-        )
-    }
-
     pub(crate) fn set_bytes_slice_with_offset(
         &mut self,
         tensor: GgmlStaticTensor,
@@ -1423,7 +1332,6 @@ impl GgmlStaticTensorArena {
         Ok(values)
     }
 
-    #[allow(dead_code)]
     pub(crate) fn set_weight_tensor_from_payload(
         &mut self,
         tensor: GgmlStaticTensor,

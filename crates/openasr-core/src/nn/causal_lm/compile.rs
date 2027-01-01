@@ -1,30 +1,27 @@
-use super::config::qwen_llm_resolve_use_native_gqa_for_capability;
-use super::logits::Qwen3AsrLlmFusedLogitsHeadSpec;
+use super::logits::LlmFusedLogitsHeadSpec;
 use super::plan::{
     ProjectionWeightPlan, QwenWholeDecoderLayerPlan, VectorWeightPlan, required_tensor_metadata,
 };
 use super::{
-    CpuPrefill, DEFAULT_RMS_NORM_EPSILON, DenseProjectionLayout, LlmWeightHandle,
-    QWEN3_LLM_WHOLE_DECODE_GRAPH_SIZE, QkvStorageMode, Qwen3AsrLlmDecodeDims,
-    Qwen3AsrLlmFusedLogitsHeadHandles, Qwen3AsrLlmLayerWeightHandles, Qwen3AsrLlmTransformerError,
-    Qwen3AsrLlmWholeDecoderGraphExecutor, QwenDeviceTokenEmbedding, QwenLayerLoraSlots,
-    QwenPreparedDecoderGraphCompileRequest, QwenQkvExecutionMode, QwenQkvWeightHandles,
-    QwenWholeDecoderPlan, qwen_decoder_graph_config, qwen_llm_graph_context_bytes,
-    qwen_llm_uses_resident_kv_graph, resolve_qwen_family_production_kv_cache_policy,
+    CpuPrefill, DEFAULT_RMS_NORM_EPSILON, DenseProjectionLayout, LlmDecodeDims,
+    LlmFusedLogitsHeadHandles, LlmLayerWeightHandles, LlmTransformerError, LlmWeightHandle,
+    LlmWholeDecoderGraphExecutor, QWEN3_LLM_WHOLE_DECODE_GRAPH_SIZE, QkvStorageMode,
+    QwenDeviceTokenEmbedding, QwenPreparedDecoderGraphCompileRequest, QwenQkvExecutionMode,
+    QwenQkvWeightHandles, QwenWholeDecoderPlan, qwen_decoder_graph_config,
+    qwen_llm_graph_context_bytes, qwen_llm_uses_resident_kv_graph,
+    resolve_qwen_family_production_kv_cache_policy,
 };
 use crate::ggml_runtime::{
     GgmlCpuGraphBackend, GgmlCpuGraphConfig, GgmlCpuGraphError, GgmlCpuGraphRunner,
     GgmlDecodeReuseMode, GgmlFlashAttentionPrecision, GgmlStaticTensor, GgmlStaticTensorArena,
     GgufTensorDataReadError, GgufTensorDataReader, ResolvedFamilyRuntimeInput,
 };
-use crate::models::lora_adapter::{LoraSlot, ResolvedLoraAdapter, new_lora_slot_tensors};
 use crate::models::mapped_token_embedding::MappedTokenEmbeddingDeviceSpec;
 use crate::nn::decoder::LlmKvCacheSpec;
 
-// Worst-case arena handles per layer: norms/biases (5), split QKV (3), four
-// non-bindable projections, and seven two-tensor LoRA slots. Current Qwen3 ASR
-// packs use materially fewer; this bound also covers Qwen2-shaped adapters.
-const QWEN3_LLM_STATIC_TENSORS_PER_LAYER_MAX: usize = 26;
+// Worst-case arena handles per layer: norms and biases (7), split QKV (3),
+// and four non-bindable projections.
+const QWEN3_LLM_STATIC_TENSORS_PER_LAYER_MAX: usize = 14;
 
 const QWEN3_LLM_STATIC_TENSOR_FIXED_MARGIN: usize = 16;
 
@@ -47,7 +44,7 @@ pub(super) fn qwen_llm_weight_arena_context_bytes(
 }
 
 impl QwenWholeDecoderLayerPlan {
-    fn dims(&self) -> Result<Qwen3AsrLlmDecodeDims, GgmlCpuGraphError> {
+    fn dims(&self) -> Result<LlmDecodeDims, GgmlCpuGraphError> {
         if self.q.input_width != self.d_model
             || self.k.input_width != self.d_model
             || self.v.input_width != self.d_model
@@ -68,7 +65,7 @@ impl QwenWholeDecoderLayerPlan {
                 reason: "qwen whole-decoder plan has invalid q/kv head ratio",
             });
         }
-        Ok(Qwen3AsrLlmDecodeDims {
+        Ok(LlmDecodeDims {
             d_model: self.d_model,
             q_width: self.q.output_width,
             k_width: self.k.output_width,
@@ -79,9 +76,8 @@ impl QwenWholeDecoderLayerPlan {
         })
     }
 
-    pub(super) fn qkv_storage_mode(&self, force_split: bool) -> QkvStorageMode {
-        if !force_split
-            && self.q.layout == DenseProjectionLayout::OutputByInput
+    pub(super) fn qkv_storage_mode(&self) -> QkvStorageMode {
+        if self.q.layout == DenseProjectionLayout::OutputByInput
             && self.k.layout == DenseProjectionLayout::OutputByInput
             && self.v.layout == DenseProjectionLayout::OutputByInput
             && self.q.ggml_type == self.k.ggml_type
@@ -141,9 +137,8 @@ fn allocate_decode_layer_from_plan(
     arena: &mut GgmlStaticTensorArena,
     loaded: Option<&crate::ggml_runtime::GgmlLoadedWeightContext>,
     plan: &QwenWholeDecoderLayerPlan,
-    force_split_qkv: bool,
     qkv_execution_mode: QwenQkvExecutionMode,
-) -> Result<(Qwen3AsrLlmLayerWeightHandles, Qwen3AsrLlmDecodeDims), GgmlCpuGraphError> {
+) -> Result<(LlmLayerWeightHandles, LlmDecodeDims), GgmlCpuGraphError> {
     let dims = plan.dims()?;
     let has_qk_norm = plan.q_norm.is_some();
     if has_qk_norm != plan.k_norm.is_some() {
@@ -175,7 +170,7 @@ fn allocate_decode_layer_from_plan(
         .transpose()?;
     let ffn_norm = arena.new_tensor_2d_f32(plan.d_model, 1, "qwen_llm_decode_ffn_norm_weight")?;
     let qkv_storage_mode = match qkv_execution_mode {
-        QwenQkvExecutionMode::FusedArena => plan.qkv_storage_mode(force_split_qkv),
+        QwenQkvExecutionMode::FusedArena => plan.qkv_storage_mode(),
         QwenQkvExecutionMode::SplitLoaded => QkvStorageMode::Split,
     };
     let qkv = match qkv_storage_mode {
@@ -224,7 +219,7 @@ fn allocate_decode_layer_from_plan(
         }
     };
     Ok((
-        Qwen3AsrLlmLayerWeightHandles {
+        LlmLayerWeightHandles {
             attn_norm_weight: attn_norm,
             qkv,
             q_bias,
@@ -257,7 +252,6 @@ fn allocate_decode_layer_from_plan(
                 &plan.down,
                 "qwen_llm_decode_down_weight",
             )?,
-            lora: QwenLayerLoraSlots::default(),
         },
         dims,
     ))
@@ -372,7 +366,7 @@ fn upload_fused_qkv_from_plan(
 fn upload_decode_layer_from_plan(
     reader: &GgufTensorDataReader,
     arena: &mut GgmlStaticTensorArena,
-    handles: &Qwen3AsrLlmLayerWeightHandles,
+    handles: &LlmLayerWeightHandles,
     plan: &QwenWholeDecoderLayerPlan,
 ) -> Result<usize, GgmlCpuGraphError> {
     let mut peak_staging_bytes = 0usize;
@@ -498,104 +492,18 @@ fn map_tensor_read_error_to_graph(error: GgufTensorDataReadError) -> GgmlCpuGrap
     }
 }
 
-fn map_transformer_error_to_graph(_error: Qwen3AsrLlmTransformerError) -> GgmlCpuGraphError {
+fn map_transformer_error_to_graph(_error: LlmTransformerError) -> GgmlCpuGraphError {
     GgmlCpuGraphError::UnsupportedInputs {
         reason: "qwen whole-decoder tensor metadata changed after planning",
     }
 }
 
-/// Allocate LoRA A/B slots for one layer into the arena. Payloads remain owned
-/// by the adapter and are uploaded by reference only after every arena tensor
-/// has been declared; construction never clones all layer payloads into a
-/// second pending-upload collection.
-///
-/// This must run during Pass 1 (before any upload), because allocating tensors
-/// after the first upload freezes the backend buffer.
-///
-/// Target names come from the caller (the loaded projection's own recorded
-/// pack names), not a family-fixed scheme -- the same "callers own their
-/// family's tensor-naming scheme" rule `allocate_decode_layer_tensors` follows
-/// for the zero-copy re-bind names above. `llm_layer_tensor_names(layer_index)`
-/// only matches qwen3-asr's own `blk.N.*` on-disk names; a differently-prefixed
-/// family's pack (e.g. firered-llm's `llm.blk.N.*`) would silently look up the
-/// wrong LoRA target and drop the adapter for that tensor.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn allocate_layer_lora_slots(
-    arena: &GgmlStaticTensorArena,
-    adapter: Option<&ResolvedLoraAdapter>,
-    attn_q_name: &str,
-    attn_k_name: &str,
-    attn_v_name: &str,
-    attn_output_name: &str,
-    ffn_gate_name: &str,
-    ffn_up_name: &str,
-    ffn_down_name: &str,
-) -> Result<QwenLayerLoraSlots, GgmlCpuGraphError> {
-    let Some(adapter) = adapter else {
-        return Ok(QwenLayerLoraSlots::default());
-    };
-    let mut slots = QwenLayerLoraSlots::default();
-    // Allocate one LoRA slot for `target_name`, pushing the upload payload.
-    let maybe_slot = |target_name: &str| -> Result<Option<LoraSlot>, GgmlCpuGraphError> {
-        let Some(target) = adapter.target(target_name) else {
-            return Ok(None);
-        };
-        let slot = new_lora_slot_tensors(arena, target, "qwen_lora_a", "qwen_lora_b")?;
-        Ok(Some(slot))
-    };
-    slots.attn_q = maybe_slot(attn_q_name)?;
-    slots.attn_k = maybe_slot(attn_k_name)?;
-    slots.attn_v = maybe_slot(attn_v_name)?;
-    slots.attn_output = maybe_slot(attn_output_name)?;
-    slots.ffn_gate = maybe_slot(ffn_gate_name)?;
-    slots.ffn_up = maybe_slot(ffn_up_name)?;
-    slots.ffn_down = maybe_slot(ffn_down_name)?;
-    Ok(slots)
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(super) fn upload_layer_lora_slots(
-    arena: &mut GgmlStaticTensorArena,
-    adapter: Option<&ResolvedLoraAdapter>,
-    slots: &QwenLayerLoraSlots,
-    attn_q_name: &str,
-    attn_k_name: &str,
-    attn_v_name: &str,
-    attn_output_name: &str,
-    ffn_gate_name: &str,
-    ffn_up_name: &str,
-    ffn_down_name: &str,
-) -> Result<(), GgmlCpuGraphError> {
-    let Some(adapter) = adapter else {
-        return Ok(());
-    };
-    for (slot, target_name) in [
-        (slots.attn_q, attn_q_name),
-        (slots.attn_k, attn_k_name),
-        (slots.attn_v, attn_v_name),
-        (slots.attn_output, attn_output_name),
-        (slots.ffn_gate, ffn_gate_name),
-        (slots.ffn_up, ffn_up_name),
-        (slots.ffn_down, ffn_down_name),
-    ] {
-        let Some(slot) = slot else { continue };
-        let target = adapter
-            .target(target_name)
-            .ok_or(GgmlCpuGraphError::UnsupportedInputs {
-                reason: "allocated qwen LoRA slot lost its adapter target",
-            })?;
-        arena.set_f32_slice(slot.a, &target.a_values, "qwen_lora_a")?;
-        arena.set_f32_slice(slot.b_scaled, &target.b_scaled_values, "qwen_lora_b")?;
-    }
-    Ok(())
-}
-
 pub(super) fn allocate_fused_logits_head_tensors(
     arena: &mut GgmlStaticTensorArena,
     loaded: Option<&crate::ggml_runtime::GgmlLoadedWeightContext>,
-    dims: Qwen3AsrLlmDecodeDims,
-    spec: &Qwen3AsrLlmFusedLogitsHeadSpec<'_>,
-) -> Result<Qwen3AsrLlmFusedLogitsHeadHandles, GgmlCpuGraphError> {
+    dims: LlmDecodeDims,
+    spec: &LlmFusedLogitsHeadSpec<'_>,
+) -> Result<LlmFusedLogitsHeadHandles, GgmlCpuGraphError> {
     if spec.d_model != dims.d_model {
         return Err(GgmlCpuGraphError::UnsupportedInputs {
             reason: "fused logits head hidden width mismatch",
@@ -630,7 +538,7 @@ pub(super) fn allocate_fused_logits_head_tensors(
             )?),
         };
 
-    Ok(Qwen3AsrLlmFusedLogitsHeadHandles {
+    Ok(LlmFusedLogitsHeadHandles {
         vocab_size: spec.vocab_size,
         rms_norm_epsilon: spec.rms_norm_epsilon,
         output_norm_weight,
@@ -640,8 +548,8 @@ pub(super) fn allocate_fused_logits_head_tensors(
 
 pub(super) fn upload_fused_logits_head_weights(
     arena: &mut GgmlStaticTensorArena,
-    handles: &Qwen3AsrLlmFusedLogitsHeadHandles,
-    spec: &Qwen3AsrLlmFusedLogitsHeadSpec<'_>,
+    handles: &LlmFusedLogitsHeadHandles,
+    spec: &LlmFusedLogitsHeadSpec<'_>,
 ) -> Result<(), GgmlCpuGraphError> {
     arena.set_f32_slice(
         handles.output_norm_weight,
@@ -670,7 +578,7 @@ pub(super) fn upload_fused_logits_head_weights(
 /// this function never walks family metadata or tensor-name tables.
 pub(crate) fn compile_qwen_whole_decoder_graph_from_prepared_plan(
     request: QwenPreparedDecoderGraphCompileRequest<'_>,
-) -> Result<Qwen3AsrLlmWholeDecoderGraphExecutor, GgmlCpuGraphError> {
+) -> Result<LlmWholeDecoderGraphExecutor, GgmlCpuGraphError> {
     let graph_config = qwen_decoder_graph_config(request.resolved_runtime.backend());
     compile_qwen_whole_decoder_graph_from_prepared_plan_with_config(request, graph_config)
 }
@@ -681,7 +589,7 @@ pub(crate) fn compile_qwen_whole_decoder_graph_from_prepared_plan(
 /// infer a provider from a coarse `Gpu` backend or a backend name.
 pub(crate) fn compile_qwen_whole_decoder_graph_from_prepared_plan_with_native_gqa(
     request: QwenPreparedDecoderGraphCompileRequest<'_>,
-) -> Result<Qwen3AsrLlmWholeDecoderGraphExecutor, GgmlCpuGraphError> {
+) -> Result<LlmWholeDecoderGraphExecutor, GgmlCpuGraphError> {
     let graph_config = qwen_decoder_graph_config(request.resolved_runtime.backend());
     compile_qwen_whole_decoder_graph_from_prepared_plan_with_config_and_native_gqa(
         request,
@@ -697,7 +605,7 @@ pub(crate) fn compile_qwen_whole_decoder_graph_from_prepared_plan_with_native_gq
 pub(crate) fn compile_qwen_whole_decoder_graph_from_prepared_plan_with_config(
     request: QwenPreparedDecoderGraphCompileRequest<'_>,
     graph_config: GgmlCpuGraphConfig,
-) -> Result<Qwen3AsrLlmWholeDecoderGraphExecutor, GgmlCpuGraphError> {
+) -> Result<LlmWholeDecoderGraphExecutor, GgmlCpuGraphError> {
     compile_qwen_whole_decoder_graph_from_prepared_plan_with_config_and_native_gqa(
         request,
         graph_config,
@@ -710,18 +618,17 @@ pub(crate) fn compile_qwen_whole_decoder_graph_from_prepared_plan_with_config(
 pub(crate) fn compile_qwen_whole_decoder_graph_from_prepared_plan_with_config_and_native_gqa(
     request: QwenPreparedDecoderGraphCompileRequest<'_>,
     graph_config: GgmlCpuGraphConfig,
-) -> Result<Qwen3AsrLlmWholeDecoderGraphExecutor, GgmlCpuGraphError> {
+) -> Result<LlmWholeDecoderGraphExecutor, GgmlCpuGraphError> {
     if graph_config.backend != request.resolved_runtime.backend() {
         return Err(GgmlCpuGraphError::UnsupportedInputs {
             reason: "prepared decoder graph config backend does not match resolved runtime",
         });
     }
-    Qwen3AsrLlmWholeDecoderGraphExecutor::new_from_plan_with_adapter_and_native_gqa(
+    LlmWholeDecoderGraphExecutor::compile_from_plan(
         request.plan,
         request.rms_norm_epsilon,
         request.fused_logits_head,
         request.token_embedding,
-        None,
         request.preflight,
         graph_config,
         request.resolved_runtime,
@@ -744,13 +651,13 @@ pub(crate) fn compile_qwen_whole_decoder_graph_from_prepared_plan_with_config_an
     )
 }
 
-impl Qwen3AsrLlmWholeDecoderGraphExecutor {
+impl LlmWholeDecoderGraphExecutor {
     // Used by aggregate candidate memory quotes.
     pub(crate) fn quoted_retained_system_memory_bytes(layer_count: usize) -> Result<u64, String> {
         let mut bytes = crate::models::system_memory_owner::SystemMemoryCapacity::default();
         bytes.add_usize(
             layer_count
-                .checked_mul(std::mem::size_of::<Qwen3AsrLlmLayerWeightHandles>())
+                .checked_mul(std::mem::size_of::<LlmLayerWeightHandles>())
                 .ok_or_else(|| "qwen decoder layer-handle quote overflowed".to_string())?,
             "qwen resident decoder layer handles",
         )?;
@@ -784,22 +691,19 @@ impl Qwen3AsrLlmWholeDecoderGraphExecutor {
         self.use_native_gqa
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn new_from_plan_with_preflight_and_lora_for_qwen(
+    pub(crate) fn new_from_plan_for_qwen(
         plan: &QwenWholeDecoderPlan,
         preflight: &crate::ggml_runtime::GgufRuntimeSourcePreflight,
-        fused_logits_head: Option<Qwen3AsrLlmFusedLogitsHeadSpec<'_>>,
+        fused_logits_head: Option<LlmFusedLogitsHeadSpec<'_>>,
         token_embedding: Option<MappedTokenEmbeddingDeviceSpec<'_>>,
-        adapter: Option<&ResolvedLoraAdapter>,
         resolved_runtime: ResolvedFamilyRuntimeInput,
         qkv_execution_mode: QwenQkvExecutionMode,
     ) -> Result<Self, GgmlCpuGraphError> {
-        Self::new_from_plan_with_adapter_and_native_gqa(
+        Self::compile_from_plan(
             plan,
             DEFAULT_RMS_NORM_EPSILON,
             fused_logits_head,
             token_embedding,
-            adapter,
             preflight,
             qwen_decoder_graph_config(resolved_runtime.backend()),
             resolved_runtime,
@@ -842,33 +746,12 @@ impl Qwen3AsrLlmWholeDecoderGraphExecutor {
         )
     }
 
-    pub(crate) fn new_from_plan_with_preflight_and_token_embedding_for_qwen(
-        plan: &QwenWholeDecoderPlan,
-        preflight: &crate::ggml_runtime::GgufRuntimeSourcePreflight,
-        token_embedding: MappedTokenEmbeddingDeviceSpec<'_>,
-        resolved_runtime: ResolvedFamilyRuntimeInput,
-        qkv_execution_mode: QwenQkvExecutionMode,
-    ) -> Result<Self, GgmlCpuGraphError> {
-        Self::new_from_plan_with_adapter_and_native_gqa(
-            plan,
-            DEFAULT_RMS_NORM_EPSILON,
-            None,
-            Some(token_embedding),
-            None,
-            preflight,
-            qwen_decoder_graph_config(resolved_runtime.backend()),
-            resolved_runtime,
-            qkv_execution_mode,
-        )
-    }
-
     #[allow(clippy::too_many_arguments)]
-    fn new_from_plan_with_adapter_and_native_gqa(
+    fn compile_from_plan(
         plan: &QwenWholeDecoderPlan,
         rms_norm_epsilon: f32,
-        fused_logits_head: Option<Qwen3AsrLlmFusedLogitsHeadSpec<'_>>,
+        fused_logits_head: Option<LlmFusedLogitsHeadSpec<'_>>,
         token_embedding: Option<MappedTokenEmbeddingDeviceSpec<'_>>,
-        adapter: Option<&ResolvedLoraAdapter>,
         preflight: &crate::ggml_runtime::GgufRuntimeSourcePreflight,
         graph_config: GgmlCpuGraphConfig,
         resolved_runtime: ResolvedFamilyRuntimeInput,
@@ -892,9 +775,7 @@ impl Qwen3AsrLlmWholeDecoderGraphExecutor {
         let mut config = graph_config;
         config.graph_size = QWEN3_LLM_WHOLE_DECODE_GRAPH_SIZE;
         config.context_bytes = qwen_llm_graph_context_bytes();
-        let use_native_gqa = qwen_llm_resolve_use_native_gqa_for_capability(
-            resolved_runtime.native_gqa_capability(),
-        );
+        let use_native_gqa = resolved_runtime.native_gqa_capability().is_validated();
         let runner = GgmlCpuGraphRunner::new(config)?;
         let loaded = Some(runner.load_gguf_weight_context_from_preflight(preflight)?);
         let mut arena = runner
@@ -903,30 +784,14 @@ impl Qwen3AsrLlmWholeDecoderGraphExecutor {
         let mut dims = None;
 
         // Declaration pass. No payload is read and no backend buffer is
-        // allocated until every base, LoRA and fused-head tensor exists.
+        // allocated until every layer and fused-head tensor exists.
         for layer_plan in &plan.layers {
-            let layer_lora = allocate_layer_lora_slots(
-                &arena,
-                adapter,
-                &layer_plan.q.tensor_name,
-                &layer_plan.k.tensor_name,
-                &layer_plan.v.tensor_name,
-                &layer_plan.output.tensor_name,
-                &layer_plan.gate.tensor_name,
-                &layer_plan.up.tensor_name,
-                &layer_plan.down.tensor_name,
-            )?;
-            let force_split_qkv = layer_lora.attn_q.is_some()
-                || layer_lora.attn_k.is_some()
-                || layer_lora.attn_v.is_some();
-            let (mut handles, layer_dims) = allocate_decode_layer_from_plan(
+            let (handles, layer_dims) = allocate_decode_layer_from_plan(
                 &mut arena,
                 loaded.as_ref(),
                 layer_plan,
-                force_split_qkv,
                 qkv_execution_mode,
             )?;
-            handles.lora = layer_lora;
             match dims {
                 None => dims = Some(layer_dims),
                 Some(existing) if existing != layer_dims => {
@@ -993,30 +858,17 @@ impl Qwen3AsrLlmWholeDecoderGraphExecutor {
         // Materialization pass. Direct projections are borrowed from the mmap
         // and uploaded without a host copy. Fallback projections and vectors
         // are loaded one at a time and dropped before advancing to the next
-        // tensor/layer. LoRA values remain owned by `adapter` and are likewise
-        // uploaded by reference, never cloned into a pending list.
+        // tensor/layer.
         let mut materialization_peak_staging_bytes = 0usize;
         for (layer_plan, handles) in plan.layers.iter().zip(&layers) {
             materialization_peak_staging_bytes = materialization_peak_staging_bytes.max(
                 upload_decode_layer_from_plan(&reader, &mut arena, handles, layer_plan)?,
             );
-            upload_layer_lora_slots(
-                &mut arena,
-                adapter,
-                &handles.lora,
-                &layer_plan.q.tensor_name,
-                &layer_plan.k.tensor_name,
-                &layer_plan.v.tensor_name,
-                &layer_plan.output.tensor_name,
-                &layer_plan.gate.tensor_name,
-                &layer_plan.up.tensor_name,
-                &layer_plan.down.tensor_name,
-            )?;
         }
         let mut executor = Self {
             reuse: None,
             device_token_embedding,
-            cpu_prefill: CpuPrefill::Chunked,
+            cpu_prefill: CpuPrefill::DEFAULT_CHUNKED,
             loaded,
             runner,
             arena,

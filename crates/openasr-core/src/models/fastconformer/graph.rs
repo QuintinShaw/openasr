@@ -1,15 +1,4 @@
-//! Shared FastConformer encoder graph: arena alloc/upload/bind plumbing, the
-//! dw-striding subsampling prelude, and the conformer layer loop, carried
-//! over byte-for-byte from `parakeet_ctc::encoder_graph` /
-//! `parakeet_tdt::encoder_graph` (which built the identical graph shape).
-//!
-//! What is intentionally NOT here: the tail (CTC head vs. joint encoder
-//! projection matmul + output), the family's mel/output struct names, and
-//! the family's own error type. [`FastConformerEncoderCore::build`] takes
-//! the tail as a pair of declare/upload closures so the "declare every arena
-//! tensor, THEN upload every value" ordering the arena requires (the first
-//! `set_*_slice` call freezes further `new_tensor_*` allocation) stays
-//! intact across the family-specific tail tensors too.
+//! FastConformer encoder graph construction and execution.
 
 use crate::ggml_runtime::{
     ArenaAllocError, GgmlCpuGraphBuilder, GgmlCpuGraphConfig, GgmlCpuGraphError,
@@ -40,12 +29,6 @@ const CONFORMER_MACARON_SCALE: f32 = 0.5;
 pub(crate) const SUBSAMPLING_KERNEL: usize = 3;
 pub(crate) const SUBSAMPLING_STRIDE: usize = 2;
 pub(crate) const SUBSAMPLING_PADDING: usize = 1;
-
-enum RuntimeWeightSource<'a> {
-    Verified(&'a GgufRuntimeSourcePreflight),
-    #[cfg(test)]
-    Synthetic,
-}
 
 pub(crate) fn conv_out_dim(input: usize) -> usize {
     (input + 2 * SUBSAMPLING_PADDING - SUBSAMPLING_KERNEL) / SUBSAMPLING_STRIDE + 1
@@ -362,7 +345,6 @@ pub(crate) struct FastConformerEncoderCore {
     // soundness relies on neither `arena` nor `runner` dereferencing weight
     // memory on drop. Never read directly -- it exists to keep the mapping
     // alive.
-    #[allow(dead_code)]
     pub(crate) loaded_weights: Option<GgmlLoadedWeightContext>,
     pub(crate) arena: GgmlStaticTensorArena,
     pub(crate) relative_position_inverse_timescales: GgmlStaticTensor,
@@ -397,37 +379,7 @@ impl FastConformerEncoderCore {
             graph_config,
             tail_static_tensor_count,
             d_model,
-            RuntimeWeightSource::Verified(runtime_preflight),
-            subsampling,
-            layers,
-            declare_tail,
-            upload_tail,
-        )
-    }
-
-    #[cfg(test)]
-    #[allow(dead_code)]
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn build_synthetic<E, T>(
-        graph_config: GgmlCpuGraphConfig,
-        tail_static_tensor_count: usize,
-        d_model: usize,
-        subsampling: &[NamedTensor],
-        layers: &[FastConformerLayerWeights],
-        declare_tail: impl FnOnce(
-            &GgmlStaticTensorArena,
-            Option<&GgmlLoadedWeightContext>,
-        ) -> Result<T, E>,
-        upload_tail: impl FnOnce(&mut GgmlStaticTensorArena, &T) -> Result<(), E>,
-    ) -> Result<(Self, T), E>
-    where
-        E: FastConformerGraphError,
-    {
-        Self::build_impl(
-            graph_config,
-            tail_static_tensor_count,
-            d_model,
-            RuntimeWeightSource::Synthetic,
+            runtime_preflight,
             subsampling,
             layers,
             declare_tail,
@@ -440,7 +392,7 @@ impl FastConformerEncoderCore {
         mut graph_config: GgmlCpuGraphConfig,
         tail_static_tensor_count: usize,
         d_model: usize,
-        runtime_source: RuntimeWeightSource<'_>,
+        runtime_preflight: &GgufRuntimeSourcePreflight,
         subsampling: &[NamedTensor],
         layers: &[FastConformerLayerWeights],
         declare_tail: impl FnOnce(
@@ -468,15 +420,11 @@ impl FastConformerEncoderCore {
         // Bind the 2-D linears zero-copy from the mmap'd pack (no f32
         // dequantize-to-host, no arena upload). Fails closed below if the
         // load failed but a bindable weight's host payload was dropped.
-        let loaded_weights = match runtime_source {
-            RuntimeWeightSource::Verified(preflight) => Some(
-                runner
-                    .load_gguf_weight_context_from_preflight(preflight)
-                    .map_err(|source| E::graph_build_failed("load_gguf_weight_context", source))?,
-            ),
-            #[cfg(test)]
-            RuntimeWeightSource::Synthetic => None,
-        };
+        let loaded_weights = Some(
+            runner
+                .load_gguf_weight_context_from_preflight(runtime_preflight)
+                .map_err(|source| E::graph_build_failed("load_gguf_weight_context", source))?,
+        );
         let loaded = loaded_weights.as_ref();
         if d_model == 0 || !d_model.is_multiple_of(2) {
             return Err(E::shape(format!(
@@ -617,8 +565,7 @@ impl FastConformerEncoderCore {
 
 /// Scalar knobs the shared subsampling + conformer stack needs, mapped from
 /// each family's own execution-metadata struct. `scale_input` is the one
-/// checkpoint-dependent knob: parakeet-ctc's HF conversion always scales
-/// (`true`); parakeet-tdt-0.6b-v3's does not (metadata-driven).
+/// checkpoint-dependent option determined by pack metadata.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct FastConformerStackConfig {
     pub hidden_size: usize,

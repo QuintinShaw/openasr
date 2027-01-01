@@ -9,8 +9,6 @@
 //! `tp.norm` (no CTC head) -- it outputs hidden states, not `[vocab, frames]`
 //! CTC logits.
 
-#![allow(dead_code)]
-
 use crate::ggml_runtime::{
     ArenaAllocError, GgmlCpuGraphConfig, GgmlCpuGraphError, GgmlCpuGraphRunner,
     GgmlLoadedWeightContext, GgmlStaticTensor, GgmlStaticTensorArena, GgufTensorDataReadError,
@@ -276,7 +274,7 @@ struct LayerArena {
 pub(crate) struct FunasrNanoEncoderGraph {
     metadata: FunasrNanoEncoderMetadata,
     runner: GgmlCpuGraphRunner,
-    loaded_weights: Option<GgmlLoadedWeightContext>,
+    _loaded_weights: Option<GgmlLoadedWeightContext>,
     arena: GgmlStaticTensorArena,
     enc_layers: Vec<LayerArena>,
     tp_layers: Vec<LayerArena>,
@@ -287,16 +285,13 @@ pub(crate) struct FunasrNanoEncoderGraph {
 }
 
 impl FunasrNanoEncoderGraph {
-    pub(crate) fn graph_lane(&self) -> (crate::ggml_runtime::GgmlCpuGraphBackend, bool) {
-        (self.runner.backend_kind(), self.runner.uses_scheduler())
-    }
-
-    pub(crate) fn loaded_weight_binding_identity(
-        &self,
-    ) -> Option<crate::ggml_runtime::GgmlLoadedWeightBindingIdentity> {
-        self.loaded_weights
-            .as_ref()
-            .map(|loaded| self.runner.loaded_weight_binding_identity(loaded))
+    #[cfg(test)]
+    pub(crate) fn shares_loaded_weights(&self, other: &GgmlLoadedWeightContext) -> bool {
+        // The CPU runners can have distinct backend handles over one context.
+        self._loaded_weights.as_ref().is_some_and(|loaded| {
+            self.runner.loaded_weight_binding_identity(loaded)
+                == self.runner.loaded_weight_binding_identity(other)
+        })
     }
 
     pub(crate) fn new_from_preflight(
@@ -386,7 +381,7 @@ impl FunasrNanoEncoderGraph {
         Ok(Self {
             metadata,
             runner,
-            loaded_weights,
+            _loaded_weights: loaded_weights,
             arena,
             enc_layers: enc_handles,
             tp_layers: tp_handles,

@@ -20,7 +20,7 @@ pub const MAX_PHRASE_BIAS_BOOST: f32 = 20.0;
 /// positive boosts are additionally gated on acoustic plausibility; see
 /// `apply_phrase_bias_to_logits` in `models::phrase_bias_decode`.
 ///
-/// CTC families (sensevoice / parakeet-ctc / wav2vec2-ctc) decode hotwords
+/// CTC families (sensevoice / dolphin) decode hotwords
 /// through a prefix-beam search with a context graph instead
 /// (`models::ctc_prefix_beam`); there the value is the per-matched-token context
 /// climb. For CTC, boosts up to ~10 are the recommended range: the measured CJK

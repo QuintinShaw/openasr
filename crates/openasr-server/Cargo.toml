@@ -15,13 +15,12 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(fuzzing)'] }
 [features]
 ## Loopback TLS+pairing fixture for dependent crates' integration tests.
 ## Not a product API; do not enable in release builds.
-test-support = []
+test-support = ["openasr-core/testing"]
 ## Accelerator backends — forwarded 1:1 to openasr-core so `serve --backend
 ## native` can run on GPU when the binary is built with the matching feature.
 cuda = ["openasr-core/cuda"]
 vulkan = ["openasr-core/vulkan"]
 hip = ["openasr-core/hip"]
-sycl = ["openasr-core/sycl"]
 openmp = ["openasr-core/openmp"]
 native = ["openasr-core/native"]
 
@@ -40,11 +39,14 @@ hex.workspace = true
 sha2.workspace = true
 tempfile.workspace = true
 time.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["fs", "io-util"] }
 tokio-rustls = { workspace = true, features = ["logging", "tls12"] }
 tokio-stream.workspace = true
 
 [dev-dependencies]
+# Integration tests link the library without cfg(test). Opt only test builds
+# into the same activation controls used by the in-crate tests.
+openasr-server = { workspace = true, features = ["test-support"] }
 # Enable the `testing` fixtures, and (for this crate's HTTP wire golden test
 # only) openasr-core's `ts-export` feature. `cfg(test)` inside openasr-core
 # itself would only fire when openasr-core is compiled as *its own* test

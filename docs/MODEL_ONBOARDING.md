@@ -6,7 +6,7 @@ handoffs. A scoped PR can land independently of the overall integration.
 Full onboarding includes technical readiness for publication unless explicitly
 scoped otherwise. Only the owner can reduce the agreed target.
 
-Start with the [architecture](../ARCHITECTURE.md) and the [Canary adapter](../crates/openasr-core/src/models/canary/).
+Start with the [architecture](ARCHITECTURE.md) and the [Moonshine adapter](../crates/openasr-core/src/models/moonshine/).
 
 The architectural model is **one inventory row plus a narrow family adapter**:
 shared `nn/` blocks, decode/cancel drivers, runtime ownership, and backend
@@ -20,12 +20,20 @@ Families are onboarded across several orchestration shapes:
 
 - `Seq2SeqEncoderDecoder` — Whisper (hand-written reference, the bit-identity
   regression gate), Cohere Transcribe (data-driven composer), Moonshine
-  (dedicated executor), FireRedASR-AED (Conformer encoder + Transformer
-  decoder, no CTC branch, dedicated executor).
-- `LlmDecoder` — Qwen3-ASR (data-driven composer).
-- `Ctc` (non-autoregressive encoder + CTC head) — Parakeet-CTC and wav2vec2-CTC
-  (`+data2vec`), dedicated executors; SenseVoice (SAN-M/DFSMN encoder with a
-  20-block tp stage and a 4-token prompt splice), dedicated executor.
+  (dedicated waveform and rotary-attention graphs), FireRedASR-AED (Conformer
+  encoder + Transformer decoder, no CTC branch). These families share stage
+  ownership and a width-one decode session.
+- `LlmDecoder` — Qwen3-ASR, FunASR-Nano, FireRedASR2-LLM, MiMo-ASR, and
+  MOSS-Transcribe-Diarize share a serial session and a single backend KV
+  buffer per sequence. The admitted graph policy selects a growing or fixed
+  span; each family retains its prompt and decode policy.
+  Forced alignment uses a separate stateless graph. Qwen3-ASR places
+  request context in the system turn and keeps the user turn audio-only.
+  Each slice reuses the request context, not the transcript of any previous
+  slice. Rumble-2-Flash retains its own control tokens and prompt policy.
+- `Ctc` (non-autoregressive encoder + CTC head) — SenseVoice (SAN-M/DFSMN
+  encoder with a 20-block tp stage and a 4-token prompt splice), dedicated
+  executor.
 - Joint CTC + attention (E-Branchformer encoder + CTC head + Transformer
   decoder rescoring) — Dolphin, a dedicated executor over the WeNet recipe.
 - Transducer (Zipformer2 encoder + RNN-T decoder/joiner) — X-ASR, a dedicated
@@ -57,7 +65,14 @@ implementation details; the lifecycle and descriptor contracts are normative:
   output path, execute requests carry the proof, and the direct-path ingress
   converts an untrusted candidate exactly once at the seam.
 - The shared greedy decode loop, driven by your one step-executor impl
-  (`models/seq2seq_greedy_decode.rs`).
+  (`models/seq2seq_greedy_decode.rs`). Exhausting the token budget returns the
+  selected prefix and available scores, marked `BudgetExhausted`; cancellation,
+  graph failure, and tokenizer failure still return errors.
+  For a width-one encoder-decoder, `ModelExecutor` runs the encoder once on the
+  same native owner as the decoder. `Seq2SeqDecodeSession` prepares cross
+  attention from that output, submits the initial prompt once, and appends only
+  the latest token thereafter. KV stays on the calculation backend; the shared
+  driver does not mirror it on the host.
 - The decode policy (stop tokens, suppression, text post-processing) embedded in
   the row's typed decode-driver strategy. Reusable policy constants live in
   `models/decode_policy_component_registry.rs`; there is no separate family map.
@@ -116,11 +131,8 @@ The execution facet also requires explicit typed capability choices:
 
 - `phrase_bias`: `Unsupported`, `Always`, `PromptOnly`, or `RequiresTensor { tensor_name }`;
   the last case is valid only when pack preflight proves that tensor exists.
-- `adapter_binding`: `Unsupported` or the concrete executable binding strategy
-  implemented by the family executor. Dispatch cross-checks both sides; a bool
-  cannot self-certify support.
 - `word_timestamps`: `DecodeInvariant` or `DecodeSensitive`.
-- `prepared_runtime`: `FamilyOwned` or an existing shared reusable component.
+- `prepared_runtime`: the v1 inventory retains this field for compatibility; built-in families emit `family-owned`.
 
 These fields replace runtime family-id whitelists and branches. A new family
 that reuses an existing component must not edit a central family match; only a
@@ -133,7 +145,7 @@ There is no unlabeled absence or `Default` escape. Startup validation and the
 family conformance audit fail closed on dangling ids, duplicate keys,
 shape/block mismatches, missing policies, or a missing dedicated reason.
 
-The migration reference order is FunASR-Nano (pack contract), Parakeet-CTC
+The migration reference order is FunASR-Nano (pack contract), SenseVoice
 (shared CTC path), Qwen3-ASR (autoregressive/KV path), and Parakeet-TDT
 (dedicated-topology boundary). Follow that order when choosing examples for a
 new contributor guide or migration.
@@ -252,6 +264,11 @@ Python metadata scanner or copy path; the CLI owns copy, sync, verification,
 read-only sealing, and cleanup of invalid stages. The receipt is data-only
 release evidence, not a replacement for the in-process `VerifiedPack` proof.
 
+Run `cargo xtask family conformance --profile-id <profile-id>` once for the
+weight-free checks: inventory drift, `cargo nextest run --workspace`, publish-model
+Python tests, catalog regeneration (`--check`), and static GPU weight placement.
+The optional ID must match a registered profile; it does not limit the checks.
+
 Conformance obligations have two distinct gates. Omitting a typed conformance
 profile or gate declaration is a compile-time/weight-free-CI failure. Real
 weights, backend smoke, and benchmark receipts remain release/manual gates
@@ -271,15 +288,14 @@ After the pack gate, gate the execution result byte-identically:
 If you extend or refactor an existing working family, you MUST prove byte-identity
 against a baseline: qwen
 golden-diff, cohere stash-diff. A brand-new family has no prior golden, so add it
-to the bench-suite (`perf/suite.toml`) and freeze its first transcript as the
-reference. Then run the [keep-quantized self-check](#self-check-after-publishing)
+to the family regression cases and freeze its first transcript as the reference. Then run the [keep-quantized self-check](#self-check-after-publishing)
 on the rendered card.
 
 **Byte-identity is necessary but not sufficient.** A golden/parity fixture
 proves the *numbers* are right; it says nothing about which backend actually
 computed them, because ggml produces the same output on CPU or GPU. Run the
 [GPU weight placement gate](../scripts/gpu-weight-placement-gate.sh) as well --
-`scripts/gpu-weight-placement-gate.sh` plus a one-shot `GGML_SCHED_DEBUG=2`
+the static check included in `family conformance` plus a one-shot `GGML_SCHED_DEBUG=2`
 real forward pass -- so a new encoder/decoder that quietly uploads its weights
 per-request (and is therefore pinned to CPU under any GPU backend) doesn't
 pass review on golden-diff output alone. This is exactly how Dolphin's and
@@ -441,7 +457,11 @@ re-derive state that never changes between requests against the same pack — th
 is what mimo-asr did before its `MimoAsrPreparedRuntime` cache, and what granite
 did before it was caught.
 
-Follow [Canary's CPU session](../crates/openasr-core/src/models/canary/cpu_session.rs).
+For snapshot CTC, follow [SenseVoice and Dolphin's shared executor](../crates/openasr-core/src/models/ctc_executor.rs).
+Implement the family frontend, encoder, and decode stages. `ModelExecutor`
+owns admission, cancellation, and thread-affine graphs. Only sealed installed
+generations can return to an idle pool. Keep this path separate from
+frame-synchronous streaming with cross-chunk acoustic state.
 Use the injected `NativeExecutionServices` and `SealedModelCache` for immutable
 `LoadedModel` state. Key reuse by verified pack content, representation and
 execution lane, never a bare path. Keep mutable state on the owner thread

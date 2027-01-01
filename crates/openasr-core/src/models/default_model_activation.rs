@@ -13,7 +13,6 @@ pub(crate) struct DefaultModelResidentComponentPlan {
     pub(crate) dependencies: Vec<&'static str>,
     pub(crate) representations: Vec<crate::arch::runtime_footprint::ResidentRepresentation>,
     pub(crate) checkout: crate::arch::runtime_footprint::ResidentCheckout,
-    pub(crate) placement: crate::arch::runtime_footprint::ResidentPlacementVariant,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -189,6 +188,8 @@ pub struct DefaultModelActivationFacts {
     plan: DefaultModelActivationPlan,
     exact_lane: DefaultModelActivationLane,
     identity: DefaultModelActivationIdentity,
+    #[cfg(any(test, feature = "testing"))]
+    write_fault: Option<default_selection::DefaultSelectionWriteFault>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -212,6 +213,19 @@ impl DefaultModelActivationFacts {
             plan,
             exact_lane,
             identity,
+            #[cfg(any(test, feature = "testing"))]
+            write_fault: None,
+        }
+    }
+
+    #[cfg(any(test, feature = "testing"))]
+    pub fn with_write_fault_for_test(
+        &self,
+        fault: default_selection::DefaultSelectionWriteFault,
+    ) -> Self {
+        Self {
+            write_fault: Some(fault),
+            ..self.clone()
         }
     }
 
@@ -235,7 +249,6 @@ impl DefaultModelActivationFacts {
         pack: &crate::InstalledPack,
         preference: crate::QuantPreference,
         mode: DefaultModelActivationMode,
-        write_fault: Option<default_selection::DefaultSelectionWriteFault>,
         attest: impl FnOnce(&'a Self) -> Result<&'a DefaultModelActivationIdentity, E>,
     ) -> Result<(), E> {
         if !self.plan.matches_identity(&self.identity)
@@ -257,7 +270,7 @@ impl DefaultModelActivationFacts {
                 .to_string()
                 .into());
         }
-        self.publish(home, pack, preference, mode, write_fault)
+        self.publish(home, pack, preference, mode)
             .map_err(|source| format!("default model was not committed: {source}").into())
     }
 
@@ -267,7 +280,6 @@ impl DefaultModelActivationFacts {
         pack: &crate::InstalledPack,
         preference: crate::QuantPreference,
         mode: DefaultModelActivationMode,
-        write_fault: Option<default_selection::DefaultSelectionWriteFault>,
     ) -> Result<(), String> {
         let expected_generation = match mode {
             DefaultModelActivationMode::AttestLaunchPack => return Ok(()),
@@ -310,7 +322,8 @@ impl DefaultModelActivationFacts {
             preference,
             self.plan.architecture_id(),
             self.plan.execution_intent(),
-            write_fault,
+            #[cfg(any(test, feature = "testing"))]
+            self.write_fault,
             expected_generation,
         ) {
             Ok(DefaultSelectionCommitOutcome::NotCommitted { reason }) => Err(reason),

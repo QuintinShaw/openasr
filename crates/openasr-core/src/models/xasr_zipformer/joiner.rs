@@ -105,18 +105,6 @@ impl XasrJoiner {
         }
         Ok(crate::models::seq2seq_greedy_decode::token_softmax_probability(&scratch.logits, token))
     }
-
-    pub(crate) fn logits(
-        &self,
-        encoder_frame: &[f32],
-        decoder_state: &[f32],
-    ) -> Result<Vec<f32>, String> {
-        let mut scratch = self.scratch();
-        self.project_encoder_frame(encoder_frame, &mut scratch)?;
-        self.project_decoder_state(decoder_state, &mut scratch)?;
-        self.logits_from_projected(&mut scratch)?;
-        Ok(scratch.logits)
-    }
 }
 
 #[cfg(test)]
@@ -140,7 +128,14 @@ mod tests {
             },
             output_linear_bias: vec![0.0, 0.0],
         });
-        let logits = joiner.logits(&[1.0, -1.0], &[1.0, 3.0]).unwrap();
+        let mut scratch = joiner.scratch();
+        joiner
+            .project_encoder_frame(&[1.0, -1.0], &mut scratch)
+            .unwrap();
+        joiner
+            .project_decoder_state(&[1.0, 3.0], &mut scratch)
+            .unwrap();
+        let logits = joiner.logits_from_projected(&mut scratch).unwrap();
         assert!((logits[0] - 2.0_f32.tanh()).abs() < 1.0e-6);
         assert!((logits[1] - 2.0_f32.tanh()).abs() < 1.0e-6);
     }

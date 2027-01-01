@@ -34,6 +34,25 @@ pub struct StrongFileIdentity {
 }
 
 impl StrongFileIdentity {
+    /// Read a model pack's identity and metadata without mapping or parsing it.
+    /// Use the pack opener so a FIFO swapped in after the path check cannot
+    /// block a health probe waiting for a writer.
+    pub fn read_model_pack(path: &std::path::Path) -> Option<(Self, std::fs::Metadata)> {
+        if !std::fs::metadata(path).ok()?.is_file() {
+            return None;
+        }
+        let file = crate::content_store::open_pack_file(
+            path,
+            crate::content_store::is_content_addressed_object_path(path),
+        )
+        .ok()?;
+        let metadata = file.metadata().ok()?;
+        if !metadata.is_file() {
+            return None;
+        }
+        Some((Self::of_file(&file, &metadata)?, metadata))
+    }
+
     #[cfg(test)]
     pub(crate) const fn test_fixture(seed: u64) -> Self {
         Self {

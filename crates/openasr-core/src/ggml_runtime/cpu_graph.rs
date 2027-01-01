@@ -115,8 +115,8 @@ use capabilities::{
     GPU_PROBE_NEGATIVE_TTL, GpuProbeCache, GpuProbeOutcome, GpuProbeState,
     METAL_FLASH_ATTN_EXT_SUPPORTED_HEAD_DIMS, backend_satisfies_execution_placement,
     flash_attn_ext_head_dim_supported_on_backend, gpu_probe_failed_log_message,
-    gpu_probe_log_message, native_argmax_first_op_supported_for_name,
-    resolve_native_gqa_capability, runtime_gpu_is_available, scheduler_allows_cpu_participants,
+    gpu_probe_log_message, resolve_native_gqa_capability, runtime_gpu_is_available,
+    scheduler_allows_cpu_participants,
 };
 pub(crate) use capabilities::{GgmlBackendCapabilities, GgmlNativeGqaCapability};
 use config::CpuThreadBudget;
@@ -169,11 +169,6 @@ pub(crate) use ops::{
     GgmlFlashAttentionPrecision, GgmlLstmGateOrder, GgmlMatmulPrecision, GgmlRopeExtParams,
 };
 pub(crate) use outputs::GgmlComputeOutput;
-#[expect(
-    unused_imports,
-    reason = "Preserve the crate-visible output types at the graph boundary"
-)]
-pub(crate) use outputs::{GgmlComputeRowsOutput, GgmlCpuGraphOutputSpec, GgmlCpuGraphOutputValue};
 use runner::{GgmlCpuStepBufferPool, GgmlSchedulerGraphLifetime};
 pub(crate) use runner::{
     GgmlGraphShapeKey, GgmlSameShapePersistentGraph, encoder_same_shape_reuse_is_enabled,
@@ -184,7 +179,6 @@ use scheduler::{
 pub(crate) use weights::{
     GgmlLoadedTensor, GgmlLoadedWeightBindingIdentity, GgmlLoadedWeightContext, GgmlStaticTensor,
     GgmlStaticTensorArena, GgmlStaticTensorArenaUsage, LoadedWeightOwnerCache,
-    ResidentDeviceCopyCapability, ResidentHostImportCapability,
 };
 #[cfg(test)]
 use weights::{
@@ -402,6 +396,7 @@ pub struct GgmlCpuGraphRunner {
     context_bytes: usize,
     backend: GgmlBackendGuard,
     backend_kind: GgmlCpuGraphBackend,
+    #[cfg(test)]
     backend_name: String,
     backend_capabilities: GgmlBackendCapabilities,
     backend_graph_lifecycle: super::backend_graph_lifecycle::BackendGraphLifecycleBinding,
@@ -430,7 +425,6 @@ pub(crate) struct GgmlCpuTensor<'a> {
     /// cannot use a tensor borrowed from another builder or a static arena.
     /// `None` denotes an externally owned input/weight tensor, never a valid
     /// graph-local output declaration.
-    #[allow(dead_code)]
     owner_context: Option<NonNull<c_void>>,
     _marker: PhantomData<&'a ()>,
 }
@@ -469,10 +463,6 @@ pub(crate) struct GgmlCpuGraphBuilder<'a> {
     frozen: bool,
     prepared_graph: Option<NonNull<c_void>>,
     side_effect_roots: Vec<NonNull<c_void>>,
-    /// Tensor identities explicitly marked with `set_output`. Readback only
-    /// accepts declarations from this set; ggml's raw tensor flag alone is not
-    /// enough because it cannot prove this builder owns the tensor.
-    declared_output_tensors: HashSet<usize>,
     /// A failed graph may already have committed `cpy`/`set_rows` nodes into
     /// resident model state. Never execute or upload through that graph again:
     /// its owner must drop it and rebuild a fresh session. Backend handles are

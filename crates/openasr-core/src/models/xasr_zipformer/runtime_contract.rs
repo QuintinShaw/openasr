@@ -522,7 +522,7 @@ impl XasrRuntimeTensorContract {
         })
     }
 
-    #[cfg(any(test, feature = "testing"))]
+    #[cfg(test)]
     pub(crate) fn names(&self) -> impl Iterator<Item = &String> {
         self.by_pack_name.keys()
     }
@@ -781,6 +781,7 @@ fn joiner_requirements(
 /// small valid placeholder. The runtime-ready test fixture stamps exactly this
 /// set, so fixture and admission validator agree on the required tensors
 /// through one enumeration.
+#[cfg(any(test, feature = "testing"))]
 pub(crate) fn xasr_zipformer_minimal_runtime_tensors(
     metadata: &XasrZipformerExecutionMetadata,
 ) -> Vec<(String, Vec<u64>)> {
@@ -818,7 +819,7 @@ pub(crate) fn xasr_zipformer_minimal_runtime_tensors(
 /// full-load access-trace equivalence test stamps a synthetic pack with
 /// exactly this set, runs the real loaders, and proves their read set equals
 /// the requirement set name for name and shape for shape.
-#[cfg(any(test, feature = "testing"))]
+#[cfg(test)]
 pub(crate) fn xasr_zipformer_loader_ready_runtime_tensors(
     metadata: &XasrZipformerExecutionMetadata,
 ) -> Vec<(String, Vec<u64>)> {
@@ -831,7 +832,7 @@ pub(crate) fn xasr_zipformer_loader_ready_runtime_tensors(
         .collect()
 }
 
-#[cfg(any(test, feature = "testing"))]
+#[cfg(test)]
 fn loader_ready_dims(
     metadata: &XasrZipformerExecutionMetadata,
     requirement: &XasrTensorRequirement,
@@ -1347,18 +1348,12 @@ mod tests {
     /// stored tensor must satisfy its requirement's shape at the precision the
     /// requirement declares -- the runtime loader reads exactly this set.
     #[test]
-    #[ignore = "host-local: validates against an imported X-ASR pack"]
+    #[ignore = "host-local: validates OPENASR_XASR_PACK"]
     fn requirement_set_equals_the_real_pack_tensor_set() {
-        let candidates = [
-            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("../../tmp/family-migration-batch1/pack-regress/xasr-zh-en-q8.oasr"),
-            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("../../tmp/xasr-test/out/xasr-zh-en-onnx-fp16.oasr"),
-        ];
-        let Some(path) = candidates.iter().find(|path| path.exists()) else {
-            eprintln!("skipping: no host-local xasr pack present at {candidates:?}");
-            return;
-        };
+        let pack =
+            crate::testing::external_test_fixture_path("OPENASR_XASR_PACK", "X-ASR runtime pack")
+                .expect("set OPENASR_XASR_PACK");
+        let path = pack.as_path();
         let index = crate::read_gguf_tensor_index(path).expect("read pack tensor index");
         let pack_metadata = crate::ggml_runtime::read_gguf_metadata(path).expect("metadata");
         let parsed = parse_xasr_zipformer_execution_metadata(&pack_metadata).expect("parse");

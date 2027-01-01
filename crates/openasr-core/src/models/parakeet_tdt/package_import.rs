@@ -1,14 +1,4 @@
-//! Convert a local `nvidia/parakeet-tdt-*` HF source (safetensors + config.json
-//! + tokenizer.json) into an OpenASR `.oasr` (GGUF-v0) runtime pack.
-//!
-//! Mirrors `parakeet_ctc::package_import` for the FastConformer encoder (the
-//! SAME `enc.blk.{i}.*` / `enc.sub.*` conventions consumed by the shared
-//! `nn::encoder::conformer_block`), with the v3 checkpoint's data differences:
-//! no attention/conv/FFN biases, 128 mel bins, `scale_input: false`. The new TDT
-//! tensors are the encoder joint projection (`enc.proj.*`), the 2-layer LSTM
-//! prediction network (`dec.*`), the joint predictor projection
-//! (`joint.pred.*`) and the fused `[vocab+blank | durations]` joint head
-//! (`joint.out.*`).
+//! Imports Parakeet TDT source tensors into an OpenASR pack.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -20,7 +10,6 @@ use crate::arch::PARAKEET_TDT_GGML_ARCHITECTURE_ID;
 use crate::ggml_runtime::GgufWriteValue;
 use crate::models::fastconformer::{
     load_vocab_tokens,
-    parakeet::Parakeet,
     parakeet_import::{MappedTensor, TensorStorage, build_runtime_tensors, map_encoder, mapped},
 };
 use crate::models::local_source_import::{
@@ -122,7 +111,6 @@ pub fn convert_local_parakeet_tdt_source_to_runtime_pack(
     }
 
     let tensors = build_runtime_tensors(
-        Parakeet::Tdt,
         TENSOR_QUANTIZATION_CONTRACT,
         remap_parakeet_tdt_tensor_name,
         &safetensors,
@@ -148,9 +136,8 @@ pub fn convert_local_parakeet_tdt_source_to_runtime_pack(
 /// Map a parakeet-tdt HF tensor name to its `.oasr` target name + storage
 /// class. Returns `None` to drop a tensor (e.g. `num_batches_tracked`).
 /// The v3 checkpoint has NO biases for the encoder projections/convs
-/// (`attention_bias`/`convolution_bias`/FFN bias all absent), so unlike
-/// parakeet-ctc there are no `.bias` arms for those here; the shared
-/// conformer block accepts bias-free projections.
+/// (`attention_bias`/`convolution_bias`/FFN bias all absent). The shared
+/// Conformer block accepts bias-free projections.
 fn remap_parakeet_tdt_tensor_name(source_name: &str) -> Option<MappedTensor> {
     // ----- TDT joint + prediction network -----
     match source_name {
@@ -185,7 +172,7 @@ fn remap_parakeet_tdt_tensor_name(source_name: &str) -> Option<MappedTensor> {
         };
         return mapped(format!("dec.lstm.{layer}.{target}"), storage);
     }
-    map_encoder(source_name, Parakeet::Tdt)
+    map_encoder(source_name)
 }
 
 /// Runtime tensor name prefix for the parakeet-tdt conformer encoder
@@ -259,7 +246,6 @@ mod tests {
     use crate::models::fastconformer::parakeet_import::{
         normalize_weight_dims, quantized_tensor_type_for_tensor,
     };
-    use std::path::Path;
 
     fn fixture_config() -> ParakeetTdtConfigJson {
         ParakeetTdtConfigJson {
@@ -344,17 +330,14 @@ mod tests {
     #[test]
     fn reverses_projection_and_lstm_dims() {
         assert_eq!(
-            normalize_weight_dims(Parakeet::Tdt, "enc.proj.weight", &[640, 1024]),
+            normalize_weight_dims("enc.proj.weight", &[640, 1024]),
             vec![1024, 640]
         );
         assert_eq!(
-            normalize_weight_dims(Parakeet::Tdt, "dec.lstm.0.w_ih", &[2560, 640]),
+            normalize_weight_dims("dec.lstm.0.w_ih", &[2560, 640]),
             vec![640, 2560]
         );
-        assert_eq!(
-            normalize_weight_dims(Parakeet::Tdt, "joint.out.bias", &[8198]),
-            vec![8198]
-        );
+        assert_eq!(normalize_weight_dims("joint.out.bias", &[8198]), vec![8198]);
     }
 
     #[test]
@@ -394,34 +377,6 @@ mod tests {
         assert_eq!(
             metadata.get(PARAKEET_TDT_SCALE_INPUT_KEY),
             Some(&GgufWriteValue::U32(0))
-        );
-    }
-
-    /// Producer (run with `--ignored`) that writes the host-local fp16 pack the
-    /// encoder smoke + transcription gates consume. Not a gate; emits the file.
-    #[test]
-    #[ignore = "produces the host-local parakeet-tdt-0.6b-v3 .oasr pack"]
-    fn produce_parakeet_tdt_06b_v3_fp16_pack() {
-        let source = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../tmp/models/parakeet-tdt-0.6b-v3-source");
-        if !source.join(SOURCE_MODEL_SAFETENSORS).exists() {
-            eprintln!("skipping: parakeet-tdt-0.6b-v3 source not present");
-            return;
-        }
-        let output = source.join("openasr/parakeet-tdt-0.6b-v3-fp16.oasr");
-        std::fs::create_dir_all(output.parent().unwrap()).unwrap();
-        let result = convert_local_parakeet_tdt_source_to_runtime_pack(&ParakeetTdtImportRequest {
-            source_root: source,
-            output_root: output.clone(),
-            model_id: "parakeet-tdt-0.6b-v3".to_string(),
-            quantization: ParakeetTdtQuantizationMode::Fp16,
-        })
-        .expect("parakeet-tdt fp16 pack");
-        eprintln!(
-            "wrote {} ({} tensors, blank {})",
-            output.display(),
-            result.tensor_count,
-            result.blank_token_id
         );
     }
 }

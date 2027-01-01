@@ -1031,7 +1031,8 @@ mod tests {
             assert_eq!(pack.model_id, id);
         }
         for pack in InstalledModelStore::read(home.path()).unwrap().packs() {
-            crate::persist_default_pack_pointer(home.path(), pack).unwrap();
+            crate::default_selection::persist(home.path(), pack, crate::QuantPreference::Auto)
+                .unwrap();
             assert_eq!(
                 sample(home.path(), &catalog, vendor).unwrap().0.model_id,
                 small

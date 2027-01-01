@@ -59,13 +59,6 @@ pub(crate) fn plan_cohere_decoder_state(
     plan_cohere_decoder_state_with_components(input, metadata, &tokenizer)
 }
 
-pub(crate) fn plan_cohere_decoder_state_with_prepared_runtime(
-    input: &GgmlAsrDecoderStatePlanningInput<'_>,
-    prepared: &super::prepared_runtime::CoherePreparedRuntime,
-) -> Result<crate::capacity::topology::DecoderStatePlan, GgmlAsrDecoderStatePlanningError> {
-    plan_cohere_decoder_state_with_components(input, prepared.metadata, &prepared.tokenizer)
-}
-
 fn plan_cohere_decoder_state_with_components(
     input: &GgmlAsrDecoderStatePlanningInput<'_>,
     metadata: CohereTranscribeExecutionMetadata,

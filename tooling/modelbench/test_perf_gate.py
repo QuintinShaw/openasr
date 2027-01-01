@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import bench
 import perf_gate
@@ -15,6 +16,10 @@ FAKE_PROBE_SCRIPT = """#!/usr/bin/env python3
 import hashlib, json, os, sys
 
 cfg = json.loads(os.environ[sys.argv[1]])
+if cfg.get("check_clean_env"):
+    for name in ("OPENASR_DIAGNOSTICS", "OPENASR_TIMING", "OPENASR_QWEN_ENCODER_PROFILE"):
+        assert name not in os.environ, name
+    assert os.environ.get("PROBE_ENV_SENTINEL") == "preserved"
 args = sys.argv[2:]
 mode = "serial"
 threads = 0
@@ -185,6 +190,24 @@ class PerfGateTests(unittest.TestCase):
             capture_output=True,
             text=True,
         )
+
+    def test_probe_clears_inherited_new_and_legacy_diagnostics(self):
+        probe = self.make_wrapper("clean-env", "FAKE_CLEAN_CFG")
+        cfg = {"check_clean_env": True, "peak_mib": 10, "cold_ms": 2,
+               "warm_ms": 1, "text": "synthetic"}
+        inherited = {"FAKE_CLEAN_CFG": json.dumps(cfg), "PROBE_ENV_SENTINEL": "preserved",
+                     "OPENASR_DIAGNOSTICS": "timing,tokens,tensors,graph",
+                     "OPENASR_TIMING": "1", "OPENASR_QWEN_ENCODER_PROFILE": "1"}
+        with patch.dict(os.environ, inherited):
+            with patch.dict(os.environ, {perf_gate.THREAD_ENV_VAR: ""}):
+                os.environ.pop(perf_gate.THREAD_ENV_VAR)
+                result = perf_gate.run_probe_process(
+                    str(probe), model="test", pack=str(self.pack), wavs=[str(self.wav)],
+                    mode="serial", threads=1, backend="cpu", controlled=True, language=None,
+                    warmup=0, runs=1, cancel_ms=[], concurrent_budgets=[], concurrent_cycles=0,
+                    cpuset=None, timeout_s=10, allow_env_thread_override=False)
+        self.assertEqual(result["returncode"], 0)
+        self.assertEqual(len(result["runs"]), 1)
 
     def test_fast_gate_pass_with_memory_tradeoff_and_ab_ba_ab_order(self):
         order_file = self.root / "order.txt"
@@ -589,14 +612,14 @@ class PerfGateTests(unittest.TestCase):
 
     def test_scope_contract_skips_isolated_model_and_requires_shared_or_unknown(self):
         repo_root = Path(perf_gate.__file__).resolve().parents[2]
-        # 1. Isolated single-family change (like Parakeet TDT executor + ARCHITECTURE.md) -> SKIPPED.
+        # 1. Isolated single-family change (like Parakeet TDT executor + docs/ARCHITECTURE.md) -> SKIPPED.
         res = self.run_cli(
             [
                 "scope",
                 "--repo",
                 str(repo_root),
                 "--changed-file",
-                "ARCHITECTURE.md",
+                "docs/ARCHITECTURE.md",
                 "--changed-file",
                 "crates/openasr-core/src/models/parakeet_tdt/executor.rs",
                 "--json",
@@ -693,7 +716,7 @@ class PerfGateTests(unittest.TestCase):
                 self.assertEqual(protection["status"], "REQUIRED")
                 if module.startswith("audio/"):
                     # Shared audio currently triggers the conservative global gate.
-                    for model in ["canary", *cohere_models]:
+                    for model in ["moonshine-base", *cohere_models]:
                         self.assertIn(model, protection["models"])
                 else:
                     self.assertEqual(protection["models"], cohere_models)

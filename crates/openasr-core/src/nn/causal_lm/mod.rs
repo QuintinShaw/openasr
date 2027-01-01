@@ -3,14 +3,21 @@ pub(crate) mod audio_decoder;
 mod compile;
 mod config;
 mod contract;
+mod execution_policy;
+pub(crate) use execution_policy::LlmSerialPrefill;
 mod kv;
-mod kv_seed;
 mod logits;
 mod plan;
 mod prefill;
 mod prompt;
+mod session;
+mod single_slot;
 mod step;
 mod tail;
+pub(crate) use session::{SerialDecodeOptions, SerialDecodeSession};
+#[cfg(test)]
+pub(crate) use session::{ensure_prefill_chunk_not_canceled, map_graph_error};
+use single_slot::FreshSlotKv;
 #[cfg(test)]
 pub(crate) mod test_support;
 
@@ -19,7 +26,6 @@ use crate::ggml_runtime::{
     GgmlDecodeOutputPlan, GgmlFlashAttentionPrecision, GgmlLoadedTensor, GgmlRopeExtParams,
     GgmlSelectionEvidenceRef, GgmlStaticTensor, GgmlStaticTensorArena, ResolvedFamilyRuntimeInput,
 };
-use crate::models::lora_adapter::LoraSlot;
 use crate::nn::decoder::{
     LlmDecoderStackConfig, LlmKvCachePolicy, LlmKvCacheSpec, LlmLayerWeights, LlmQkvWeights,
     LlmReusableDecodeGraph,
@@ -32,9 +38,8 @@ pub(crate) use compile::{
     compile_qwen_whole_decoder_graph_from_prepared_plan_with_native_gqa,
 };
 pub(crate) use config::{
-    qwen_decoder_graph_config, qwen_host_kv_mode_for_resolved_runtime,
-    qwen_llm_effective_native_gqa_capability, qwen_llm_uses_resident_kv_graph,
-    qwen_runtime_graph_config, resolve_qwen_family_production_kv_cache_policy,
+    qwen_decoder_graph_config, qwen_llm_uses_resident_kv_graph, qwen_runtime_graph_config,
+    resolve_qwen_family_production_kv_cache_policy,
 };
 pub(crate) use contract::{
     QWEN_DECODER_MAX_D_MODEL, QWEN_DECODER_MAX_FFN_DIM, QWEN_DECODER_MAX_HEAD_DIM,
@@ -42,31 +47,27 @@ pub(crate) use contract::{
     QwenDecoderContract, QwenDecoderContractGeometry, QwenDecoderTailTensorNames,
     QwenDecoderVariant, QwenFamilyDecoderProfile, QwenFamilyLlmLayerTensorNames,
 };
-pub(crate) use kv::{
-    Qwen3AsrHostKvCacheOwner, Qwen3AsrHostKvMode, Qwen3AsrKvCacheCapacity,
-    Qwen3AsrKvCacheCapacityError, Qwen3AsrLayerKvCacheState,
-};
+pub(crate) use kv::{LlmKvCacheCapacity, LlmKvCacheCapacityError};
 pub(crate) use logits::{
-    DEFAULT_RMS_NORM_EPSILON, Qwen3AsrLlmLogitsHead, Qwen3AsrLlmLogitsHeadError,
-    Qwen3AsrLlmLogitsHeadRuntime, load_llm_logits_head_from_reader_with_tensor_names,
+    DEFAULT_RMS_NORM_EPSILON, LlmLogitsHead, LlmLogitsHeadError, LlmLogitsHeadRuntime,
+    load_llm_logits_head_from_reader_with_tensor_names,
 };
 pub(crate) use plan::{
     QwenPreparedDecoderGraphCompileRequest, QwenWholeDecoderPlan,
     add_qwen_decoder_prepared_runtime_quote, quoted_qwen_decoder_system_memory_bytes,
 };
-pub(crate) use prefill::even_prefill_chunk_len;
 pub(crate) use prompt::{
-    Qwen3AsrDecodePrompt, Qwen3AsrPromptEmbeddingError, Qwen3AsrPromptEmbeddings,
-    Qwen3AsrPromptTokenInput, build_qwen3_prompt_embeddings_with_audio_positions,
+    LlmDecodePrompt, LlmPromptEmbeddingError, LlmPromptEmbeddings, LlmPromptTokenInput,
+    build_qwen3_prompt_embeddings_with_audio_positions,
     build_qwen3_prompt_embeddings_with_audio_splice,
 };
-use std::fmt;
+use std::{fmt, num::NonZeroUsize};
 pub(crate) use tail::{
     QwenDecoderTail, QwenDecoderTailLoadError, load_qwen_decoder_tail_from_contract,
 };
 #[cfg(test)]
 pub(crate) use test_support::{
-    Qwen3AsrLlmLayerAttentionProjection, Qwen3AsrLlmLayerAttentionProjectionGeneric,
+    LlmLayerAttentionProjection, LlmLayerAttentionProjectionGeneric,
     load_qwen_family_llm_layer_attention_projection_generic,
 };
 use thiserror::Error;
@@ -83,13 +84,19 @@ fn qwen_llm_graph_context_bytes() -> usize {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DenseProjectionLayout {
-    #[allow(dead_code)]
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "reference projection fixtures cover this layout without a production route"
+        )
+    )]
     InputByOutput,
     OutputByInput,
 }
 
 #[derive(Debug, Error)]
-pub(crate) enum Qwen3AsrLlmTransformerError {
+pub(crate) enum LlmTransformerError {
     #[cfg(test)]
     #[error("qwen3-asr llm transformer tensor read failed: {reason}")]
     TensorReadFailed { reason: String },
@@ -131,8 +138,8 @@ pub(crate) enum Qwen3AsrLlmTransformerError {
 }
 
 /// The resident arena contains exactly one QKV representation per layer.
-/// Per-projection LoRA requires split leaves; otherwise compatible native
-/// rows are concatenated directly into one fused tensor during upload.
+/// Compatible native rows can be concatenated into one fused tensor during
+/// upload; other layouts keep split weights.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum QkvStorageMode {
     Fused { ggml_type: i32 },
@@ -186,7 +193,7 @@ enum QwenQkvWeightHandles {
     },
 }
 
-struct Qwen3AsrLlmLayerWeightHandles {
+struct LlmLayerWeightHandles {
     attn_norm_weight: GgmlStaticTensor,
     qkv: QwenQkvWeightHandles,
     /// `Some` only for a Qwen2-shaped projection (attention bias); Qwen3-ASR
@@ -203,11 +210,9 @@ struct Qwen3AsrLlmLayerWeightHandles {
     gate_weight: LlmWeightHandle,
     up_weight: LlmWeightHandle,
     down_weight: LlmWeightHandle,
-    /// Optional LoRA side-path slots (all `None` when no adapter is active).
-    lora: QwenLayerLoraSlots,
 }
 
-struct Qwen3AsrLlmFusedLogitsHeadHandles {
+struct LlmFusedLogitsHeadHandles {
     vocab_size: usize,
     rms_norm_epsilon: f32,
     output_norm_weight: GgmlStaticTensor,
@@ -215,7 +220,7 @@ struct Qwen3AsrLlmFusedLogitsHeadHandles {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct Qwen3AsrLlmDecodeDims {
+struct LlmDecodeDims {
     d_model: usize,
     q_width: usize,
     k_width: usize,
@@ -226,12 +231,11 @@ struct Qwen3AsrLlmDecodeDims {
 }
 
 fn qwen_llm_stack_config(
-    dims: Qwen3AsrLlmDecodeDims,
+    dims: LlmDecodeDims,
     rope: GgmlRopeExtParams,
     use_native_gqa: bool,
     rms_norm_epsilon: f32,
     token_count: usize,
-    n_seq: usize,
     use_flash_attention: bool,
     flash_attention_precision: GgmlFlashAttentionPrecision,
     kv_cache_spec: LlmKvCacheSpec,
@@ -246,12 +250,8 @@ fn qwen_llm_stack_config(
         k_width: dims.k_width,
         v_width: dims.v_width,
         token_count,
-        n_seq,
         rms_norm_epsilon,
         rope,
-        // Multi-sequence callers are validated before graph composition. Never
-        // turn native GQA on here: doing so bypasses the typed provider gate and
-        // corrupts output on HIP/RDNA4.
         use_native_gqa,
         use_flash_attention,
         flash_attention_precision,
@@ -261,24 +261,9 @@ fn qwen_llm_stack_config(
 }
 
 fn qwen_llm_layer_weights<'a>(
-    layer: &Qwen3AsrLlmLayerWeightHandles,
+    layer: &LlmLayerWeightHandles,
     arena: &GgmlStaticTensorArena,
 ) -> LlmLayerWeights<'a> {
-    qwen_llm_layer_weights_with_lora(layer, arena)
-}
-
-fn qwen_llm_layer_weights_with_lora<'a>(
-    layer: &Qwen3AsrLlmLayerWeightHandles,
-    arena: &GgmlStaticTensorArena,
-) -> LlmLayerWeights<'a> {
-    use crate::nn::decoder::LlmLoraSlot;
-    // Helper: convert an arena-resident QwenLoraSlot to a graph-level LlmLoraSlot.
-    let to_graph = |s: LoraSlot| -> LlmLoraSlot<'a> {
-        LlmLoraSlot {
-            a: arena.graph_tensor(s.a),
-            b_scaled: arena.graph_tensor(s.b_scaled),
-        }
-    };
     LlmLayerWeights {
         attn_norm_weight: arena.graph_tensor(layer.attn_norm_weight),
         qkv: match layer.qkv {
@@ -303,30 +288,22 @@ fn qwen_llm_layer_weights_with_lora<'a>(
         ffn_gate_weight: layer.gate_weight.as_graph_tensor(arena),
         ffn_up_weight: layer.up_weight.as_graph_tensor(arena),
         ffn_down_weight: layer.down_weight.as_graph_tensor(arena),
-        q_lora: layer.lora.attn_q.map(to_graph),
-        k_lora: layer.lora.attn_k.map(to_graph),
-        v_lora: layer.lora.attn_v.map(to_graph),
-        output_lora: layer.lora.attn_output.map(to_graph),
-        ffn_gate_lora: layer.lora.ffn_gate.map(to_graph),
-        ffn_up_lora: layer.lora.ffn_up.map(to_graph),
-        ffn_down_lora: layer.lora.ffn_down.map(to_graph),
     }
 }
 
-pub(crate) struct Qwen3AsrLlmWholeStepOutput {
+pub(crate) struct LlmWholeStepOutput {
     pub hidden: Vec<f32>,
     /// Full-vocab logits produced by the same reusable decode compute when the
     /// fused lm-head is resident. `None` means the caller must run the separate
     /// logits-head graph.
     pub fused_logits: Option<Vec<f32>>,
-    pub layer_kv: Vec<(Vec<f32>, Vec<f32>)>,
     /// Microseconds spent building the graph (start_graph + appending all layer
     /// ops + KV uploads) vs the single compute/dispatch — for decode profiling.
     pub build_micros: u128,
     pub compute_micros: u128,
 }
 
-pub(crate) struct Qwen3AsrLlmWholeStepTop1Output {
+pub(crate) struct LlmWholeStepTop1Output {
     pub token_id: u32,
 }
 
@@ -335,7 +312,7 @@ pub(crate) struct Qwen3AsrLlmWholeStepTop1Output {
 /// dispatches per token to 1+1. One runner, one arena holding all layers'
 /// resident weights, one compute requesting the final hidden plus every layer's
 /// projected K/V.
-pub(crate) struct Qwen3AsrLlmWholeDecoderGraphExecutor {
+pub(crate) struct LlmWholeDecoderGraphExecutor {
     // The graph borrows all three owners. Arena descriptors can alias `loaded`,
     // and both weight owners need the runner's backend to outlive them.
     reuse: Option<LlmReusableDecodeGraph>,
@@ -344,11 +321,11 @@ pub(crate) struct Qwen3AsrLlmWholeDecoderGraphExecutor {
     // Holds the mmap behind bound tensors until after reuse and arena teardown.
     loaded: Option<crate::ggml_runtime::GgmlLoadedWeightContext>,
     runner: GgmlCpuGraphRunner,
-    layers: Vec<Qwen3AsrLlmLayerWeightHandles>,
-    fused_logits_head: Option<Qwen3AsrLlmFusedLogitsHeadHandles>,
+    layers: Vec<LlmLayerWeightHandles>,
+    fused_logits_head: Option<LlmFusedLogitsHeadHandles>,
     resolved_runtime: ResolvedFamilyRuntimeInput,
     cpu_prefill: CpuPrefill,
-    dims: Qwen3AsrLlmDecodeDims,
+    dims: LlmDecodeDims,
     use_native_gqa: bool,
     rms_norm_epsilon: f32,
     kv_cache_spec: LlmKvCacheSpec,
@@ -364,8 +341,12 @@ pub(crate) struct Qwen3AsrLlmWholeDecoderGraphExecutor {
 // Changing those boundaries can change tokens even at the same KV precision.
 #[derive(Debug, Clone, Copy)]
 enum CpuPrefill {
-    Chunked,
+    Chunked(NonZeroUsize),
     SinglePrompt,
+}
+
+impl CpuPrefill {
+    const DEFAULT_CHUNKED: Self = Self::Chunked(NonZeroUsize::new(32).unwrap());
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -395,9 +376,9 @@ impl QwenReusableDecodeInput<'_> {
     }
 }
 
-impl fmt::Debug for Qwen3AsrLlmWholeDecoderGraphExecutor {
+impl fmt::Debug for LlmWholeDecoderGraphExecutor {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Qwen3AsrLlmWholeDecoderGraphExecutor")
+        f.debug_struct("LlmWholeDecoderGraphExecutor")
             .field("layers", &self.layers.len())
             .field("d_model", &self.dims.d_model)
             .field("q_heads", &self.dims.q_heads)
@@ -406,24 +387,7 @@ impl fmt::Debug for Qwen3AsrLlmWholeDecoderGraphExecutor {
     }
 }
 
-impl Qwen3AsrLlmWholeDecoderGraphExecutor {
-    fn require_native_gqa_for_multi_sequence(&self, n_seq: usize) -> Result<(), GgmlCpuGraphError> {
-        if n_seq > 1 && !self.use_native_gqa {
-            return Err(GgmlCpuGraphError::UnsupportedInputs {
-                reason: "whole-decoder multi-sequence execution requires a validated native GQA lane",
-            });
-        }
-        Ok(())
-    }
-
-    pub(crate) fn layer_count(&self) -> usize {
-        self.layers.len()
-    }
-
-    pub(crate) fn kv_cache_spec(&self) -> LlmKvCacheSpec {
-        self.kv_cache_spec
-    }
-
+impl LlmWholeDecoderGraphExecutor {
     /// Set the host/resident KV element-type policy for this decoder.
     ///
     /// Production constructors already call this once via
@@ -477,13 +441,6 @@ impl Qwen3AsrLlmWholeDecoderGraphExecutor {
         self.runner.release_cpu_step_buffer_pool();
     }
 
-    /// Human-readable provider identity for diagnostics only. Executable
-    /// policy in this family consumes the runner's typed backend kind or
-    /// capabilities; callers must not parse this label.
-    pub(crate) fn backend_label(&self) -> String {
-        self.runner.backend_label()
-    }
-
     /// Graph reuse is authorized only by the immutable planner reuse_mode.
     /// Backend placement alone is not proof of reusable execution.
     pub(crate) fn supports_graph_reuse(&self) -> bool {
@@ -524,7 +481,6 @@ impl Qwen3AsrLlmWholeDecoderGraphExecutor {
 
     fn reused_graph_matches_input(
         &self,
-        n_seq: usize,
         max_positions: usize,
         input_kind: QwenReusableDecodeInputKind,
     ) -> bool {
@@ -532,23 +488,10 @@ impl Qwen3AsrLlmWholeDecoderGraphExecutor {
             .as_ref()
             .map(|reuse| {
                 !reuse.is_poisoned()
-                    && reuse.n_seq == n_seq
                     && reuse.max_positions == max_positions
                     && reuse.uses_token_ids()
                         == matches!(input_kind, QwenReusableDecodeInputKind::TokenIds)
             })
             .unwrap_or(false)
     }
-}
-
-/// Optional LoRA slots for one LLM decoder layer. All `None` = no adapter.
-#[derive(Default, Clone, Copy)]
-struct QwenLayerLoraSlots {
-    attn_q: Option<LoraSlot>,
-    attn_k: Option<LoraSlot>,
-    attn_v: Option<LoraSlot>,
-    attn_output: Option<LoraSlot>,
-    ffn_gate: Option<LoraSlot>,
-    ffn_up: Option<LoraSlot>,
-    ffn_down: Option<LoraSlot>,
 }

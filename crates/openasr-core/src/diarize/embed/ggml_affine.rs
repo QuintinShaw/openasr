@@ -1,6 +1,6 @@
 //! Host BatchNorm fold and ggml channel affine shared by speaker-embedder graphs.
 //!
-//! ReDimNet2 and WeSpeaker ResNet both eval-fold BN on the host, then apply
+//! ReDimNet2 eval-folds BN on the host, then apply
 //! `y = x * scale + shift` on a `[T,F,C,N]` activation. Keep that math in one
 //! place so a third embedder graph does not copy it.
 

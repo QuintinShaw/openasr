@@ -1,10 +1,6 @@
 //! Daemon transcription history: a local SQLite store under
 //! `~/.openasr/history/history.db`.
 //!
-//! Design notes (this feature has never shipped to a user -- zero stored data
-//! to migrate -- so the previous JSON-index + text-sidecar implementation was
-//! replaced outright rather than migrated):
-//!
 //! - **Schema**: one `history_entries` row per `DaemonHistoryEntry`, full
 //!   transcript text included as a column (no `texts/*.txt` sidecar). The
 //!   entries here are transcripts (bytes to low KB), not audio -- there is no
@@ -67,10 +63,7 @@ use crate::ResponseFormat;
 use crate::api::backend::Segment;
 use crate::subtitle::TimelineQuality;
 
-/// Guards the one-time-per-database WAL switch and schema creation in
-/// [`DaemonHistoryStore::connection`]. See that method for why this can't
-/// rely on `busy_timeout` alone.
-static CONNECTION_SETUP_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+const HISTORY_SCHEMA_VERSION: i64 = 1;
 
 #[cfg(test)]
 // Test-only handshake: the callback fires only once this delete connection's
@@ -361,9 +354,8 @@ pub struct DaemonHistoryRecord {
     pub timeline_degraded_reason: Option<String>,
 }
 
-/// On-disk body stored in `segments_json`. Accepts both the legacy bare
-/// `Segment[]` array and the dual-view object form.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// Current on-disk dual-view body stored in `segments_json`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 struct PersistedTranscriptBody {
     segments: Vec<Segment>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -422,6 +414,16 @@ pub struct DaemonHistoryStore {
 
 #[derive(Debug, Error)]
 pub enum DaemonHistoryStoreError {
+    #[error(
+        "Unsupported history SQLite schema {found}; run a version that supports it or prepare the store at startup"
+    )]
+    UnsupportedVersion { found: i64 },
+    #[error("History entry '{id}' has an unreadable timeline; its original data was not changed")]
+    CorruptTimeline {
+        id: String,
+        #[source]
+        source: rusqlite::Error,
+    },
     #[error("Invalid history id '{id}': {reason}")]
     InvalidId { id: String, reason: &'static str },
     #[error("Invalid history record field '{field}': {reason}")]
@@ -547,17 +549,10 @@ impl DaemonHistoryStore {
             &format!("SELECT {ENTRY_COLUMNS}, e.text FROM history_entries e WHERE e.id = ?1"),
             params![id],
             |row| {
-                let entry = row_to_entry(row)?;
+                // Reading never needs to repair or replace a malformed timeline.
+                let body = read_transcript_body(row, 9).unwrap_or_default();
+                let entry = row_to_entry_with_body(row, &body)?;
                 let text: String = row.get(12)?;
-                // segments_json lives at the same ordinal `row_to_entry` already
-                // read to derive `entry.formats`; re-read it here for the full
-                // segment payload. A NULL column (rows written before segments
-                // were persisted, or Live entries, which persist only aggregated
-                // text) or an unparseable blob degrades to no segments: the
-                // transcript text still comes back and detail fetches never 500
-                // on a corrupt segment payload.
-                let segments_json: Option<String> = row.get(9)?;
-                let body = parse_transcript_body(segments_json);
                 Ok(DaemonHistoryDetail {
                     entry,
                     text,
@@ -624,7 +619,7 @@ impl DaemonHistoryStore {
                 |row| {
                     Ok((
                         row.get::<_, String>(0)?,
-                        row.get::<_, Option<String>>(1)?,
+                        read_transcript_body(row, 1),
                         row_revision(row, 2)?,
                     ))
                 },
@@ -632,14 +627,17 @@ impl DaemonHistoryStore {
             .optional()
             .map_err(DaemonHistoryStoreError::Query)?
             .ok_or_else(|| DaemonHistoryStoreError::NotFound(id.to_string()))?;
-        let (text, segments_json, actual_revision) = row;
+        let (text, body, actual_revision) = row;
         if actual_revision != expected_revision {
             return Err(DaemonHistoryStoreError::RevisionConflict {
                 expected: expected_revision,
                 actual: actual_revision,
             });
         }
-        let mut body = parse_transcript_body(segments_json);
+        let mut body = body.map_err(|source| DaemonHistoryStoreError::CorruptTimeline {
+            id: id.to_string(),
+            source,
+        })?;
         let labels: std::collections::BTreeSet<_> = body
             .segments
             .iter()
@@ -691,26 +689,32 @@ impl DaemonHistoryStore {
         let tx = conn.transaction().map_err(DaemonHistoryStoreError::Query)?;
         let row = tx
             .query_row(
-                "SELECT model, source_name, revision FROM history_entries WHERE id = ?1",
+                "SELECT model, source_name, revision, segments_json FROM history_entries WHERE id = ?1",
                 params![id],
                 |row| {
                     Ok((
                         row.get::<_, String>(0)?,
                         row.get::<_, Option<String>>(1)?,
                         row_revision(row, 2)?,
+                        read_transcript_body(row, 3),
                     ))
                 },
             )
             .optional()
             .map_err(DaemonHistoryStoreError::Query)?
             .ok_or_else(|| DaemonHistoryStoreError::NotFound(id.to_string()))?;
-        let (model, source_name, actual_revision) = row;
+        let (model, source_name, actual_revision, original_body) = row;
         if actual_revision != expected_revision {
             return Err(DaemonHistoryStoreError::RevisionConflict {
                 expected: expected_revision,
                 actual: actual_revision,
             });
         }
+
+        original_body.map_err(|source| DaemonHistoryStoreError::CorruptTimeline {
+            id: id.to_string(),
+            source,
+        })?;
 
         let body = PersistedTranscriptBody {
             segments: transcription.segments.clone(),
@@ -894,8 +898,7 @@ impl DaemonHistoryStore {
         // Serialization only fails on non-finite floats (NaN/Inf timestamps), a
         // narrow case that must not cost the whole row: degrade to a
         // segments-less (text-only) row instead of erroring out of the INSERT,
-        // symmetric with the read path treating a corrupt/legacy blob as "no
-        // segments" rather than failing the whole fetch.
+        // before any data reaches the database.
         let segments_json = if record.segments.is_empty() && record.subtitle_cues.is_empty() {
             None
         } else {
@@ -990,65 +993,42 @@ impl DaemonHistoryStore {
         })
     }
 
-    /// Serializes the one-time-per-`history.db` WAL switch and schema
-    /// creation performed in [`Self::connection`] across all connections
-    /// opened by this process. See the comment at the lock's call site for
-    /// why this needs its own guard instead of relying on `busy_timeout`.
     fn connection(&self) -> Result<Connection, DaemonHistoryStoreError> {
-        std::fs::create_dir_all(&self.root).map_err(|source| {
-            DaemonHistoryStoreError::CreateDir {
-                path: self.root.clone(),
-                source,
-            }
-        })?;
         let path = self.db_path();
-        let conn =
-            Connection::open(&path).map_err(|source| DaemonHistoryStoreError::OpenDatabase {
-                path: path.clone(),
-                source,
-            })?;
-        conn.busy_timeout(Duration::from_secs(5))
-            .map_err(|source| DaemonHistoryStoreError::OpenDatabase {
-                path: path.clone(),
-                source,
-            })?;
-        // WAL lets concurrent readers proceed alongside a writer; the daemon
-        // opens a fresh connection per call, so file-level locking (not an
-        // in-process mutex) is what serializes writers across requests once
-        // the database is already in WAL mode.
-        //
-        // The *first* switch from the default rollback-journal into WAL mode
-        // needs a brief exclusive lock to rewrite the file header, and that
-        // specific lock acquisition does not go through the normal
-        // busy-handler retry loop `busy_timeout` installs (that loop covers
-        // ordinary step-time lock contention, not this one-time schema-level
-        // transition) -- so concurrent first-time callers can observe an
-        // immediate `SQLITE_BUSY` here instead of a patient wait. The schema
-        // DDL right below has the same shape (CREATE TABLE/VIRTUAL TABLE IF
-        // NOT EXISTS still touches the schema even when it is a no-op). Both
-        // only matter once, on first use of a given `history.db`; serialize
-        // them with an in-process mutex so at most one thread performs the
-        // WAL switch/schema creation at a time instead of racing SQLite's
-        // exclusive lock for it.
-        let _setup_guard = CONNECTION_SETUP_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        conn.pragma_update(None, "journal_mode", "WAL")
-            .map_err(|source| DaemonHistoryStoreError::OpenDatabase {
-                path: path.clone(),
-                source,
-            })?;
-        ensure_schema(&conn).map_err(|source| DaemonHistoryStoreError::OpenDatabase {
-            path: path.clone(),
-            source,
-        })?;
-        drop(_setup_guard);
+        let conn = open_history_database(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        let found = history_version(&conn)?;
+        if found != HISTORY_SCHEMA_VERSION {
+            return Err(DaemonHistoryStoreError::UnsupportedVersion { found });
+        }
         Ok(conn)
     }
 
     fn db_path(&self) -> PathBuf {
         self.root.join("history.db")
     }
+}
+
+#[path = "history_migration.rs"]
+mod migration;
+pub(crate) use migration::prepare_history;
+
+fn open_history_database(
+    path: &std::path::Path,
+    flags: rusqlite::OpenFlags,
+) -> Result<Connection, DaemonHistoryStoreError> {
+    let open_error = |source| DaemonHistoryStoreError::OpenDatabase {
+        path: path.to_path_buf(),
+        source,
+    };
+    let conn = Connection::open_with_flags(path, flags).map_err(open_error)?;
+    conn.busy_timeout(Duration::from_secs(5))
+        .map_err(open_error)?;
+    Ok(conn)
+}
+
+fn history_version(conn: &Connection) -> Result<i64, DaemonHistoryStoreError> {
+    conn.query_row("PRAGMA user_version", [], |r| r.get(0))
+        .map_err(DaemonHistoryStoreError::Query)
 }
 
 fn ensure_schema(conn: &Connection) -> rusqlite::Result<()> {
@@ -1084,63 +1064,30 @@ fn ensure_schema(conn: &Connection) -> rusqlite::Result<()> {
             search_text,
             tokenize = 'trigram'
         );",
-    )?;
-    ensure_history_entry_columns(conn)
+    )
 }
 
-/// Additive, idempotent schema migration for history fields introduced after
-/// the initial SQLite store. Every ALTER is independently transactional in
-/// SQLite; the migration is safe to re-enter after an interrupted process.
-fn ensure_history_entry_columns(conn: &Connection) -> rusqlite::Result<()> {
-    for (column, definition) in [
-        ("segments_json", "TEXT"),
-        ("revision", "INTEGER NOT NULL DEFAULT 0"),
-    ] {
-        let has_column = conn
-            .prepare("SELECT 1 FROM pragma_table_info('history_entries') WHERE name = ?1")?
-            .exists(params![column])?;
-        if !has_column {
-            conn.execute(
-                &format!("ALTER TABLE history_entries ADD COLUMN {column} {definition}"),
-                [],
-            )?;
-        }
-    }
-    Ok(())
+fn read_transcript_body(
+    row: &rusqlite::Row<'_>,
+    column: usize,
+) -> rusqlite::Result<PersistedTranscriptBody> {
+    parse_transcript_body(row.get(column)?, column)
 }
 
-/// Parses a persisted `segments_json` column into the dual-view transcript
-/// body. A `NULL` column (rows written before segments were persisted, or Live
-/// entries, which persist only aggregated text) or an unparseable blob
-/// degrades to empty rather than surfacing an error -- callers must not 500
-/// (or, for `row_to_entry`, misreport `formats`) on a corrupt/legacy payload.
-///
-/// Accepts both the pre-0.1.31 bare `Segment[]` array and the dual-view object
-/// `{ segments, subtitle_cues?, timeline_quality?, timeline_degraded_reason? }`.
-fn parse_transcript_body(segments_json: Option<String>) -> PersistedTranscriptBody {
-    let Some(json) = segments_json else {
-        return PersistedTranscriptBody {
-            segments: Vec::new(),
-            subtitle_cues: Vec::new(),
-            timeline_quality: None,
-            timeline_degraded_reason: None,
-        };
-    };
-    if let Ok(body) = serde_json::from_str::<PersistedTranscriptBody>(&json) {
-        return body;
+fn parse_transcript_body(
+    segments_json: Option<String>,
+    column: usize,
+) -> rusqlite::Result<PersistedTranscriptBody> {
+    match segments_json {
+        Some(json) => serde_json::from_str(&json).map_err(|error| {
+            rusqlite::Error::FromSqlConversionFailure(
+                column,
+                rusqlite::types::Type::Text,
+                Box::new(error),
+            )
+        }),
+        None => Ok(PersistedTranscriptBody::default()),
     }
-    // Legacy bare array.
-    let segments = serde_json::from_str::<Vec<Segment>>(&json).unwrap_or_default();
-    PersistedTranscriptBody {
-        segments,
-        subtitle_cues: Vec::new(),
-        timeline_quality: None,
-        timeline_degraded_reason: None,
-    }
-}
-
-fn parse_segments_json(segments_json: Option<String>) -> Vec<Segment> {
-    parse_transcript_body(segments_json).segments
 }
 
 fn apply_speaker_assignments(
@@ -1185,13 +1132,19 @@ fn row_revision(row: &rusqlite::Row<'_>, column: usize) -> rusqlite::Result<u64>
 /// snapshot re-surface a bug already fixed at read time. Deriving at read time
 /// keeps old and new rows equally honest and needs no data migration.
 fn row_to_entry(row: &rusqlite::Row<'_>) -> rusqlite::Result<DaemonHistoryEntry> {
+    row_to_entry_with_body(row, &read_transcript_body(row, 9).unwrap_or_default())
+}
+
+fn row_to_entry_with_body(
+    row: &rusqlite::Row<'_>,
+    body: &PersistedTranscriptBody,
+) -> rusqlite::Result<DaemonHistoryEntry> {
     let kind: String = row.get(1)?;
     let created_at_unix_seconds: i64 = row.get(3)?;
     let output_format: Option<String> = row.get(6)?;
     let diarization_active: Option<bool> = row.get(7)?;
     let provenance: Option<String> = row.get(8)?;
-    let segments_json: Option<String> = row.get(9)?;
-    let has_segments = !parse_segments_json(segments_json).is_empty();
+    let has_segments = !body.segments.is_empty();
 
     Ok(DaemonHistoryEntry {
         id: row.get(0)?,
@@ -1333,6 +1286,11 @@ fn unix_millis_now() -> u128 {
 
 #[cfg(test)]
 mod tests {
+    fn prepared_store(home: impl AsRef<std::path::Path>) -> DaemonHistoryStore {
+        prepare_history(home.as_ref(), &mut Vec::new()).unwrap();
+        DaemonHistoryStore::open(home)
+    }
+
     use super::*;
     use crate::api::backend::WordTimestamp;
     use std::sync::{Arc, Barrier};
@@ -1340,7 +1298,7 @@ mod tests {
     #[test]
     fn daemon_history_store_records_lists_gets_and_deletes() {
         let temp = tempfile::tempdir().unwrap();
-        let store = DaemonHistoryStore::open(temp.path());
+        let store = prepared_store(temp.path());
         let entry = store
             .record(DaemonHistoryRecord {
                 kind: DaemonHistoryKind::File,
@@ -1411,8 +1369,8 @@ mod tests {
     #[test]
     fn daemon_history_store_conditional_delete_rejects_stale_revision_and_deletes_current() {
         let temp = tempfile::tempdir().unwrap();
-        let store = DaemonHistoryStore::open(temp.path());
-        let concurrent_store = DaemonHistoryStore::open(temp.path());
+        let store = prepared_store(temp.path());
+        let concurrent_store = prepared_store(temp.path());
         let entry = record_history_for_test(&store, "original transcript");
 
         // Simulate another request committing a newer revision between the
@@ -1470,7 +1428,7 @@ mod tests {
     #[test]
     fn daemon_history_store_conditional_delete_serializes_against_concurrent_update() {
         let temp = tempfile::tempdir().unwrap();
-        let store = DaemonHistoryStore::open(temp.path());
+        let store = prepared_store(temp.path());
         let entry = record_history_for_test(&store, "original transcript");
 
         // Hold an uncommitted writer update while the delete starts on a second
@@ -1497,7 +1455,7 @@ mod tests {
         )
         .unwrap();
 
-        let delete_store = DaemonHistoryStore::open(temp.path());
+        let delete_store = prepared_store(temp.path());
         let id = entry.id.clone();
         let start = Arc::new(Barrier::new(2));
         let delete_start = Arc::clone(&start);
@@ -1577,7 +1535,7 @@ mod tests {
     #[test]
     fn daemon_history_store_rejects_revision_overflow_without_deleting_or_updating() {
         let temp = tempfile::tempdir().unwrap();
-        let store = DaemonHistoryStore::open(temp.path());
+        let store = prepared_store(temp.path());
         let entry = record_history_for_test(&store, "max revision");
         let conn = store.connection().unwrap();
         conn.execute(
@@ -1613,7 +1571,7 @@ mod tests {
     #[test]
     fn daemon_history_store_rejects_negative_persisted_revision() {
         let temp = tempfile::tempdir().unwrap();
-        let store = DaemonHistoryStore::open(temp.path());
+        let store = prepared_store(temp.path());
         let entry = record_history_for_test(&store, "negative revision");
         let conn = store.connection().unwrap();
         conn.execute(
@@ -1645,7 +1603,7 @@ mod tests {
         for index in 0..24 {
             let home = home.clone();
             workers.push(std::thread::spawn(move || {
-                let store = DaemonHistoryStore::open(home);
+                let store = prepared_store(home);
                 store
                     .record(DaemonHistoryRecord {
                         kind: DaemonHistoryKind::Live,
@@ -1669,7 +1627,7 @@ mod tests {
             worker.join().unwrap();
         }
 
-        let store = DaemonHistoryStore::open(temp.path());
+        let store = prepared_store(temp.path());
         let entries = store.list().unwrap();
         assert_eq!(entries.len(), 24);
         for entry in entries {
@@ -1680,7 +1638,7 @@ mod tests {
     #[test]
     fn daemon_history_store_deletes_entries_older_than_cutoff() {
         let temp = tempfile::tempdir().unwrap();
-        let store = DaemonHistoryStore::open(temp.path());
+        let store = prepared_store(temp.path());
         let old = record_history_for_test(&store, "old transcript");
         let fresh = record_history_for_test(&store, "fresh transcript");
         set_history_created_at_for_test(&store, &old.id, 10);
@@ -1695,7 +1653,7 @@ mod tests {
     #[test]
     fn daemon_history_store_quarter_retention_prunes_at_the_90_day_boundary() {
         let temp = tempfile::tempdir().unwrap();
-        let store = DaemonHistoryStore::open(temp.path());
+        let store = prepared_store(temp.path());
         let now = unix_seconds_now();
         let max_age = crate::config::HistoryRetentionPolicy::Quarter
             .max_age_seconds()
@@ -1721,7 +1679,7 @@ mod tests {
     #[test]
     fn daemon_history_store_retains_most_recent_entries() {
         let temp = tempfile::tempdir().unwrap();
-        let store = DaemonHistoryStore::open(temp.path());
+        let store = prepared_store(temp.path());
         let oldest = record_history_for_test(&store, "oldest transcript");
         let middle = record_history_for_test(&store, "middle transcript");
         let newest = record_history_for_test(&store, "newest transcript");
@@ -1810,7 +1768,7 @@ mod tests {
     #[test]
     fn daemon_history_store_reads_entries_without_optional_metadata() {
         let temp = tempfile::tempdir().unwrap();
-        let store = DaemonHistoryStore::open(temp.path());
+        let store = prepared_store(temp.path());
         store
             .record(DaemonHistoryRecord {
                 kind: DaemonHistoryKind::File,
@@ -1840,7 +1798,7 @@ mod tests {
     #[test]
     fn daemon_history_store_search_finds_chinese_substrings() {
         let temp = tempfile::tempdir().unwrap();
-        let store = DaemonHistoryStore::open(temp.path());
+        let store = prepared_store(temp.path());
         record_history_for_test(&store, "我们讨论了历史记录的设计方案");
         record_history_for_test(&store, "今天天气很好，适合散步");
 
@@ -1867,7 +1825,7 @@ mod tests {
     #[test]
     fn daemon_history_store_search_treats_like_wildcards_as_literals() {
         let temp = tempfile::tempdir().unwrap();
-        let store = DaemonHistoryStore::open(temp.path());
+        let store = prepared_store(temp.path());
         let percent = record_history_for_test(&store, "progress hit 100% today");
         let underscore = record_history_for_test(&store, "field a_b equals one");
         // Decoy: matches an unescaped '%a_b%' pattern ('_' = any one char), so
@@ -1911,7 +1869,7 @@ mod tests {
     #[test]
     fn daemon_history_store_query_filters_by_kind() {
         let temp = tempfile::tempdir().unwrap();
-        let store = DaemonHistoryStore::open(temp.path());
+        let store = prepared_store(temp.path());
         store
             .record(DaemonHistoryRecord {
                 kind: DaemonHistoryKind::File,
@@ -1943,7 +1901,7 @@ mod tests {
     #[test]
     fn daemon_history_store_query_paginates_with_stable_order() {
         let temp = tempfile::tempdir().unwrap();
-        let store = DaemonHistoryStore::open(temp.path());
+        let store = prepared_store(temp.path());
         let first = record_history_for_test(&store, "entry one");
         let second = record_history_for_test(&store, "entry two");
         let third = record_history_for_test(&store, "entry three");
@@ -2021,7 +1979,7 @@ mod tests {
     #[test]
     fn daemon_history_store_derives_formats_from_segment_presence() {
         let temp = tempfile::tempdir().unwrap();
-        let store = DaemonHistoryStore::open(temp.path());
+        let store = prepared_store(temp.path());
 
         // No segments: only the text-shaped formats are advertised.
         let text_only = store
@@ -2146,7 +2104,7 @@ mod tests {
 
         // Opening through the store runs the migration; the legacy row survives
         // and reads back with no segments (not a crash).
-        let store = DaemonHistoryStore::open(temp.path());
+        let store = prepared_store(temp.path());
         let detail = store.get("hist-legacy").unwrap().unwrap();
         assert_eq!(detail.text, "legacy body");
         assert!(detail.segments.is_empty());
@@ -2193,7 +2151,7 @@ mod tests {
     #[test]
     fn daemon_history_store_read_path_corrects_legacy_lying_formats() {
         let temp = tempfile::tempdir().unwrap();
-        let store = DaemonHistoryStore::open(temp.path());
+        let store = prepared_store(temp.path());
         // Force schema creation (including the segments_json column) before
         // hand-inserting a row that predates it in spirit: formats overclaims
         // srt/vtt/verbose_json, segments_json is NULL.
@@ -2237,7 +2195,7 @@ mod tests {
     #[test]
     fn history_speaker_assignment_updates_only_segments_and_revision() {
         let temp = tempfile::tempdir().unwrap();
-        let store = DaemonHistoryStore::open(temp.path());
+        let store = prepared_store(temp.path());
         let entry = store
             .record(DaemonHistoryRecord {
                 kind: DaemonHistoryKind::File,
@@ -2301,7 +2259,7 @@ mod tests {
     #[test]
     fn history_replace_transcript_updates_body_and_rejects_stale_revision() {
         let temp = tempfile::tempdir().unwrap();
-        let store = DaemonHistoryStore::open(temp.path());
+        let store = prepared_store(temp.path());
         let entry = store
             .record(DaemonHistoryRecord {
                 kind: DaemonHistoryKind::File,
@@ -2403,7 +2361,7 @@ mod tests {
     #[test]
     fn timeline_degraded_reason_round_trips_and_legacy_body_is_none() {
         let temp = tempfile::tempdir().unwrap();
-        let store = DaemonHistoryStore::open(temp.path());
+        let store = prepared_store(temp.path());
         let reason = "aligned timeline is acoustically unconfident: mean chosen-bin log-prob -2.304 is below threshold -1.000 (severe transcript/audio mismatch)";
         let entry = store
             .record(DaemonHistoryRecord {
@@ -2445,9 +2403,11 @@ mod tests {
             Some(reason)
         );
 
-        let legacy = parse_transcript_body(Some(
-            r#"{"segments":[],"timeline_quality":"native_approximate"}"#.into(),
-        ));
+        let legacy = parse_transcript_body(
+            Some(r#"{"segments":[],"timeline_quality":"native_approximate"}"#.into()),
+            9,
+        )
+        .unwrap();
         assert_eq!(
             legacy.timeline_quality,
             Some(TimelineQuality::NativeApproximate)

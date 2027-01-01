@@ -1,7 +1,7 @@
 # OpenASR
 
 OpenASR is a local-first Apache-2.0 speech-to-text core. Use
-[architecture](ARCHITECTURE.md) for ownership and [contributing](CONTRIBUTING.md)
+[architecture](docs/ARCHITECTURE.md) for ownership and [contributing](.github/CONTRIBUTING.md)
 for setup, branch naming, checks and licensing. Read the affected code before
 editing. Reuse existing patterns. Confirm new subsystems, patterns, public
 contract changes and material scope or risk decisions. Size alone does not

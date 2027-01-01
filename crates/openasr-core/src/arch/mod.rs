@@ -1,4 +1,5 @@
 pub(crate) mod block_stack;
+pub(crate) mod family_integration;
 pub(crate) mod hparams;
 pub(crate) mod runtime_footprint;
 pub(crate) mod shape_orchestrator;
@@ -15,9 +16,8 @@ use crate::models::decode_policy_component_registry::{
 };
 use crate::models::executor_component_registry::materialize_builtin_executor as builtin_executor;
 use crate::models::ggml_family_adapter::{
-    GgmlAdapterBindingStrategy, GgmlExecutionCapability, GgmlFamilyAdapterDescriptor,
-    GgmlFamilyAdapterSelectionError, GgmlFamilyAdapterSelectionFields,
-    GgmlFamilyAdapterSelectionSpec, LanguageFamilyHint,
+    GgmlExecutionCapability, GgmlFamilyAdapterDescriptor, GgmlFamilyAdapterSelectionError,
+    GgmlFamilyAdapterSelectionFields, GgmlFamilyAdapterSelectionSpec, LanguageFamilyHint,
 };
 use crate::models::oasr_metadata::OASR_PACKAGE_VERSION_V1;
 use crate::models::qwen::QWEN3_ASR_MODEL_FAMILY;
@@ -26,15 +26,14 @@ use block_stack::{
     OpenAsrStageDescriptor,
 };
 use hparams::{
-    CANARY_DECODER_LAYERS_KEY, CANARY_ENCODER_LAYERS_KEY, CANARY_HPARAM_SCHEMA,
     COHERE_TRANSCRIBE_DECODER_LAYERS_KEY, COHERE_TRANSCRIBE_ENCODER_LAYERS_KEY,
     COHERE_TRANSCRIBE_HPARAM_SCHEMA, COHERE_V2_HPARAM_SCHEMA, DOLPHIN_HPARAM_SCHEMA,
     FIRERED_AED_HPARAM_SCHEMA, FIRERED_LLM_HPARAM_SCHEMA, FUNASR_NANO_HPARAM_SCHEMA,
     GRANITE_SPEECH_HPARAM_SCHEMA, MIMO_ASR_HPARAM_SCHEMA, MOONSHINE_HPARAM_SCHEMA,
-    MOSS_TD_HPARAM_SCHEMA, NEMOTRON_STREAMING_HPARAM_SCHEMA, PARAKEET_CTC_HPARAM_SCHEMA,
-    PARAKEET_TDT_HPARAM_SCHEMA, QWEN3_ARCHITECTURE_VALUE, QWEN3_ASR_HPARAM_SCHEMA,
-    QWEN3_AUDIO_LAYERS_KEY, QWEN3_LLM_LAYERS_KEY, S2T_HPARAM_SCHEMA, SENSEVOICE_HPARAM_SCHEMA,
-    WAV2VEC2_CTC_HPARAM_SCHEMA, WHISPER_HPARAM_SCHEMA, XASR_ZIPFORMER_HPARAM_SCHEMA,
+    MOSS_TD_HPARAM_SCHEMA, NEMOTRON_STREAMING_HPARAM_SCHEMA, PARAKEET_TDT_HPARAM_SCHEMA,
+    QWEN3_ARCHITECTURE_VALUE, QWEN3_ASR_HPARAM_SCHEMA, QWEN3_AUDIO_LAYERS_KEY,
+    QWEN3_LLM_LAYERS_KEY, SENSEVOICE_HPARAM_SCHEMA, WHISPER_HPARAM_SCHEMA,
+    XASR_ZIPFORMER_HPARAM_SCHEMA,
 };
 
 pub(crate) const GENERAL_ARCHITECTURE_KEY: &str = "general.architecture";
@@ -99,6 +98,18 @@ pub const COHERE_V2_DECODE_POLICY_ID: &str = "cohere-transcribe-v2.greedy.seq2se
 pub(crate) const COHERE_V2_RUNTIME_TENSOR_CONTRACT_ID: &str =
     "cohere-transcribe-v2.runtime-tensors.v1";
 
+// These content identities qualify the specialized sealed CPU session path;
+// unknown packs must continue through the ordinary execution path.
+pub(crate) fn cohere_v2_cpu_session_content_qualified(id: &str) -> bool {
+    matches!(
+        id,
+        "sha256:b8949482487afdc729f876f8bbedaed59bbb8e2e9c9847fa8e10964aa3524279"
+            | "sha256:4861ecb52e7f2f1f168579e5269c7ee4bf5a01c680dc486c4a3e4de4f21a8e6d"
+            | "sha256:35a3ac53bec2da85098ddae21690a57f54d5338cab9162bbc663cf1854a0f9cf"
+            | "sha256:91b9bf389b51363e135440d11e8f738644c5ef798c779271a4687a36ff025828"
+    )
+}
+
 pub const WHISPER_GGML_ARCHITECTURE_ID: &str = "whisper-encoder-decoder";
 pub const WHISPER_GGML_ADAPTER_ID: &str = "ggml-family-whisper-runtime-v1";
 pub const WHISPER_AUDIO_FRONTEND_ID: &str = "whisper.logmel.16khz.mono.v0";
@@ -115,18 +126,9 @@ pub const QWEN3_ASR_DECODE_POLICY_ID: &str = "qwen3-asr.greedy.seq2seq.v1";
 pub(crate) const QWEN3_ASR_RUNTIME_TENSOR_CONTRACT_ID: &str = "qwen3-asr.runtime-tensors.v1";
 pub(crate) const QWEN3_ASR_EXECUTOR_COMPONENT_ID: &str = "qwen3-asr.ggml-executor.v1";
 
-// parakeet-ctc (FastConformer-CTC, the goal-1 Ctc-shape onboarding).
-pub const PARAKEET_CTC_GGML_ARCHITECTURE_ID: &str = "parakeet-fastconformer-ctc";
-pub const PARAKEET_CTC_GGML_ADAPTER_ID: &str = "ggml-family-parakeet-ctc-runtime-v1";
-pub const PARAKEET_CTC_AUDIO_FRONTEND_ID: &str = "parakeet-ctc.logmel80.16khz.mono.v0";
-pub const PARAKEET_CTC_TOKENIZER_ID: &str = "parakeet-ctc.spm-bpe.v0";
-pub const PARAKEET_CTC_DECODE_POLICY_ID: &str = "parakeet-ctc.greedy.ctc.v0";
-pub(crate) const PARAKEET_CTC_RUNTIME_TENSOR_CONTRACT_ID: &str = "parakeet-ctc.runtime-tensors.v0";
-pub(crate) const PARAKEET_CTC_EXECUTOR_COMPONENT_ID: &str = "parakeet-ctc.ggml-executor.v0";
-
 // parakeet-tdt (FastConformer + Token-and-Duration Transducer, 25 European
 // languages). Component ids are defined ahead of the full descriptor entry
-// (the parakeet-ctc S2->S4 staging precedent): the importer writes them as
+// by design: the importer writes them as
 // pack metadata; the descriptor + executor wiring lands with the executor.
 pub const PARAKEET_TDT_GGML_ARCHITECTURE_ID: &str = "parakeet-fastconformer-tdt";
 pub const PARAKEET_TDT_GGML_ADAPTER_ID: &str = "ggml-family-parakeet-tdt-runtime-v1";
@@ -154,40 +156,6 @@ const NEMOTRON_STREAMING_RECOGNIZED_LANGUAGES: &[&str] = &[
     "ar", "bg", "cs", "da", "de", "en", "es", "et", "fi", "fr", "hi", "hr", "hu", "it", "ja", "ko",
     "nb", "nl", "pl", "pt", "ro", "ru", "sk", "sv", "tr", "uk", "vi", "zh",
 ];
-
-// wav2vec2-ctc (facebook/wav2vec2-base-960h, raw-waveform CTC onboarding).
-pub const WAV2VEC2_CTC_GGML_ARCHITECTURE_ID: &str = "wav2vec2-ctc";
-pub const WAV2VEC2_CTC_GGML_ADAPTER_ID: &str = "ggml-family-wav2vec2-ctc-runtime-v1";
-pub const WAV2VEC2_CTC_AUDIO_FRONTEND_ID: &str = "wav2vec2-ctc.raw-waveform.16khz.mono.v0";
-pub const WAV2VEC2_CTC_TOKENIZER_ID: &str = "wav2vec2-ctc.char.v0";
-pub const WAV2VEC2_CTC_DECODE_POLICY_ID: &str = "wav2vec2-ctc.greedy.ctc.v0";
-pub(crate) const WAV2VEC2_CTC_RUNTIME_TENSOR_CONTRACT_ID: &str = "wav2vec2-ctc.runtime-tensors.v0";
-pub(crate) const WAV2VEC2_CTC_EXECUTOR_COMPONENT_ID: &str = "wav2vec2-ctc.ggml-executor.v0";
-
-// s2t (facebook/s2t-small-librispeech-asr, MIT): Speech2Text transformer
-// encoder-decoder -- Kaldi 80-mel fbank + utterance CMVN -> 2x Conv1d k5/s2
-// + GLU -> 12 pre-norm ReLU transformer encoder layers (d_model 256, 4 heads)
-// -> 6 pre-norm ReLU transformer decoder layers with self+cross attention ->
-// tied 10000-token SPM BPE output. Consolidated into ONE family row; generic
-// encoder/decoder glue is shared via the standard transformer blocks.
-pub(crate) const S2T_GGML_ARCHITECTURE_ID: &str = "s2t-transformer";
-pub(crate) const S2T_GGML_ADAPTER_ID: &str = "ggml-family-s2t-runtime-v1";
-pub(crate) const S2T_MODEL_FAMILY: &str = "s2t";
-pub(crate) const S2T_AUDIO_FRONTEND_ID: &str = "s2t.kaldi-fbank80.16khz.mono.v0";
-pub(crate) const S2T_TOKENIZER_ID: &str = "s2t.spm-bpe.v0";
-pub(crate) const S2T_DECODE_POLICY_ID: &str = "s2t.greedy.seq2seq.v0";
-pub(crate) const S2T_RUNTIME_TENSOR_CONTRACT_ID: &str = "s2t.runtime-tensors.v0";
-pub(crate) const S2T_EXECUTOR_COMPONENT_ID: &str = "s2t.ggml-executor.v0";
-
-// Canary-180M-Flash: FastConformer encoder + Transformer seq2seq decoder.
-pub(crate) const CANARY_GGML_ARCHITECTURE_ID: &str = "canary";
-pub(crate) const CANARY_GGML_ADAPTER_ID: &str = "ggml-family-canary-runtime-v1";
-pub(crate) const CANARY_MODEL_FAMILY: &str = "canary";
-pub(crate) const CANARY_AUDIO_FRONTEND_ID: &str = "canary.log-mel128.16khz.mono.v0";
-pub(crate) const CANARY_TOKENIZER_ID: &str = "canary.aggregate-spm.v0";
-pub(crate) const CANARY_DECODE_POLICY_ID: &str = "canary.greedy.seq2seq.v0";
-pub(crate) const CANARY_RUNTIME_TENSOR_CONTRACT_ID: &str = "canary.runtime-tensors.v0";
-pub(crate) const CANARY_EXECUTOR_COMPONENT_ID: &str = "canary.ggml-executor.v0";
 
 // X-ASR Zipformer (GilgameshWind/X-ASR-zh-en, streaming RNN-T transducer).
 pub const XASR_ZIPFORMER_GGML_ARCHITECTURE_ID: &str = "xasr-zipformer-transducer";
@@ -724,7 +692,6 @@ const QWEN_RECOGNIZED_LANGUAGES: &[&str] = &[
     "ja", "ko", "mk", "ms", "nl", "pl", "pt", "ro", "ru", "sv", "th", "tr", "vi", "zh",
 ];
 const ENGLISH_RECOGNIZED_LANGUAGES: &[&str] = &["en"];
-const CANARY_RECOGNIZED_LANGUAGES: &[&str] = &["de", "en", "es", "fr"];
 const PARAKEET_TDT_RECOGNIZED_LANGUAGES: &[&str] = &[
     "bg", "cs", "da", "de", "el", "en", "es", "et", "fi", "fr", "hr", "hu", "it", "lt", "lv", "mt",
     "nl", "pl", "pt", "ro", "ru", "sk", "sl", "sv", "uk",
@@ -802,17 +769,6 @@ pub enum OpenAsrWordTimestampStrategy {
     DecodeSensitive,
 }
 
-/// Which reusable prepared-runtime component materializes resident model state.
-/// Family identity is deliberately absent: another family with identical
-/// computation may select an existing component without adding a central
-/// architecture match.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum OpenAsrPreparedRuntimeStrategy {
-    FamilyOwned,
-    SharedCohereTranscribeV1,
-    SharedQwen3AsrV1,
-}
-
 /// A processor-specific cut algorithm for plain file transcription. Keep
 /// its options, planner and provenance bound as one unit.
 #[derive(Debug, Clone, Copy)]
@@ -855,11 +811,6 @@ pub(crate) struct OpenAsrExecutionContract {
     pub phrase_bias: OpenAsrPhraseBiasStrategy,
     pub supports_translation_task: bool,
     pub supports_source_language_hint: bool,
-    /// Concrete LoRA/OADP binding the executor must implement. Dispatch
-    /// cross-checks this value against the materialized executor, so a family
-    /// cannot self-certify support by toggling a boolean.
-    pub adapter_binding: GgmlAdapterBindingStrategy,
-    pub prepared_runtime: OpenAsrPreparedRuntimeStrategy,
     pub word_timestamps: OpenAsrWordTimestampStrategy,
     pub streaming_partial_granularity: StreamingPartialGranularity,
     pub speaker_segmentation: SpeakerSegmentationSource,
@@ -879,9 +830,49 @@ pub(crate) struct OpenAsrTopologyContract {
     pub block_stack: OpenAsrBlockStackStrategy,
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OpenAsrDecoderReuse {
+    #[default]
+    ProviderDefault,
+    /// Serial CPU seq2seq with F32 or Q8 tensors.
+    SerialCpuSeq2Seq,
+    /// One resident KV graph on CPU for F16 and Q8 packs.
+    SerialCpuLlm,
+    /// The same for F16, Q8 and Q4_K packs, plus reusable compact GPU output.
+    SerialCpuLlmAndReusableCompact,
+}
+
+impl OpenAsrDecoderReuse {
+    /// Whether a pack with these tensor types may keep one KV graph on CPU.
+    pub(crate) fn admits_cpu_resident_kv(self, tensor_types: impl Iterator<Item = i32>) -> bool {
+        use crate::ggml_runtime::{GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_Q4_K, GGML_TYPE_Q8_0};
+        if self == Self::SerialCpuSeq2Seq {
+            let mut types = tensor_types.peekable();
+            return types.peek().is_some()
+                && types.all(|ty| matches!(ty, GGML_TYPE_F32 | GGML_TYPE_Q8_0));
+        }
+        let q4 = match self {
+            Self::ProviderDefault | Self::SerialCpuSeq2Seq => return false,
+            Self::SerialCpuLlm => false,
+            Self::SerialCpuLlmAndReusableCompact => true,
+        };
+        let mut has_weight = false;
+        for tensor_type in tensor_types {
+            match tensor_type {
+                GGML_TYPE_F16 | GGML_TYPE_Q8_0 => has_weight = true,
+                GGML_TYPE_Q4_K if q4 => has_weight = true,
+                GGML_TYPE_F32 => (),
+                _ => return false,
+            }
+        }
+        has_weight
+    }
+}
+
 /// Required strategy and deep runtime optimization facts for one native family.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct OpenAsrOptimizationContract {
+    pub decoder_reuse: OpenAsrDecoderReuse,
     pub prefer_cpu_decoder_for_multichunk_metal: bool,
     pub auto_gpu_policy: crate::ggml_runtime::AutoGpuPolicy,
     pub encoder_attention_span: OpenAsrEncoderAttentionSpan,
@@ -902,18 +893,14 @@ pub(crate) enum SkeletonFixtureKind {
     CohereTranscribe,
     Whisper,
     Qwen3Asr,
-    ParakeetCtc,
     ParakeetTdt,
     NemotronStreaming,
-    Wav2Vec2Ctc,
     XasrZipformer,
     Moonshine,
     Dolphin,
     SenseVoice,
     FireRedAed,
     FireRed2Llm,
-    S2T,
-    Canary,
     FunasrNano,
     MimoAsr,
     MossTranscribeDiarize,
@@ -953,19 +940,10 @@ impl OpenAsrArchitectureDescriptor {
     pub(crate) fn build_resident_topology<'a>(
         self,
         verified_pack: &'a crate::models::pack_verifier::VerifiedPack,
-        candidate: &'a crate::device::execution_policy::ExecutionCandidate,
-        intent: &'a crate::device::execution_policy::ExecutionIntent,
         session: &'a runtime_footprint::ResidentSessionEnvelope,
-        allow_unified_runtime: bool,
     ) -> Result<runtime_footprint::ResidentTopology<'a>, runtime_footprint::ResidentTopologyError>
     {
-        let inputs = runtime_footprint::ResidentTopologyInputs::new(
-            verified_pack,
-            candidate,
-            intent,
-            session,
-            allow_unified_runtime,
-        );
+        let inputs = runtime_footprint::ResidentTopologyInputs::new(verified_pack, session);
         self.resident_footprint.build_topology(
             runtime_footprint::ResidentArchitectureId::from_descriptor(
                 self.identity.model_architecture,
@@ -1013,7 +991,6 @@ impl OpenAsrArchitectureDescriptor {
             decode_policy_id: self.topology_contract.decode_driver.decode_policy_id(),
             execution_capability: self.execution_contract.execution_capability,
             execution_capabilities: self.execution_contract.execution_capabilities,
-            adapter_binding: self.execution_contract.adapter_binding,
             speaker_segmentation: self.execution_contract.speaker_segmentation,
             phrase_bias: self.execution_contract.phrase_bias,
             word_timestamps: self.execution_contract.word_timestamps,
@@ -1651,10 +1628,6 @@ impl OpenAsrArchitectureRegistry {
         // shape (S0) is encoder-only (`decoder_stage: None`); the autoregressive
         // shapes require a decoder stage. `expected_decoder_kind` is `None` for
         // Ctc, `Some` otherwise.
-        // The Ctc shape accepts more than one encoder block (parakeet's
-        // FastConformer `ConformerBlock` and wav2vec2's post-norm transformer
-        // layer are both valid CTC encoders), so the expected-encoder check is a
-        // small allowed-set, not a single kind.
         let (expected_encoder_kinds, expected_decoder_kind): (&[OpenAsrBlockKind], _) =
             match block_stack.orchestration_shape {
                 OpenAsrOrchestrationShape::LlmDecoder => (
@@ -1671,7 +1644,6 @@ impl OpenAsrArchitectureRegistry {
                 OpenAsrOrchestrationShape::Ctc => (
                     &[
                         OpenAsrBlockKind::ConformerBlock,
-                        OpenAsrBlockKind::Wav2Vec2PostNormEncoderLayer,
                         OpenAsrBlockKind::SanMFsmnEncoderLayer,
                     ],
                     None,
@@ -1750,6 +1722,7 @@ macro_rules! core_pack {
 }
 
 const ALL_BACKENDS_GLOBAL_ATTENTION: OpenAsrOptimizationContract = OpenAsrOptimizationContract {
+    decoder_reuse: OpenAsrDecoderReuse::ProviderDefault,
     prefer_cpu_decoder_for_multichunk_metal: false,
     auto_gpu_policy: AutoGpuPolicy::AllBackends,
     encoder_attention_span: OpenAsrEncoderAttentionSpan::GlobalQuadratic {
@@ -1809,8 +1782,6 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
             phrase_bias: OpenAsrPhraseBiasStrategy::Always,
             supports_translation_task: false,
             supports_source_language_hint: true,
-            adapter_binding: GgmlAdapterBindingStrategy::Unsupported,
-            prepared_runtime: OpenAsrPreparedRuntimeStrategy::SharedCohereTranscribeV1,
             word_timestamps: OpenAsrWordTimestampStrategy::DecodeInvariant,
             streaming_partial_granularity: StreamingPartialGranularity::RevisableSnapshot,
             speaker_segmentation: SpeakerSegmentationSource::External,
@@ -1847,6 +1818,7 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
             // composing them (taking the min) is a no-op here.
         },
         optimization_contract: OpenAsrOptimizationContract {
+            decoder_reuse: OpenAsrDecoderReuse::ProviderDefault,
             prefer_cpu_decoder_for_multichunk_metal: true,
             auto_gpu_policy: AutoGpuPolicy::AllBackends,
             // The decoder does have a speaker-token mode (`<|diarize|>` ->
@@ -1901,8 +1873,6 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
             phrase_bias: OpenAsrPhraseBiasStrategy::Always,
             supports_translation_task: false,
             supports_source_language_hint: true,
-            adapter_binding: GgmlAdapterBindingStrategy::Unsupported,
-            prepared_runtime: OpenAsrPreparedRuntimeStrategy::FamilyOwned,
             word_timestamps: OpenAsrWordTimestampStrategy::DecodeInvariant,
             streaming_partial_granularity: StreamingPartialGranularity::RevisableSnapshot,
             speaker_segmentation: SpeakerSegmentationSource::External,
@@ -1925,6 +1895,7 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
             },
         },
         optimization_contract: OpenAsrOptimizationContract {
+            decoder_reuse: OpenAsrDecoderReuse::ProviderDefault,
             prefer_cpu_decoder_for_multichunk_metal: false,
             auto_gpu_policy: AutoGpuPolicy::AllBackends,
             encoder_attention_span: OpenAsrEncoderAttentionSpan::GlobalQuadratic {
@@ -1975,8 +1946,6 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
             phrase_bias: OpenAsrPhraseBiasStrategy::Always,
             supports_translation_task: true,
             supports_source_language_hint: true,
-            adapter_binding: GgmlAdapterBindingStrategy::Unsupported,
-            prepared_runtime: OpenAsrPreparedRuntimeStrategy::FamilyOwned,
             word_timestamps: OpenAsrWordTimestampStrategy::DecodeSensitive,
             streaming_partial_granularity: StreamingPartialGranularity::RevisableSnapshot,
             speaker_segmentation: SpeakerSegmentationSource::External,
@@ -2003,6 +1972,7 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
             // is, so it needs no additional longform safety cap.
         },
         optimization_contract: OpenAsrOptimizationContract {
+            decoder_reuse: OpenAsrDecoderReuse::ProviderDefault,
             prefer_cpu_decoder_for_multichunk_metal: false,
             auto_gpu_policy: AutoGpuPolicy::AllBackends,
             encoder_attention_span: OpenAsrEncoderAttentionSpan::FixedWindow,
@@ -2045,8 +2015,6 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
             phrase_bias: OpenAsrPhraseBiasStrategy::Always,
             supports_translation_task: false,
             supports_source_language_hint: false,
-            adapter_binding: GgmlAdapterBindingStrategy::Qwen3AsrLoraV1,
-            prepared_runtime: OpenAsrPreparedRuntimeStrategy::SharedQwen3AsrV1,
             word_timestamps: OpenAsrWordTimestampStrategy::DecodeInvariant,
             streaming_partial_granularity: StreamingPartialGranularity::RevisableSnapshot,
             speaker_segmentation: SpeakerSegmentationSource::External,
@@ -2080,6 +2048,7 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
             // attention, so it does not change this classification.
         },
         optimization_contract: OpenAsrOptimizationContract {
+            decoder_reuse: OpenAsrDecoderReuse::SerialCpuLlmAndReusableCompact,
             prefer_cpu_decoder_for_multichunk_metal: false,
             // Left un-gated (`AllBackends`) for now: the measured 1.71x Metal
             // slowdown at qwen's recommended 1.7B @ q8_0 config looks like a
@@ -2100,72 +2069,6 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
             SkeletonFixtureKind::Qwen3Asr,
             Some("tooling/qwen-reference-dumper/dump_golden.py"),
         ),
-    },
-    OpenAsrArchitectureDescriptor {
-        resident_footprint: runtime_footprint::TEXT_STATE_FOOTPRINT,
-        identity: OpenAsrIdentityContract {
-            runtime_architecture_aliases: &["parakeet-ctc", "parakeet"],
-            model_family: "parakeet-ctc",
-            model_architecture: PARAKEET_CTC_GGML_ARCHITECTURE_ID,
-            adapter_id: PARAKEET_CTC_GGML_ADAPTER_ID,
-            catalog_family_id: "parakeet",
-            module_slug: "parakeet_ctc",
-            recognized_languages: ENGLISH_RECOGNIZED_LANGUAGES,
-            language_family_hint: LanguageFamilyHint::FixedMonolingual { language: "en" },
-            dialect_capability: OpenAsrDialectCapability::NotAdvertised,
-        },
-        pack_contract: core_pack!(
-            parakeet_ctc::convert_local_parakeet_ctc_source_to_runtime_pack,
-            audio_frontend_id: PARAKEET_CTC_AUDIO_FRONTEND_ID,
-            runtime_tensor_contract_id: PARAKEET_CTC_RUNTIME_TENSOR_CONTRACT_ID,
-            tokenizer_id: PARAKEET_CTC_TOKENIZER_ID,
-            hparam_schema: PARAKEET_CTC_HPARAM_SCHEMA,
-        ),
-        execution_contract: OpenAsrExecutionContract {
-            executor_component_id: PARAKEET_CTC_EXECUTOR_COMPONENT_ID,
-            runtime_factory: builtin_executor::<crate::models::parakeet_ctc::executor::ParakeetCtcGgmlExecutor>,
-            execution_capability: GgmlExecutionCapability::DedicatedRuntimeExecutorV1,
-            execution_capabilities: CPU_AND_FULL_DEVICE_EXECUTION,
-            phrase_bias: OpenAsrPhraseBiasStrategy::Always,
-            supports_translation_task: false,
-            supports_source_language_hint: false,
-            adapter_binding: GgmlAdapterBindingStrategy::Unsupported,
-            prepared_runtime: OpenAsrPreparedRuntimeStrategy::FamilyOwned,
-            word_timestamps: OpenAsrWordTimestampStrategy::DecodeInvariant,
-            streaming_partial_granularity: StreamingPartialGranularity::RevisableSnapshot,
-            speaker_segmentation: SpeakerSegmentationSource::External,
-            word_timestamp_source: WordTimestampSource::Native,
-            default_file_policy: None,
-            longform_slice_shape: OpenAsrLongformSliceShape::SharedWindow,
-            invocation_span: OpenAsrInvocationSpan::Elastic,
-            // Character/BPE CTC: whether an imported checkpoint's vocab includes
-            // punctuation depends on that specific checkpoint's training corpus,
-            // not the architecture, so this cannot be stated as a fixed
-            // per-family fact. The generated inventory therefore exports an
-            // unclaimed value for catalog tooling.
-            emits_punctuation: None,
-        },
-        topology_contract: OpenAsrTopologyContract {
-            // Non-autoregressive CTC: encoder + CTC head only, no decoder stage.
-            decoder_state_topology: OpenAsrDecoderStateTopology::None,
-            decode_driver: OpenAsrDecodeDriverStrategy::SharedCtcGreedy {
-                policy: decode_policy::PARAKEET_CTC_DECODE_POLICY_COMPONENT,
-            },
-            block_stack: OpenAsrBlockStackStrategy::Shared(OpenAsrBlockStackDescriptor {
-                orchestration_shape: OpenAsrOrchestrationShape::Ctc,
-                encoder_stage: Some(OpenAsrStageDescriptor {
-                    block_kind: OpenAsrBlockKind::ConformerBlock,
-                    layer_count_hparam: "parakeet.n_layers",
-                    tensor_name_scope: "enc.blk",
-                }),
-                decoder_stage: None,
-            }),
-            // FastConformer encoder is full self-attention over the whole chunk:
-            // quadratic in chunk length (issue #68).
-        },
-        optimization_contract: ALL_BACKENDS_GLOBAL_ATTENTION,
-        quantization_contract: quantization(crate::models::parakeet_ctc::package_import::TENSOR_QUANTIZATION_CONTRACT),
-        conformance_contract: with_fixture("parakeet", SkeletonFixtureKind::ParakeetCtc, None),
     },
     OpenAsrArchitectureDescriptor {
         resident_footprint: runtime_footprint::TEXT_STATE_FOOTPRINT,
@@ -2200,8 +2103,6 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
             phrase_bias: OpenAsrPhraseBiasStrategy::Unsupported,
             supports_translation_task: false,
             supports_source_language_hint: false,
-            adapter_binding: GgmlAdapterBindingStrategy::Unsupported,
-            prepared_runtime: OpenAsrPreparedRuntimeStrategy::FamilyOwned,
             word_timestamps: OpenAsrWordTimestampStrategy::DecodeInvariant,
             streaming_partial_granularity: StreamingPartialGranularity::RevisableSnapshot,
             speaker_segmentation: SpeakerSegmentationSource::External,
@@ -2238,69 +2139,6 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
         conformance_contract: with_fixture("parakeet-tdt", SkeletonFixtureKind::ParakeetTdt, None),
     },
     OpenAsrArchitectureDescriptor {
-        resident_footprint: runtime_footprint::TEXT_STATE_FOOTPRINT,
-        identity: OpenAsrIdentityContract {
-            runtime_architecture_aliases: &["wav2vec2-ctc", "wav2vec2"],
-            model_family: "wav2vec2-ctc",
-            model_architecture: WAV2VEC2_CTC_GGML_ARCHITECTURE_ID,
-            adapter_id: WAV2VEC2_CTC_GGML_ADAPTER_ID,
-            catalog_family_id: "wav2vec2",
-            module_slug: "wav2vec2_ctc",
-            recognized_languages: ENGLISH_RECOGNIZED_LANGUAGES,
-            language_family_hint: LanguageFamilyHint::FixedMonolingual { language: "en" },
-            dialect_capability: OpenAsrDialectCapability::NotAdvertised,
-        },
-        pack_contract: core_pack!(
-            wav2vec2_ctc::convert_local_wav2vec2_ctc_source_to_runtime_pack,
-            audio_frontend_id: WAV2VEC2_CTC_AUDIO_FRONTEND_ID,
-            runtime_tensor_contract_id: WAV2VEC2_CTC_RUNTIME_TENSOR_CONTRACT_ID,
-            tokenizer_id: WAV2VEC2_CTC_TOKENIZER_ID,
-            hparam_schema: WAV2VEC2_CTC_HPARAM_SCHEMA,
-        ),
-        execution_contract: OpenAsrExecutionContract {
-            executor_component_id: WAV2VEC2_CTC_EXECUTOR_COMPONENT_ID,
-            runtime_factory: builtin_executor::<crate::models::wav2vec2_ctc::executor::Wav2Vec2CtcGgmlExecutor>,
-            execution_capability: GgmlExecutionCapability::DedicatedRuntimeExecutorV1,
-            execution_capabilities: CPU_AND_FULL_DEVICE_EXECUTION,
-            phrase_bias: OpenAsrPhraseBiasStrategy::Always,
-            supports_translation_task: false,
-            supports_source_language_hint: false,
-            adapter_binding: GgmlAdapterBindingStrategy::Unsupported,
-            prepared_runtime: OpenAsrPreparedRuntimeStrategy::FamilyOwned,
-            word_timestamps: OpenAsrWordTimestampStrategy::DecodeInvariant,
-            streaming_partial_granularity: StreamingPartialGranularity::RevisableSnapshot,
-            speaker_segmentation: SpeakerSegmentationSource::External,
-            word_timestamp_source: WordTimestampSource::Native,
-            default_file_policy: None,
-            longform_slice_shape: OpenAsrLongformSliceShape::SharedWindow,
-            invocation_span: OpenAsrInvocationSpan::Elastic,
-            // Character CTC: same BYO-checkpoint reasoning as parakeet-ctc above.
-            emits_punctuation: None,
-        },
-        topology_contract: OpenAsrTopologyContract {
-            // Non-autoregressive CTC: raw-waveform conv extractor + post-norm
-            // transformer encoder + CTC head, no decoder stage.
-            decoder_state_topology: OpenAsrDecoderStateTopology::None,
-            decode_driver: OpenAsrDecodeDriverStrategy::SharedCtcGreedy {
-                policy: decode_policy::WAV2VEC2_CTC_DECODE_POLICY_COMPONENT,
-            },
-            block_stack: OpenAsrBlockStackStrategy::Shared(OpenAsrBlockStackDescriptor {
-                orchestration_shape: OpenAsrOrchestrationShape::Ctc,
-                encoder_stage: Some(OpenAsrStageDescriptor {
-                    block_kind: OpenAsrBlockKind::Wav2Vec2PostNormEncoderLayer,
-                    layer_count_hparam: "wav2vec2.n_layers",
-                    tensor_name_scope: "enc.blk",
-                }),
-                decoder_stage: None,
-            }),
-            // Post-norm transformer encoder is full self-attention over the
-            // whole chunk: quadratic in chunk length (issue #68).
-        },
-        optimization_contract: ALL_BACKENDS_GLOBAL_ATTENTION,
-        quantization_contract: quantization(crate::models::wav2vec2_ctc::package_import::TENSOR_QUANTIZATION_CONTRACT),
-        conformance_contract: with_fixture("wav2vec2", SkeletonFixtureKind::Wav2Vec2Ctc, None),
-    },
-    OpenAsrArchitectureDescriptor {
         resident_footprint: runtime_footprint::STREAM_STATE_FOOTPRINT,
         identity: OpenAsrIdentityContract {
             runtime_architecture_aliases: &["nemotron-streaming"],
@@ -2334,8 +2172,6 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
             phrase_bias: OpenAsrPhraseBiasStrategy::Unsupported,
             supports_translation_task: false,
             supports_source_language_hint: true,
-            adapter_binding: GgmlAdapterBindingStrategy::Unsupported,
-            prepared_runtime: OpenAsrPreparedRuntimeStrategy::FamilyOwned,
             word_timestamps: OpenAsrWordTimestampStrategy::DecodeInvariant,
             streaming_partial_granularity: StreamingPartialGranularity::FrameSyncAppend,
             speaker_segmentation: SpeakerSegmentationSource::External,
@@ -2356,6 +2192,7 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
             },
         },
         optimization_contract: OpenAsrOptimizationContract {
+            decoder_reuse: OpenAsrDecoderReuse::ProviderDefault,
             prefer_cpu_decoder_for_multichunk_metal: false,
             auto_gpu_policy: AutoGpuPolicy::Never,
             encoder_attention_span: OpenAsrEncoderAttentionSpan::LocalChunked,
@@ -2393,8 +2230,6 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
             phrase_bias: OpenAsrPhraseBiasStrategy::Unsupported,
             supports_translation_task: false,
             supports_source_language_hint: false,
-            adapter_binding: GgmlAdapterBindingStrategy::Unsupported,
-            prepared_runtime: OpenAsrPreparedRuntimeStrategy::FamilyOwned,
             word_timestamps: OpenAsrWordTimestampStrategy::DecodeInvariant,
             streaming_partial_granularity: StreamingPartialGranularity::FrameSyncAppend,
             speaker_segmentation: SpeakerSegmentationSource::External,
@@ -2423,6 +2258,7 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
             // applies (issue #68).
         },
         optimization_contract: OpenAsrOptimizationContract {
+            decoder_reuse: OpenAsrDecoderReuse::ProviderDefault,
             prefer_cpu_decoder_for_multichunk_metal: false,
             // Was measured CPU-favored on the M1 host, but that measurement
             // predates the encoder-weight-placement fix (#139): the encoder
@@ -2475,8 +2311,6 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
             phrase_bias: OpenAsrPhraseBiasStrategy::Always,
             supports_translation_task: false,
             supports_source_language_hint: false,
-            adapter_binding: GgmlAdapterBindingStrategy::MoonshineLoraV1,
-            prepared_runtime: OpenAsrPreparedRuntimeStrategy::FamilyOwned,
             word_timestamps: OpenAsrWordTimestampStrategy::DecodeInvariant,
             streaming_partial_granularity: StreamingPartialGranularity::RevisableSnapshot,
             speaker_segmentation: SpeakerSegmentationSource::External,
@@ -2506,6 +2340,7 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
             // default, so composing them (taking the min) is a no-op here.
         },
         optimization_contract: OpenAsrOptimizationContract {
+            decoder_reuse: OpenAsrDecoderReuse::SerialCpuSeq2Seq,
             prefer_cpu_decoder_for_multichunk_metal: false,
             // Host waveform/token preparation sits outside Moonshine's neural
             // graphs. Metal/CUDA/HIP run the complete encoder and decoder on
@@ -2558,8 +2393,6 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
             },
             supports_translation_task: false,
             supports_source_language_hint: false,
-            adapter_binding: GgmlAdapterBindingStrategy::Unsupported,
-            prepared_runtime: OpenAsrPreparedRuntimeStrategy::FamilyOwned,
             word_timestamps: OpenAsrWordTimestampStrategy::DecodeInvariant,
             streaming_partial_granularity: StreamingPartialGranularity::RevisableSnapshot,
             speaker_segmentation: SpeakerSegmentationSource::External,
@@ -2589,6 +2422,7 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
             // (issue #68).
         },
         optimization_contract: OpenAsrOptimizationContract {
+            decoder_reuse: OpenAsrDecoderReuse::ProviderDefault,
             prefer_cpu_decoder_for_multichunk_metal: false,
             // Auto prefers the accelerator: once the E-Branchformer encoder + CTC
             // head weights live in a WEIGHTS-usage static arena (so the ggml
@@ -2639,8 +2473,6 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
             phrase_bias: OpenAsrPhraseBiasStrategy::Always,
             supports_translation_task: false,
             supports_source_language_hint: false,
-            adapter_binding: GgmlAdapterBindingStrategy::Unsupported,
-            prepared_runtime: OpenAsrPreparedRuntimeStrategy::FamilyOwned,
             word_timestamps: OpenAsrWordTimestampStrategy::DecodeInvariant,
             streaming_partial_granularity: StreamingPartialGranularity::RevisableSnapshot,
             speaker_segmentation: SpeakerSegmentationSource::External,
@@ -2706,8 +2538,6 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
             phrase_bias: OpenAsrPhraseBiasStrategy::Unsupported,
             supports_translation_task: false,
             supports_source_language_hint: false,
-            adapter_binding: GgmlAdapterBindingStrategy::Unsupported,
-            prepared_runtime: OpenAsrPreparedRuntimeStrategy::FamilyOwned,
             word_timestamps: OpenAsrWordTimestampStrategy::DecodeInvariant,
             streaming_partial_granularity: StreamingPartialGranularity::RevisableSnapshot,
             speaker_segmentation: SpeakerSegmentationSource::External,
@@ -2752,7 +2582,7 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
         ),
     },
     OpenAsrArchitectureDescriptor {
-        resident_footprint: runtime_footprint::FIRERED_LLM_RESIDENT_FOOTPRINT,
+        resident_footprint: runtime_footprint::DECODER_STATE_FOOTPRINT,
         identity: OpenAsrIdentityContract {
             runtime_architecture_aliases: &[FIRERED_LLM_GGML_ARCHITECTURE_ID, "firered2-llm"],
             model_family: FIRERED_LLM_MODEL_FAMILY,
@@ -2784,8 +2614,6 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
             phrase_bias: OpenAsrPhraseBiasStrategy::Unsupported,
             supports_translation_task: false,
             supports_source_language_hint: false,
-            adapter_binding: GgmlAdapterBindingStrategy::Unsupported,
-            prepared_runtime: OpenAsrPreparedRuntimeStrategy::FamilyOwned,
             word_timestamps: OpenAsrWordTimestampStrategy::DecodeInvariant,
             // ChatML utterance LLM: incomplete windows may legally decode empty.
             streaming_partial_granularity: StreamingPartialGranularity::UtteranceComplete,
@@ -2860,8 +2688,6 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
             phrase_bias: OpenAsrPhraseBiasStrategy::Unsupported,
             supports_translation_task: false,
             supports_source_language_hint: false,
-            adapter_binding: GgmlAdapterBindingStrategy::Unsupported,
-            prepared_runtime: OpenAsrPreparedRuntimeStrategy::FamilyOwned,
             word_timestamps: OpenAsrWordTimestampStrategy::DecodeInvariant,
             // ChatML utterance LLM: incomplete windows often decode `/sil` and
             // may legally be empty until an endpoint hint or real pause.
@@ -2892,7 +2718,10 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
             // in chunk length), plus the upstream's own ~40s HARD cap
             // (`FunasrNanoGgmlExecutor` fails closed above it). 30s stays under both.
         },
-        optimization_contract: ALL_BACKENDS_GLOBAL_ATTENTION,
+        optimization_contract: OpenAsrOptimizationContract {
+            decoder_reuse: OpenAsrDecoderReuse::SerialCpuLlm,
+            ..ALL_BACKENDS_GLOBAL_ATTENTION
+        },
         quantization_contract: quantization(crate::models::funasr_nano::package_import::TENSOR_QUANTIZATION_CONTRACT),
         conformance_contract: with_fixture(
             "funasr-nano",
@@ -2940,8 +2769,6 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
             phrase_bias: OpenAsrPhraseBiasStrategy::Unsupported,
             supports_translation_task: false,
             supports_source_language_hint: false,
-            adapter_binding: GgmlAdapterBindingStrategy::Unsupported,
-            prepared_runtime: OpenAsrPreparedRuntimeStrategy::FamilyOwned,
             word_timestamps: OpenAsrWordTimestampStrategy::DecodeInvariant,
             // ChatML utterance LLM: incomplete windows may legally decode empty.
             streaming_partial_granularity: StreamingPartialGranularity::UtteranceComplete,
@@ -3007,8 +2834,6 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
             phrase_bias: OpenAsrPhraseBiasStrategy::PromptOnly,
             supports_translation_task: false,
             supports_source_language_hint: false,
-            adapter_binding: GgmlAdapterBindingStrategy::Unsupported,
-            prepared_runtime: OpenAsrPreparedRuntimeStrategy::FamilyOwned,
             word_timestamps: OpenAsrWordTimestampStrategy::DecodeInvariant,
             // ChatML utterance LLM: incomplete windows may legally decode empty.
             streaming_partial_granularity: StreamingPartialGranularity::UtteranceComplete,
@@ -3063,6 +2888,7 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
             // same classification as `whisper` itself.
         },
         optimization_contract: OpenAsrOptimizationContract {
+            decoder_reuse: OpenAsrDecoderReuse::ProviderDefault,
             prefer_cpu_decoder_for_multichunk_metal: false,
             // Auto selects Metal/GPU when available. Correctness blockers that
             // once justified ExceptMetal are closed (encoder divergence falsified;
@@ -3121,8 +2947,6 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
             phrase_bias: OpenAsrPhraseBiasStrategy::Always,
             supports_translation_task: false,
             supports_source_language_hint: false,
-            adapter_binding: GgmlAdapterBindingStrategy::Unsupported,
-            prepared_runtime: OpenAsrPreparedRuntimeStrategy::FamilyOwned,
             word_timestamps: OpenAsrWordTimestampStrategy::DecodeInvariant,
             streaming_partial_granularity: StreamingPartialGranularity::RevisableSnapshot,
             // Greedy decode rides the one shared seq2seq driver via the policy
@@ -3169,6 +2993,7 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
             // quadratic-over-the-whole-chunk encoder.
         },
         optimization_contract: OpenAsrOptimizationContract {
+            decoder_reuse: OpenAsrDecoderReuse::ProviderDefault,
             prefer_cpu_decoder_for_multichunk_metal: false,
             // Perf/backend tuning is out of scope for this landing (the decoder
             // is still the O(n^2) recompute-per-step prefill executor, see
@@ -3195,134 +3020,6 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
             ),
             skeleton_fixture: None,
         },
-    },
-    OpenAsrArchitectureDescriptor {
-        resident_footprint: runtime_footprint::DECODER_STATE_FOOTPRINT,
-        identity: OpenAsrIdentityContract {
-            runtime_architecture_aliases: &[S2T_GGML_ARCHITECTURE_ID, "s2t", "speech2text"],
-            model_family: S2T_MODEL_FAMILY,
-            model_architecture: S2T_GGML_ARCHITECTURE_ID,
-            adapter_id: S2T_GGML_ADAPTER_ID,
-            catalog_family_id: "s2t",
-            module_slug: "s2t",
-            recognized_languages: ENGLISH_RECOGNIZED_LANGUAGES,
-            language_family_hint: LanguageFamilyHint::FixedMonolingual { language: "en" },
-            dialect_capability: OpenAsrDialectCapability::NotAdvertised,
-        },
-        pack_contract: core_pack!(
-            s2t::convert_local_s2t_source_to_runtime_pack,
-            audio_frontend_id: S2T_AUDIO_FRONTEND_ID,
-            runtime_tensor_contract_id: S2T_RUNTIME_TENSOR_CONTRACT_ID,
-            tokenizer_id: S2T_TOKENIZER_ID,
-            hparam_schema: S2T_HPARAM_SCHEMA,
-        ),
-        execution_contract: OpenAsrExecutionContract {
-            executor_component_id: S2T_EXECUTOR_COMPONENT_ID,
-            runtime_factory: builtin_executor::<crate::models::s2t::executor::S2tGgmlExecutor>,
-            execution_capability: GgmlExecutionCapability::DedicatedRuntimeExecutorV1,
-            execution_capabilities: CPU_AND_FULL_DEVICE_EXECUTION,
-            phrase_bias: OpenAsrPhraseBiasStrategy::Unsupported,
-            supports_translation_task: false,
-            supports_source_language_hint: false,
-            adapter_binding: GgmlAdapterBindingStrategy::Unsupported,
-            prepared_runtime: OpenAsrPreparedRuntimeStrategy::FamilyOwned,
-            word_timestamps: OpenAsrWordTimestampStrategy::DecodeInvariant,
-            streaming_partial_granularity: StreamingPartialGranularity::RevisableSnapshot,
-            speaker_segmentation: SpeakerSegmentationSource::External,
-            word_timestamp_source: WordTimestampSource::ForcedAligner,
-            default_file_policy: None,
-            longform_slice_shape: OpenAsrLongformSliceShape::SharedWindow,
-            invocation_span: OpenAsrInvocationSpan::Elastic,
-            emits_punctuation: Some(false),
-        },
-        topology_contract: OpenAsrTopologyContract {
-            decoder_state_topology:
-                OpenAsrDecoderStateTopology::EncoderDecoderSelfAndCrossAttentionKv,
-            decode_driver: OpenAsrDecodeDriverStrategy::SharedSeq2SeqGreedy {
-                policy: decode_policy::S2T_DECODE_POLICY_COMPONENT,
-            },
-            block_stack: OpenAsrBlockStackStrategy::Shared(OpenAsrBlockStackDescriptor {
-                orchestration_shape: OpenAsrOrchestrationShape::Seq2SeqEncoderDecoder,
-                encoder_stage: Some(OpenAsrStageDescriptor {
-                    block_kind: OpenAsrBlockKind::TransformerEncoderLayer,
-                    layer_count_hparam: "s2t.encoder.n_layers",
-                    tensor_name_scope: "enc.blk",
-                }),
-                decoder_stage: Some(OpenAsrStageDescriptor {
-                    block_kind: OpenAsrBlockKind::Seq2SeqDecoderLayer,
-                    layer_count_hparam: "s2t.decoder.n_layers",
-                    tensor_name_scope: "dec.blk",
-                }),
-            }),
-        },
-        optimization_contract: ALL_BACKENDS_GLOBAL_ATTENTION,
-        quantization_contract: quantization(crate::models::s2t::package_import::TENSOR_QUANTIZATION_CONTRACT),
-        conformance_contract: with_fixture("s2t", SkeletonFixtureKind::S2T, None),
-    },
-    OpenAsrArchitectureDescriptor {
-        resident_footprint: runtime_footprint::DECODER_STATE_FOOTPRINT,
-        identity: OpenAsrIdentityContract {
-            runtime_architecture_aliases: &[CANARY_GGML_ARCHITECTURE_ID],
-            model_family: CANARY_MODEL_FAMILY,
-            model_architecture: CANARY_GGML_ARCHITECTURE_ID,
-            adapter_id: CANARY_GGML_ADAPTER_ID,
-            catalog_family_id: "canary",
-            module_slug: "canary",
-            recognized_languages: CANARY_RECOGNIZED_LANGUAGES,
-            language_family_hint: LanguageFamilyHint::SelectsViaPrompt {
-                default_language: "en",
-            },
-            dialect_capability: OpenAsrDialectCapability::NotAdvertised,
-        },
-        pack_contract: core_pack!(
-            canary::convert_local_canary_source_to_runtime_pack,
-            audio_frontend_id: CANARY_AUDIO_FRONTEND_ID,
-            runtime_tensor_contract_id: CANARY_RUNTIME_TENSOR_CONTRACT_ID,
-            tokenizer_id: CANARY_TOKENIZER_ID,
-            hparam_schema: CANARY_HPARAM_SCHEMA,
-        ),
-        execution_contract: OpenAsrExecutionContract {
-            executor_component_id: CANARY_EXECUTOR_COMPONENT_ID,
-            runtime_factory: builtin_executor::<crate::models::canary::executor::CanaryGgmlExecutor>,
-            execution_capability: GgmlExecutionCapability::DedicatedRuntimeExecutorV1,
-            execution_capabilities: CPU_AND_FULL_DEVICE_EXECUTION,
-            phrase_bias: OpenAsrPhraseBiasStrategy::Unsupported,
-            supports_translation_task: false,
-            supports_source_language_hint: true,
-            adapter_binding: GgmlAdapterBindingStrategy::Unsupported,
-            prepared_runtime: OpenAsrPreparedRuntimeStrategy::FamilyOwned,
-            word_timestamps: OpenAsrWordTimestampStrategy::DecodeInvariant,
-            streaming_partial_granularity: StreamingPartialGranularity::RevisableSnapshot,
-            speaker_segmentation: SpeakerSegmentationSource::External,
-            word_timestamp_source: WordTimestampSource::ForcedAligner,
-            default_file_policy: None,
-            longform_slice_shape: OpenAsrLongformSliceShape::SharedWindow,
-            invocation_span: OpenAsrInvocationSpan::Bounded { max_seconds: 40.0 },
-            emits_punctuation: Some(true),
-        },
-        topology_contract: OpenAsrTopologyContract {
-            decoder_state_topology:
-                OpenAsrDecoderStateTopology::EncoderDecoderSelfAndCrossAttentionKv,
-            decode_driver: OpenAsrDecodeDriverStrategy::SharedSeq2SeqGreedy {
-                policy: decode_policy::CANARY_DECODE_POLICY_COMPONENT,
-            },
-            block_stack: OpenAsrBlockStackStrategy::Shared(OpenAsrBlockStackDescriptor {
-                orchestration_shape: OpenAsrOrchestrationShape::Seq2SeqEncoderDecoder,
-                encoder_stage: Some(OpenAsrStageDescriptor {
-                    block_kind: OpenAsrBlockKind::ConformerBlock,
-                    layer_count_hparam: CANARY_ENCODER_LAYERS_KEY,
-                    tensor_name_scope: "enc.blk",
-                }),
-                decoder_stage: Some(OpenAsrStageDescriptor {
-                    block_kind: OpenAsrBlockKind::Seq2SeqDecoderLayer,
-                    layer_count_hparam: CANARY_DECODER_LAYERS_KEY,
-                    tensor_name_scope: "dec.blk",
-                }),
-            }),
-        },
-        optimization_contract: ALL_BACKENDS_GLOBAL_ATTENTION,
-        quantization_contract: quantization(crate::models::canary::package_import::TENSOR_QUANTIZATION_CONTRACT),
-        conformance_contract: with_fixture("canary", SkeletonFixtureKind::Canary, None),
     },
 ];
 
@@ -3363,6 +3060,40 @@ mod tests {
     }
 
     #[test]
+    fn cpu_resident_kv_admits_each_family_qualified_quants() {
+        use crate::ggml_runtime::{GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_Q4_K, GGML_TYPE_Q8_0};
+        let registry = OpenAsrArchitectureRegistry::with_builtins();
+        let admits = |architecture, types: &[i32]| {
+            registry
+                .find_by_model_architecture(architecture)
+                .expect("builtin architecture")
+                .optimization_contract
+                .decoder_reuse
+                .admits_cpu_resident_kv(types.iter().copied())
+        };
+        let nano = crate::arch::FUNASR_NANO_GGML_ARCHITECTURE_ID;
+        for weight in [GGML_TYPE_F16, GGML_TYPE_Q8_0] {
+            assert!(admits(
+                QWEN3_ASR_GGML_ARCHITECTURE_ID,
+                &[GGML_TYPE_F32, weight]
+            ));
+            assert!(admits(nano, &[GGML_TYPE_F32, weight]));
+        }
+        assert!(admits(
+            QWEN3_ASR_GGML_ARCHITECTURE_ID,
+            &[GGML_TYPE_Q8_0, GGML_TYPE_Q4_K]
+        ));
+        assert!(!admits(nano, &[GGML_TYPE_Q8_0, GGML_TYPE_Q4_K]));
+        assert!(!admits(QWEN3_ASR_GGML_ARCHITECTURE_ID, &[GGML_TYPE_F32]));
+        let moon = MOONSHINE_GGML_ARCHITECTURE_ID;
+        assert!(admits(moon, &[GGML_TYPE_F32]));
+        assert!(admits(moon, &[GGML_TYPE_F32, GGML_TYPE_Q8_0]));
+        assert!(!admits(moon, &[]));
+        assert!(!admits(moon, &[GGML_TYPE_F16]));
+        assert!(!admits(moon, &[GGML_TYPE_Q4_K]));
+    }
+
+    #[test]
     fn native_word_anchor_support_distinguishes_spans_from_estimates() {
         let support = native_word_anchor_support();
         for family in [
@@ -3376,7 +3107,7 @@ mod tests {
         ] {
             assert_eq!(support.get(family), Some(&false), "{family}");
         }
-        for family in ["whisper", "parakeet", "parakeet-tdt", "wav2vec2"] {
+        for family in ["whisper", "parakeet-tdt"] {
             assert_eq!(support.get(family), Some(&true), "{family}");
         }
         assert!(!support.contains_key("unknown-family"));
@@ -3619,10 +3350,8 @@ mod tests {
             (crate::models::cohere_v2::ADAPTER_ID, false, true),
             (WHISPER_GGML_ADAPTER_ID, true, true),
             (QWEN3_ASR_GGML_ADAPTER_ID, false, false),
-            (PARAKEET_CTC_GGML_ADAPTER_ID, false, false),
             (PARAKEET_TDT_GGML_ADAPTER_ID, false, false),
             (NEMOTRON_STREAMING_GGML_ADAPTER_ID, false, true),
-            (WAV2VEC2_CTC_GGML_ADAPTER_ID, false, false),
             (XASR_ZIPFORMER_GGML_ADAPTER_ID, false, false),
             (MOONSHINE_GGML_ADAPTER_ID, false, false),
             (DOLPHIN_GGML_ADAPTER_ID, false, false),
@@ -3632,8 +3361,6 @@ mod tests {
             (FUNASR_NANO_GGML_ADAPTER_ID, false, false),
             (MIMO_ASR_GGML_ADAPTER_ID, false, false),
             (MOSS_TD_GGML_ADAPTER_ID, false, false),
-            (S2T_GGML_ADAPTER_ID, false, false),
-            (CANARY_GGML_ADAPTER_ID, false, true),
             (GRANITE_SPEECH_GGML_ADAPTER_ID, false, false),
         ];
 
@@ -3656,7 +3383,7 @@ mod tests {
 
     #[test]
     fn native_family_integration_audit_covers_builtins() {
-        crate::models::family_integration_audit::source_tree_audit::audit_builtin_native_family_integrations()
+        crate::arch::family_integration::source_tree_audit::audit_builtin_native_family_integrations()
             .expect("builtin native families must satisfy the integration audit");
     }
 
@@ -3693,19 +3420,9 @@ mod tests {
                 Some(true),
             ),
             (
-                PARAKEET_CTC_GGML_ARCHITECTURE_ID,
-                SpeakerSegmentationSource::External,
-                None,
-            ),
-            (
                 PARAKEET_TDT_GGML_ARCHITECTURE_ID,
                 SpeakerSegmentationSource::External,
                 Some(true),
-            ),
-            (
-                WAV2VEC2_CTC_GGML_ARCHITECTURE_ID,
-                SpeakerSegmentationSource::External,
-                None,
             ),
             (
                 NEMOTRON_STREAMING_GGML_ARCHITECTURE_ID,
@@ -3762,16 +3479,6 @@ mod tests {
                 SpeakerSegmentationSource::External,
                 Some(true),
             ),
-            (
-                S2T_GGML_ARCHITECTURE_ID,
-                SpeakerSegmentationSource::External,
-                Some(false),
-            ),
-            (
-                CANARY_GGML_ARCHITECTURE_ID,
-                SpeakerSegmentationSource::External,
-                Some(true),
-            ),
         ];
         let forced_aligner_word_timestamps = std::collections::BTreeSet::from([
             DOLPHIN_GGML_ARCHITECTURE_ID,
@@ -3783,8 +3490,6 @@ mod tests {
             MOSS_TD_GGML_ARCHITECTURE_ID,
             GRANITE_SPEECH_GGML_ARCHITECTURE_ID,
             COHERE_V2_GGML_ARCHITECTURE_ID,
-            S2T_GGML_ARCHITECTURE_ID,
-            CANARY_GGML_ARCHITECTURE_ID,
         ]);
         let registry = OpenAsrArchitectureRegistry::with_builtins();
         let mut seen = std::collections::BTreeSet::new();
@@ -3914,7 +3619,6 @@ mod tests {
     fn builtin_architectures_declare_semantic_invocation_spans() {
         let expected = [
             (WHISPER_GGML_ARCHITECTURE_ID, Some(30.0)),
-            (CANARY_GGML_ARCHITECTURE_ID, Some(40.0)),
             (FIRERED_LLM_GGML_ARCHITECTURE_ID, Some(40.0)),
             (FUNASR_NANO_GGML_ARCHITECTURE_ID, Some(40.0)),
             (MIMO_ASR_GGML_ARCHITECTURE_ID, Some(30.0)),
@@ -3966,15 +3670,7 @@ mod tests {
             (WHISPER_GGML_ARCHITECTURE_ID, AutoGpuPolicy::AllBackends),
             (QWEN3_ASR_GGML_ARCHITECTURE_ID, AutoGpuPolicy::AllBackends),
             (
-                PARAKEET_CTC_GGML_ARCHITECTURE_ID,
-                AutoGpuPolicy::AllBackends,
-            ),
-            (
                 PARAKEET_TDT_GGML_ARCHITECTURE_ID,
-                AutoGpuPolicy::AllBackends,
-            ),
-            (
-                WAV2VEC2_CTC_GGML_ARCHITECTURE_ID,
                 AutoGpuPolicy::AllBackends,
             ),
             (
@@ -3999,8 +3695,6 @@ mod tests {
                 GRANITE_SPEECH_GGML_ARCHITECTURE_ID,
                 AutoGpuPolicy::AllBackends,
             ),
-            (S2T_GGML_ARCHITECTURE_ID, AutoGpuPolicy::AllBackends),
-            (CANARY_GGML_ARCHITECTURE_ID, AutoGpuPolicy::AllBackends),
         ];
         let registry = OpenAsrArchitectureRegistry::with_builtins();
         let mut seen = std::collections::BTreeSet::new();
@@ -4160,19 +3854,7 @@ mod tests {
                 },
             ),
             (
-                PARAKEET_CTC_GGML_ARCHITECTURE_ID,
-                OpenAsrEncoderAttentionSpan::GlobalQuadratic {
-                    max_safe_chunk_seconds: DEFAULT_ENCODER_SAFE_CHUNK_SECONDS,
-                },
-            ),
-            (
                 PARAKEET_TDT_GGML_ARCHITECTURE_ID,
-                OpenAsrEncoderAttentionSpan::GlobalQuadratic {
-                    max_safe_chunk_seconds: DEFAULT_ENCODER_SAFE_CHUNK_SECONDS,
-                },
-            ),
-            (
-                WAV2VEC2_CTC_GGML_ARCHITECTURE_ID,
                 OpenAsrEncoderAttentionSpan::GlobalQuadratic {
                     max_safe_chunk_seconds: DEFAULT_ENCODER_SAFE_CHUNK_SECONDS,
                 },
@@ -4234,18 +3916,6 @@ mod tests {
             (
                 GRANITE_SPEECH_GGML_ARCHITECTURE_ID,
                 OpenAsrEncoderAttentionSpan::LocalChunked,
-            ),
-            (
-                S2T_GGML_ARCHITECTURE_ID,
-                OpenAsrEncoderAttentionSpan::GlobalQuadratic {
-                    max_safe_chunk_seconds: DEFAULT_ENCODER_SAFE_CHUNK_SECONDS,
-                },
-            ),
-            (
-                CANARY_GGML_ARCHITECTURE_ID,
-                OpenAsrEncoderAttentionSpan::GlobalQuadratic {
-                    max_safe_chunk_seconds: DEFAULT_ENCODER_SAFE_CHUNK_SECONDS,
-                },
             ),
         ];
         let registry = OpenAsrArchitectureRegistry::with_builtins();
@@ -4522,8 +4192,8 @@ mod tests {
     #[test]
     fn validate_references_rejects_language_hint_mismatch_and_duplicate_module_slug() {
         let monolingual = OpenAsrArchitectureRegistry::with_builtins()
-            .find_by_model_architecture(PARAKEET_CTC_GGML_ARCHITECTURE_ID)
-            .expect("parakeet architecture");
+            .find_by_model_architecture(MOONSHINE_GGML_ARCHITECTURE_ID)
+            .expect("moonshine architecture");
         let monolingual_mismatch = OpenAsrArchitectureDescriptor {
             resident_footprint: runtime_footprint::TEST_RESIDENT_FOOTPRINT,
             identity: OpenAsrIdentityContract {
@@ -4536,7 +4206,7 @@ mod tests {
             OpenAsrArchitectureRegistry::validate_identity(monolingual_mismatch),
             Err(
                 OpenAsrArchitectureRegistryError::FixedMonolingualLanguageMismatch {
-                    model_architecture: PARAKEET_CTC_GGML_ARCHITECTURE_ID,
+                    model_architecture: MOONSHINE_GGML_ARCHITECTURE_ID,
                     language: "en"
                 }
             )
@@ -4813,7 +4483,7 @@ mod tests {
     #[test]
     fn block_stack_validation_rejects_encoder_kind_incompatible_with_shape() {
         // Seq2SeqEncoderDecoder accepts the Conformer and standard pre-norm
-        // Transformer encoders (S2T), but a decoder-only LlmDecoderLayer is not
+        // transformer encoders, but a decoder-only LlmDecoderLayer is not
         // a valid encoder block and must be rejected.
         let base = OpenAsrArchitectureRegistry::with_builtins()
             .find_by_model_architecture(COHERE_TRANSCRIBE_GGML_ARCHITECTURE_ID)
@@ -4852,26 +4522,24 @@ mod tests {
 
     #[test]
     fn ctc_shape_accepts_sanm_fsmn_encoder_block() {
-        // SenseVoice's SAN-M/FSMN encoder is a valid CTC encoder block kind
-        // (encoder-only, no decoder stage). Reuse parakeet's Ctc descriptor and
-        // swap in the FSMN encoder block: it must validate.
-        let parakeet = OpenAsrArchitectureRegistry::with_builtins()
-            .find_by_model_architecture(PARAKEET_CTC_GGML_ARCHITECTURE_ID)
-            .expect("parakeet architecture");
+        // The real encoder-only CTC descriptor accepts its SAN-M/FSMN stack.
+        let sensevoice = OpenAsrArchitectureRegistry::with_builtins()
+            .find_by_model_architecture(SENSEVOICE_GGML_ARCHITECTURE_ID)
+            .expect("moonshine architecture");
         let descriptor = OpenAsrArchitectureDescriptor {
             topology_contract: OpenAsrTopologyContract {
                 block_stack: OpenAsrBlockStackStrategy::Shared(OpenAsrBlockStackDescriptor {
                     orchestration_shape: OpenAsrOrchestrationShape::Ctc,
                     encoder_stage: Some(OpenAsrStageDescriptor {
                         block_kind: OpenAsrBlockKind::SanMFsmnEncoderLayer,
-                        layer_count_hparam: "parakeet.n_layers",
+                        layer_count_hparam: "sensevoice.n_layers",
                         tensor_name_scope: "enc.blk",
                     }),
                     decoder_stage: None,
                 }),
-                ..parakeet.topology_contract
+                ..sensevoice.topology_contract
             },
-            ..parakeet
+            ..sensevoice
         };
 
         assert_eq!(
@@ -4886,24 +4554,24 @@ mod tests {
                     orchestration_shape: OpenAsrOrchestrationShape::Ctc,
                     encoder_stage: Some(OpenAsrStageDescriptor {
                         block_kind: OpenAsrBlockKind::SanMFsmnEncoderLayer,
-                        layer_count_hparam: "parakeet.n_layers",
+                        layer_count_hparam: "sensevoice.n_layers",
                         tensor_name_scope: "enc.blk",
                     }),
                     decoder_stage: Some(OpenAsrStageDescriptor {
                         block_kind: OpenAsrBlockKind::Seq2SeqDecoderLayer,
-                        layer_count_hparam: "parakeet.n_layers",
+                        layer_count_hparam: "sensevoice.n_layers",
                         tensor_name_scope: "dec.blk",
                     }),
                 }),
-                ..parakeet.topology_contract
+                ..sensevoice.topology_contract
             },
-            ..parakeet
+            ..sensevoice
         };
         assert_eq!(
             OpenAsrArchitectureRegistry::validate_block_stack(with_decoder),
             Err(
                 OpenAsrArchitectureRegistryError::CtcShapeMustNotHaveDecoderStage {
-                    model_architecture: PARAKEET_CTC_GGML_ARCHITECTURE_ID,
+                    model_architecture: SENSEVOICE_GGML_ARCHITECTURE_ID,
                 }
             )
         );
@@ -5081,7 +4749,7 @@ mod tests {
             },
             topology_contract: OpenAsrTopologyContract {
                 decode_driver: OpenAsrDecodeDriverStrategy::SharedCtcGreedy {
-                    policy: decode_policy::PARAKEET_CTC_DECODE_POLICY_COMPONENT,
+                    policy: decode_policy::SENSEVOICE_DECODE_POLICY_COMPONENT,
                 },
                 block_stack: OpenAsrBlockStackStrategy::Shared(OpenAsrBlockStackDescriptor {
                     orchestration_shape: OpenAsrOrchestrationShape::Ctc,
@@ -5145,7 +4813,7 @@ mod tests {
             },
             topology_contract: OpenAsrTopologyContract {
                 decode_driver: OpenAsrDecodeDriverStrategy::SharedCtcGreedy {
-                    policy: decode_policy::PARAKEET_CTC_DECODE_POLICY_COMPONENT,
+                    policy: decode_policy::SENSEVOICE_DECODE_POLICY_COMPONENT,
                 },
                 block_stack: OpenAsrBlockStackStrategy::Shared(OpenAsrBlockStackDescriptor {
                     orchestration_shape: OpenAsrOrchestrationShape::Ctc,

@@ -20,7 +20,6 @@ default = ["openmp"]
 cuda    = []   # GGML_CUDA    — NVIDIA CUDA (requires CUDA toolkit)
 vulkan  = []   # GGML_VULKAN  — Vulkan compute (cross-platform GPU)
 hip     = []   # GGML_HIP     — AMD ROCm/HIP (requires ROCm toolkit)
-sycl    = []   # GGML_SYCL    — Intel oneAPI SYCL (requires DPC++ compiler)
 openmp  = []   # GGML_OPENMP  — multi-core CPU via OpenMP
 ## Build tuning
 native  = []   # GGML_NATIVE  — tune for the current host CPU; off for distribution

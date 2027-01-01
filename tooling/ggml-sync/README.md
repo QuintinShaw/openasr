@@ -55,7 +55,7 @@ the local selector when upstream provides equivalent dispatch and the same
 quality and performance checks pass.
 
 `x86_64-unknown-linux-gnu` Cargo builds with OpenMP enabled and no CUDA,
-Vulkan, HIP or SYCL feature request the direct F16 × F32 multi-column path
+Vulkan or HIP feature request the direct F16 × F32 multi-column path
 by default. Set `OPENASR_F16_SGEMM=0` at build time to opt out. Other builds
 keep their previous dispatch. An eligible request fails after configure unless
 ggml registers and enables the option as a CMake `BOOL`. If it fails, use a

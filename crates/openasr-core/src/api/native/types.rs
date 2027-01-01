@@ -424,14 +424,15 @@ impl NativeAsrRequestOptions {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct NativeAsrOfflineRequest {
-    pub input_path: PathBuf,
+    /// Audio input: a real file, in-memory samples with no file, or a file
+    /// whose decode source is already-prepared in-memory samples.
+    pub input: crate::TranscriptionInput,
     pub options: NativeAsrRequestOptions,
     pub rumble: crate::RumbleOptions,
     /// Request-specific optional postprocessing, preserved across adapter dispatch.
     pub punctuate: bool,
     pub timeline_precision: crate::subtitle::TimelinePrecisionPolicy,
     pub needs_subtitle_export: bool,
-    pub adapter_path: Option<PathBuf>,
     pub longform: Option<LongFormOptions>,
     pub display_file_name: Option<String>,
     /// Which call path built this request -- carried through to
@@ -452,11 +453,6 @@ pub struct NativeAsrOfflineRequest {
     /// [`crate::TranscriptionRequest::source_container`], which this carries
     /// through to.
     pub source_container: Option<String>,
-    /// Ready-to-decode 16 kHz mono f32 samples already resident in memory --
-    /// same "prefer this over re-reading `input_path`" contract as
-    /// [`crate::TranscriptionRequest::prepared_samples`], which this carries
-    /// through to via `native_offline_request_to_transcription_request`.
-    pub prepared_samples: Option<Arc<Vec<f32>>>,
     /// Persisted host preference for the recording-level activity model. This
     /// is carried across the server's native offline adapter round-trip; it is
     /// not exposed as a multipart/per-job option.
@@ -471,15 +467,6 @@ pub struct NativeAsrOfflineRequest {
     /// [`crate::TranscriptionRequest::execution_context`], which this carries
     /// through to via `native_offline_request_to_transcription_request`.
     pub execution_context: Arc<crate::RequestExecutionContext>,
-    /// The operator's per-model native-session admission width (the server's
-    /// `--max-native-sessions-per-model`), carried through to
-    /// [`crate::TranscriptionRequest::serve_batch_max_native_sessions`] via
-    /// `native_offline_request_to_transcription_request` so the concurrent
-    /// serve-batch decode policy survives this offline round-trip. Without it
-    /// the rebuilt request defaults to `None`, `native_transcribe` reads a
-    /// serial width of 1, and serve-batch never engages on the server path.
-    /// `None` leaves the consumer at its serial default.
-    pub serve_batch_max_native_sessions: Option<usize>,
     /// Optional public execution target, including a physical GPU id. When
     /// set, native transcribe uses this instead of the coarse hardware target
     /// so Exact pins survive the offline round-trip.
@@ -488,36 +475,43 @@ pub struct NativeAsrOfflineRequest {
 
 impl NativeAsrOfflineRequest {
     pub fn new(input_path: impl Into<PathBuf>) -> Self {
+        Self::from_input(crate::TranscriptionInput::file(input_path))
+    }
+
+    /// Creates a request whose audio is only the supplied in-memory 16 kHz
+    /// mono f32 samples; no file path is carried or ever opened.
+    pub fn from_samples(samples: impl Into<Arc<Vec<f32>>>) -> Self {
+        Self::from_input(crate::TranscriptionInput::Samples(samples.into()))
+    }
+
+    fn from_input(input: crate::TranscriptionInput) -> Self {
         Self {
-            input_path: input_path.into(),
+            input,
             options: NativeAsrRequestOptions::default(),
             punctuate: true,
             rumble: Default::default(),
             timeline_precision: crate::subtitle::TimelinePrecisionPolicy::Auto,
             needs_subtitle_export: false,
-            adapter_path: None,
             longform: None,
             display_file_name: None,
             source: RequestSource::default(),
             source_sample_rate_hz: None,
             source_channels: None,
             source_container: None,
-            prepared_samples: None,
             voice_id_segmenter: crate::config::VoiceIdSegmenterPreference::Auto,
             voice_id_embedder: crate::config::VoiceIdEmbedderPreference::ReDimNet2,
             execution_context: Arc::new(crate::RequestExecutionContext::uncancellable(
                 "NativeAsrOfflineRequest::new()'s pre-opt-in default; a caller needing \
                  cancellation attaches a real context via with_execution_context",
             )),
-            serve_batch_max_native_sessions: None,
             execution_target: None,
         }
     }
 
     /// Attaches in-memory samples so the native backend can skip re-reading
-    /// `input_path` from disk -- see the field's doc comment.
+    /// a file from disk -- see [`crate::TranscriptionInput`].
     pub fn with_prepared_samples(mut self, prepared_samples: Option<Arc<Vec<f32>>>) -> Self {
-        self.prepared_samples = prepared_samples;
+        self.input = self.input.with_prepared_samples(prepared_samples);
         self
     }
 
@@ -553,17 +547,6 @@ impl NativeAsrOfflineRequest {
         execution_target: Option<crate::ExecutionTarget>,
     ) -> Self {
         self.execution_target = execution_target;
-        self
-    }
-
-    /// Carries the server's per-model native-session admission width so the
-    /// serve-batch concurrent-decode policy survives the offline round-trip --
-    /// see the field's doc comment.
-    pub fn with_serve_batch_max_native_sessions(
-        mut self,
-        max_native_sessions: Option<usize>,
-    ) -> Self {
-        self.serve_batch_max_native_sessions = max_native_sessions;
         self
     }
 
@@ -614,17 +597,15 @@ impl From<crate::TranscriptionRequest> for NativeAsrOfflineRequest {
         // Exhaustive transfer: adding a request field must force a decision at
         // this boundary instead of silently restoring a constructor default.
         let crate::TranscriptionRequest {
-            input_path,
+            input,
             model_id: _,
             model_pack_path: _,
-            adapter_path,
             language,
             task,
             prompt,
             phrase_bias,
             inference_threads,
             execution_target,
-            serve_batch_max_native_sessions,
             word_timestamps,
             word_timestamps_refine,
             timeline_precision,
@@ -644,13 +625,12 @@ impl From<crate::TranscriptionRequest> for NativeAsrOfflineRequest {
             source_sample_rate_hz,
             source_channels,
             source_container,
-            prepared_samples,
             execution_context,
         } = request;
         // Pack identity is deliberately supplied by the admitted model adapter,
         // not copied from a caller-provided id or path.
         Self {
-            input_path,
+            input,
             options: NativeAsrRequestOptions {
                 language,
                 task,
@@ -671,18 +651,15 @@ impl From<crate::TranscriptionRequest> for NativeAsrOfflineRequest {
             rumble,
             timeline_precision,
             needs_subtitle_export,
-            adapter_path,
             longform,
             display_file_name,
             source,
             source_sample_rate_hz,
             source_channels,
             source_container,
-            prepared_samples,
             voice_id_segmenter,
             voice_id_embedder,
             execution_context,
-            serve_batch_max_native_sessions,
             execution_target,
         }
     }

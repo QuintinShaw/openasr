@@ -6,14 +6,11 @@ use std::{
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use openasr_core::{
-    BackendKind, BenchmarkFormat, MAX_PHRASE_BIAS_ENTRIES, MAX_PHRASE_BIAS_PHRASE_CHARS,
+    BackendKind, MAX_PHRASE_BIAS_ENTRIES, MAX_PHRASE_BIAS_PHRASE_CHARS,
     MAX_PHRASE_BIAS_TOTAL_CHARS, ResponseFormat, TranscriptionTask,
 };
 
-use crate::{
-    live, parse_backend_kind, parse_benchmark_format, parse_response_format,
-    parse_transcription_task,
-};
+use crate::{live, parse_backend_kind, parse_response_format, parse_transcription_task};
 
 #[derive(Debug, Default, Clone)]
 pub(crate) struct RuntimePathOverrides {
@@ -112,9 +109,6 @@ pub(crate) struct TranscribeCommandOptions<'a> {
     pub(crate) punctuate: bool,
     pub(crate) word_timestamps_mode: Option<WordTimestampsMode>,
     pub(crate) model_pack: Option<&'a Path>,
-    /// OADP Phase 0 `.oadp` adapter pack; plumbed through the transcription
-    /// request (never the process environment  -  workers are already running).
-    pub(crate) adapter: Option<&'a Path>,
     pub(crate) output: Option<&'a Path>,
     pub(crate) continue_on_error: bool,
     pub(crate) jobs: Option<u8>,
@@ -128,16 +122,28 @@ pub(crate) struct TranscribeCommandOptions<'a> {
     pub(crate) consent: crate::consent::PullConsent,
 }
 
-#[derive(Debug, Clone)]
-pub(crate) struct BenchSuiteCommandOptions<'a> {
-    pub(crate) config: &'a Path,
-    pub(crate) baseline: Option<&'a Path>,
-    pub(crate) write_baseline: Option<&'a Path>,
-    pub(crate) format: BenchmarkFormat,
-    pub(crate) family: Option<&'a str>,
+#[derive(Debug, clap::Args)]
+pub(crate) struct BenchEntryArgs {
+    #[arg(long)]
+    pub(crate) id: String,
+    #[arg(long)]
+    pub(crate) family: String,
+    #[arg(long)]
+    pub(crate) quant: String,
+    #[arg(long)]
+    pub(crate) pack: PathBuf,
+    #[arg(long)]
+    pub(crate) audio: PathBuf,
+    #[arg(long)]
+    pub(crate) reference: Option<PathBuf>,
+    #[arg(long)]
+    pub(crate) language: Option<String>,
+    #[arg(long, value_parser = parse_transcription_task)]
+    pub(crate) task: Option<TranscriptionTask>,
+    #[arg(long, default_value_t = 3)]
     pub(crate) runs: usize,
-    pub(crate) run_single_entry: Option<&'a str>,
-    pub(crate) runtime_paths: RuntimePathOverrides,
+    #[arg(long)]
+    pub(crate) ffmpeg_bin: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone)]
@@ -397,17 +403,6 @@ pub(crate) enum Command {
         #[arg(long, default_value_t = 60)]
         timeout_seconds: u64,
     },
-    /// Validate a complete artifact-bound ownership evidence bundle without
-    /// consulting runtime policy or network state.
-    #[command(name = "__openasr-validate-ownership-evidence", hide = true)]
-    ValidateOwnershipEvidence {
-        /// Directory containing the immutable release evidence artifacts.
-        #[arg(long)]
-        artifact_dir: PathBuf,
-        /// Ownership envelope. Repeat exactly once per required scenario.
-        #[arg(long = "envelope", required = true)]
-        envelopes: Vec<PathBuf>,
-    },
     /// Internal helper for sandboxed GGUF C parser probes.
     #[command(name = "__openasr-gguf-c-parser-probe", hide = true)]
     GgufCParserProbe {
@@ -566,11 +561,6 @@ pub(crate) enum Command {
         /// Local `.oasr` runtime pack file for native backend transcription.
         #[arg(hide_short_help = true, long)]
         model_pack: Option<PathBuf>,
-        /// Local `.oadp` adapter pack (unsigned, base-bound). Fails closed when
-        /// it does not match the executing base pack exactly or the selected
-        /// family has no concrete adapter binding strategy.
-        #[arg(hide_short_help = true, long)]
-        adapter: Option<PathBuf>,
         /// Write to a file for one input and one format (default: stdout).
         /// With multiple formats, this is a directory (default: beside the input).
         /// Multiple inputs or a directory input require an output directory.
@@ -607,38 +597,9 @@ pub(crate) enum Command {
     /// timed timeline (JSON / SRT / VTT). Requires the Qwen3-ForcedAligner
     /// pack. Confirm the download or install it separately before running offline.
     Align(AlignCliArgs),
-    /// Run the committed performance suite (RTF + peak RSS + WER) and gate
-    /// against a baseline.
-    BenchSuite {
-        /// Committed suite config (TOML).
-        #[arg(long, default_value = "perf/suite.toml")]
-        config: PathBuf,
-        /// Baseline JSON to gate against. Defaults to the suite's sibling
-        /// `perf/baselines/` when omitted at the call site.
-        #[arg(long)]
-        baseline: Option<PathBuf>,
-        /// Write measured metrics as a new baseline instead of gating.
-        #[arg(long)]
-        write_baseline: Option<PathBuf>,
-        /// Output format: text, json, markdown.
-        #[arg(long, default_value = "markdown", value_parser = parse_benchmark_format)]
-        format: BenchmarkFormat,
-        /// Only run entries for this family.
-        #[arg(long)]
-        family: Option<String>,
-        /// Runs per entry; the fastest wall-clock sample is kept (best-of-N).
-        #[arg(long, default_value_t = 3)]
-        runs: usize,
-        /// Path to an existing ffmpeg binary for non-WAV audio preparation.
-        #[arg(long)]
-        ffmpeg_bin: Option<PathBuf>,
-        /// Internal: run ONLY this entry id, in-process, and emit its metrics as
-        /// a JSON envelope on stdout. The parent spawns one such child per entry
-        /// so each entry's peak RSS (a process high-water mark) is uncontaminated
-        /// by earlier entries. Not for direct use.
-        #[arg(long, hide = true)]
-        run_single_entry: Option<String>,
-    },
+    /// Measure one local model/audio pair and emit a JSON metrics envelope.
+    #[command(hide = true)]
+    BenchEntry(BenchEntryArgs),
     /// Capture microphone or system audio and print final-per-utterance live captions.
     #[command(after_help = "Use --help for all options and advanced controls.")]
     Live {
@@ -790,10 +751,9 @@ pub(crate) enum Command {
         /// Start without binding a model, even if a configured default is installed.
         #[arg(long, conflicts_with_all = ["model", "model_pack"])]
         no_model: bool,
-        /// Maximum admitted native sessions for one resolved model. `1` keeps
-        /// offline decoding serial; eligible direct-GPU families batch admitted
-        /// jobs internally up to width 8, while larger values continue in
-        /// multiple batches. Keep the default unless the host has capacity.
+        /// Maximum admitted native sessions for one resolved model.
+        /// Each admitted request has its own decoder state. Keep the default
+        /// unless the host has capacity.
         #[arg(
             long,
             env = "OPENASR_MAX_NATIVE_SESSIONS_PER_MODEL",
@@ -1275,20 +1235,6 @@ pub(crate) enum ImportCommand {
         #[arg(long,value_enum,default_value_t = ImportCohereV2Quantization::Fp16)]
         quantization: ImportCohereV2Quantization,
     },
-    /// Import one local Parakeet-CTC (NVIDIA FastConformer-CTC) HF-style source directory into one runtime pack file (`.oasr`).
-    #[command(name = "parakeet-ctc")]
-    ParakeetCtc {
-        /// Source directory containing config.json, tokenizer.json, and model.safetensors.
-        source_root: PathBuf,
-        /// Output path for one runtime pack file (`.oasr`).
-        output_root: PathBuf,
-        /// Model id written to pack metadata (openasr.model.id).
-        #[arg(long)]
-        package_id: String,
-        /// Runtime tensor quantization for GGUF-backed `.oasr` output (depthwise convs always stay f16).
-        #[arg(long, value_enum, default_value_t = ImportParakeetQuantization::Fp16)]
-        quantization: ImportParakeetQuantization,
-    },
     /// Import one local Parakeet-TDT (NVIDIA FastConformer Token-and-Duration Transducer) HF-style source directory into one runtime pack file (`.oasr`).
     #[command(name = "parakeet-tdt")]
     ParakeetTdt {
@@ -1424,48 +1370,6 @@ pub(crate) enum ImportCommand {
         /// Runtime tensor quantization for GGUF-backed `.oasr` output.
         #[arg(long, value_enum, default_value_t = ImportXasrZipformerQuantization::Fp16)]
         quantization: ImportXasrZipformerQuantization,
-    },
-    /// Import one local wav2vec2-CTC (facebook/wav2vec2-*) HF-style source directory into one runtime pack file (`.oasr`).
-    #[command(name = "wav2vec2-ctc")]
-    Wav2Vec2Ctc {
-        /// Source directory containing config.json, vocab.json, and model.safetensors.
-        source_root: PathBuf,
-        /// Output path for one runtime pack file (`.oasr`).
-        output_root: PathBuf,
-        /// Model id written to pack metadata (openasr.model.id).
-        #[arg(long)]
-        package_id: String,
-        /// Runtime tensor quantization for GGUF-backed `.oasr` output (conv kernels always stay f16).
-        #[arg(long, value_enum, default_value_t = ImportWav2Vec2Quantization::Q4_K)]
-        quantization: ImportWav2Vec2Quantization,
-    },
-    /// Import one local facebook/s2t-small-librispeech-asr HF-style source directory (config.json, preprocessor_config.json, vocab.json, model.safetensors) into one runtime pack file (`.oasr`).
-    #[command(name = "s2t")]
-    S2t {
-        /// Source directory containing config.json, preprocessor_config.json, vocab.json, and model.safetensors.
-        source_root: PathBuf,
-        /// Output path for one runtime pack file (`.oasr`).
-        output_root: PathBuf,
-        /// Model id written to pack metadata (openasr.model.id).
-        #[arg(long)]
-        package_id: String,
-        /// Runtime tensor quantization for GGUF-backed `.oasr` output (conv kernels and position tables stay f16/f32).
-        #[arg(long, value_enum, default_value_t = ImportS2tQuantization::Fp16)]
-        quantization: ImportS2tQuantization,
-    },
-    /// Import one extracted local NVIDIA Canary-180M-Flash source into one runtime pack file (`.oasr`).
-    #[command(name = "canary")]
-    Canary {
-        /// Source directory containing config.json, tokenizer.json, and model.safetensors.
-        source_root: PathBuf,
-        /// Output path for one runtime pack file (`.oasr`).
-        output_root: PathBuf,
-        /// Model id written to pack metadata (openasr.model.id).
-        #[arg(long)]
-        package_id: String,
-        /// Runtime tensor quantization for GGUF-backed `.oasr` output.
-        #[arg(long, value_enum, default_value_t = ImportCanaryQuantization::Fp16)]
-        quantization: ImportCanaryQuantization,
     },
     /// Import one local UsefulSensors Moonshine HF-style source directory into one runtime pack file (`.oasr`).
     #[command(name = "moonshine")]
@@ -1698,30 +1602,6 @@ pub(crate) enum ImportXasrZipformerQuantization {
     Fp16,
     Q8_0,
     Q4_K,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-#[allow(non_camel_case_types)]
-pub(crate) enum ImportWav2Vec2Quantization {
-    Fp16,
-    Q8_0,
-    Q4_K,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-#[allow(non_camel_case_types)]
-pub(crate) enum ImportS2tQuantization {
-    Fp16,
-    #[value(name = "q8_0", alias = "q8-0")]
-    Q8_0,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-#[allow(non_camel_case_types)]
-pub(crate) enum ImportCanaryQuantization {
-    Fp16,
-    #[value(name = "q8_0", alias = "q8-0")]
-    Q8_0,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]

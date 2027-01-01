@@ -58,7 +58,7 @@ fn check_step_graphs(snapshot: &NativeExecutionReceiptSnapshot) {
 }
 
 #[test]
-#[ignore = "set OPENASR_GPU_TEST_MODEL and OPENASR_GPU_TEST_PACK to a Qwen, Whisper or Canary pack on Metal"]
+#[ignore = "set OPENASR_GPU_TEST_MODEL and OPENASR_GPU_TEST_PACK to a Qwen or Whisper pack on Metal"]
 fn metal_decode_graphs_and_pack_owners_survive_warm_requests() {
     let model = std::env::var("OPENASR_GPU_TEST_MODEL").unwrap();
     let pack = PathBuf::from(std::env::var_os("OPENASR_GPU_TEST_PACK").unwrap());
@@ -118,15 +118,11 @@ fn metal_decode_graphs_and_pack_owners_survive_warm_requests() {
         .with_punctuation(false);
     for pass in 0..2 {
         if qwen && pass == 1 {
-            // The collector must not force a serial path here. Both batch
-            // callers submit to the same owner used by the streaming session.
-            let batch = request
-                .clone()
-                .with_serve_batch_max_native_sessions(Some(2));
+            // Concurrent file requests share weights, not decoder history.
             std::thread::scope(|scope| {
-                let peer = scope.spawn(|| backend.transcribe(batch.clone()).unwrap());
+                let peer = scope.spawn(|| backend.transcribe(request.clone()).unwrap());
                 for result in [
-                    backend.transcribe(batch.clone()).unwrap(),
+                    backend.transcribe(request.clone()).unwrap(),
                     peer.join().unwrap(),
                 ] {
                     assert!(result.truncated_decodes.is_empty());
@@ -159,9 +155,12 @@ fn metal_decode_graphs_and_pack_owners_survive_warm_requests() {
                 .with_word_timestamps(aligned)
                 .with_language(aligned.then(|| "en".to_owned()));
             let expected = backend.transcribe(serial.clone()).unwrap();
-            let actual = backend
-                .transcribe(serial.with_serve_batch_max_native_sessions(Some(2)))
-                .unwrap();
+            let actual = std::thread::scope(|scope| {
+                let peer = scope.spawn(|| backend.transcribe(request.clone()).unwrap());
+                let aligned_result = backend.transcribe(serial).unwrap();
+                assert_eq!(Some(&peer.join().unwrap().text), reference.as_ref());
+                aligned_result
+            });
             assert_eq!(actual.language, expected.language);
             assert_eq!(actual.text, expected.text);
             assert_eq!(actual.segments, expected.segments);

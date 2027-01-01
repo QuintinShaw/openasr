@@ -1,13 +1,9 @@
 use super::backend::{GgmlBackendGuard, validate_cpu_thread_count};
-use super::capabilities::{
-    is_generic_gpu_backend_alias, native_argmax_first_op_supported_for_name,
-    runtime_gpu_is_available,
-};
+use super::capabilities::{is_generic_gpu_backend_alias, runtime_gpu_is_available};
 use super::{
     Cell, DEFAULT_CONTEXT_BYTES, DEFAULT_GRAPH_SIZE, ExecutionProvider, ExecutionRouteError,
-    ExecutionRouteRequest, GgmlBackendCapabilities, GgmlCpuGraphError, RefCell,
-    ResolvedExecutionRoute, enumerate_compute_devices_from_ggml, ffi, ggml_available_devices,
-    resolve_execution_route,
+    ExecutionRouteRequest, GgmlCpuGraphError, RefCell, ResolvedExecutionRoute,
+    enumerate_compute_devices_from_ggml, ffi, ggml_available_devices, resolve_execution_route,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -102,9 +98,9 @@ impl Default for GgmlCpuGraphConfig {
 /// duration of a decode (same idiom as the inference-threads override).
 /// `GgmlCpuGraphConfig::resolve_runtime_backend` consults it BEFORE the env,
 /// so every downstream backend decision - graph configs, runtime cache keys,
-/// serve-batch job snapshots, telemetry labels - follows the request instead
-/// of the process-global default. Values that cross threads (e.g. qwen
-/// serve-batch jobs) materialize the backend on the submitting thread, so the
+/// worker job snapshots, telemetry labels - follows the request instead
+/// of the process-global default. Values that cross threads (e.g. native
+/// owner jobs) materialize the backend on the submitting thread, so the
 /// override propagates with the job.
 ///
 /// `Exact` carries a fully resolved route and is fail-closed: init must use
@@ -211,7 +207,7 @@ impl GgmlCpuGraphConfig {
     }
 
     /// Llama.cpp compute-meta formula with no 1 MiB headroom cap. Families whose
-    /// *live* graph objects exceed that bump (deep WeSpeaker ResNets) must use
+    /// *live* graph objects exceed that bump must use
     /// this instead of passing a 4096-slot capacity into
     /// [`Self::metadata_context_bytes`].
     pub fn metadata_context_bytes_exact(graph_size: usize) -> usize {
@@ -302,7 +298,7 @@ impl GgmlCpuGraphConfig {
         // while autoregressive decoder steps are latency-bound and lose more to
         // oversubscription. GPU-class runs also leave CPU headroom for driver
         // work. Do not flatten this table without a multi-core thread sweep
-        // (small and large hosts); the bench-suite's single-host RTF gate is not
+        // (small and large hosts); a single-host RTF measurement is not
         // enough evidence for thread policy changes.
         let (numerator, denominator, min_threads) = if backend.is_gpu_class() {
             match workload {
@@ -443,6 +439,7 @@ impl GgmlCpuGraphConfig {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn resolve_backend_name_for(
         backend: GgmlCpuGraphBackend,
     ) -> Result<String, GgmlCpuGraphError> {
@@ -452,16 +449,6 @@ impl GgmlCpuGraphConfig {
             GgmlCpuGraphBackend::Gpu => GgmlBackendGuard::gpu()?,
         };
         Ok(guard.name())
-    }
-
-    /// Resolve implementation-specific provider spelling once at the shared
-    /// runtime boundary and expose only typed facts to family policy code.
-    pub(crate) fn resolve_backend_capabilities_for(
-        backend: GgmlCpuGraphBackend,
-    ) -> Result<GgmlBackendCapabilities, GgmlCpuGraphError> {
-        let name = Self::resolve_backend_name_for(backend)?;
-        Ok(GgmlBackendCapabilities::resolve(backend, &name)
-            .with_native_argmax_first_op(native_argmax_first_op_supported_for_name(backend, &name)))
     }
 }
 

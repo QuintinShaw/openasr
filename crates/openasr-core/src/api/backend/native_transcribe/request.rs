@@ -30,7 +30,6 @@ pub(super) fn classify_backend_error_for_failure_log(error: &BackendError) -> Fa
         | BackendError::DiarizeSpeakersRequiresDiarization
         | BackendError::SpeakerEmbeddingsRequireDiarization
         | BackendError::PhraseBiasNotSupported { .. }
-        | BackendError::AdapterNotSupported { .. }
         | BackendError::PhraseBiasUnsupportedByModel { .. }
         | BackendError::RequestOptionUnsupportedByModel { .. }
         | BackendError::WordTimestampAlignmentRequiresWordTimestamps
@@ -39,7 +38,6 @@ pub(super) fn classify_backend_error_for_failure_log(error: &BackendError) -> Fa
         | BackendError::ExecutionDeviceNotAddressable { .. }
         | BackendError::ExecutionDeviceInitFailed { .. } => FailureCategory::UnsupportedCapability,
         BackendError::TranscriptionCanceled => FailureCategory::Canceled,
-        BackendError::ServeBatchUnavailable { .. } => FailureCategory::Transient,
         // A pre-emptive admission rejection of the same failure class a raw
         // ggml allocation error represents, just caught before the graph
         // build instead of during it.

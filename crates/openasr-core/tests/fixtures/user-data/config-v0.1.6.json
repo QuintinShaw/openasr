@@ -1,0 +1,35 @@
+{
+  "default_model": null,
+  "default_backend": "native",
+  "media": {
+    "ffmpeg_bin": null
+  },
+  "download_source": {
+    "mode": "auto"
+  },
+  "preferences": {
+    "version": 1,
+    "language": "fr",
+    "diarize": false,
+    "word_timestamps": false,
+    "auto_save": false,
+    "launch_at_login": false,
+    "tray_icon": true,
+    "output_dir": null,
+    "hotwords": [],
+    "hotword_boost": null,
+    "theme": "system",
+    "accent_color": null,
+    "density": "comfortable",
+    "dictation_shortcut": "CommandOrControl+Shift+Space",
+    "push_to_talk": false,
+    "onboarded": false,
+    "inference_threads": null,
+    "quant_preference": {
+      "mode": "auto"
+    },
+    "execution_target": "auto",
+    "history_retention": "never",
+    "idle_unload": "never"
+  }
+}

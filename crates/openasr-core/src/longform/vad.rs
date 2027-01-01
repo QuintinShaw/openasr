@@ -1,3 +1,4 @@
+use super::slicing::{rms, silence_threshold_linear};
 use super::{
     LongFormOptions, LongFormVadProvider, LongFormVadProviderError, LongFormVadProviderKind,
     LongFormVadSlice,
@@ -53,9 +54,6 @@ fn compute_speech_slices_impl(
     }
     let frame_samples = ((sample_rate_hz as usize) * DEFAULT_FRAME_MS / 1000).max(1);
     let frame_rms = compute_frame_rms(samples, frame_samples, canceled)?;
-    if frame_rms.is_empty() {
-        return Ok(Vec::new());
-    }
     let max_rms = frame_rms.iter().copied().fold(0.0_f32, f32::max);
     if max_rms <= f32::EPSILON {
         return Ok(Vec::new());
@@ -75,7 +73,7 @@ fn compute_speech_slices_impl(
     // code-switch investigation). Cap the gate at the module's existing
     // "definitely not silence" floor -- `energy_silence_threshold_db`
     // (-38 dBFS default), the same line `choose_forced_cut` and
-    // `subdivide_processed_spans_silence_aware` in `slicing.rs` use to pick
+    // `subdivide_processed_spans_silence_aware` in `slicing` use to pick
     // a cut point -- rather than a second, independently tuned constant.
     // On the repro numbers above it is low enough (-38 < -34.6) that the
     // dropped English tail passes the gate. VAD/energy slicing is a
@@ -91,8 +89,7 @@ fn compute_speech_slices_impl(
     // it: the relative term wins, the gate lands just under this
     // recording's own speech, and real speech is elided. That is the case
     // the audibility reference exists to catch.
-    let absolute_floor = 10.0_f32.powf(options.energy_silence_threshold_db / 20.0);
-    let gate = relative_gate.min(absolute_floor);
+    let gate = relative_gate.min(silence_threshold_linear(options));
     let min_speech_frames = duration_ms_to_frames(
         options.vad.min_speech_duration_ms as usize,
         DEFAULT_FRAME_MS,
@@ -205,12 +202,7 @@ fn compute_frame_rms(
         if end <= start {
             break;
         }
-        let mut sum = 0.0_f64;
-        for sample in &samples[start..end] {
-            let value = *sample as f64;
-            sum += value * value;
-        }
-        out.push((sum / (end - start) as f64).sqrt() as f32);
+        out.push(rms(&samples[start..end]));
         start = end;
     }
     if canceled() {

@@ -29,12 +29,11 @@ mod windows_cmake_cache;
 // Module visibility is scoped to the actual external API surface. Modules that
 // external crates (openasr-cli, openasr-server, desktop src-tauri) reach into by
 // path stay `pub`; most others are `pub(crate)` and expose only the individual
-// items re-exported below. A few modules (adapter_pack, device, ggml_runtime)
+// items re-exported below. A few modules (device, ggml_runtime)
 // still expose additional items only through their module path and remain
 // `pub` rather than dropping that reachable-but-currently-unexercised API.
 // `testing` is gated so its fixtures do not ship in the default public surface
 // (workspace consumers enable the `testing` feature).
-pub mod adapter_pack;
 pub mod api;
 pub mod apikeys;
 mod arch;
@@ -48,19 +47,15 @@ pub use arch::{
     MOONSHINE_GGML_ARCHITECTURE_ID, MOONSHINE_TOKENIZER_ID, NEMOTRON_STREAMING_AUDIO_FRONTEND_ID,
     NEMOTRON_STREAMING_DECODE_POLICY_ID, NEMOTRON_STREAMING_GGML_ADAPTER_ID,
     NEMOTRON_STREAMING_GGML_ARCHITECTURE_ID, NEMOTRON_STREAMING_TOKENIZER_ID,
-    PARAKEET_CTC_AUDIO_FRONTEND_ID, PARAKEET_CTC_DECODE_POLICY_ID, PARAKEET_CTC_GGML_ADAPTER_ID,
-    PARAKEET_CTC_GGML_ARCHITECTURE_ID, PARAKEET_CTC_TOKENIZER_ID, PARAKEET_TDT_AUDIO_FRONTEND_ID,
-    PARAKEET_TDT_DECODE_POLICY_ID, PARAKEET_TDT_GGML_ADAPTER_ID, PARAKEET_TDT_GGML_ARCHITECTURE_ID,
-    PARAKEET_TDT_TOKENIZER_ID, QWEN3_ASR_AUDIO_FRONTEND_ID, QWEN3_ASR_DECODE_POLICY_ID,
-    QWEN3_ASR_GGML_ADAPTER_ID, QWEN3_ASR_GGML_ARCHITECTURE_ID, QWEN3_ASR_TOKENIZER_ID,
-    SENSEVOICE_AUDIO_FRONTEND_ID, SENSEVOICE_DECODE_POLICY_ID, SENSEVOICE_GGML_ADAPTER_ID,
-    SENSEVOICE_GGML_ARCHITECTURE_ID, SENSEVOICE_TOKENIZER_ID, WAV2VEC2_CTC_AUDIO_FRONTEND_ID,
-    WAV2VEC2_CTC_DECODE_POLICY_ID, WAV2VEC2_CTC_GGML_ADAPTER_ID, WAV2VEC2_CTC_GGML_ARCHITECTURE_ID,
-    WAV2VEC2_CTC_TOKENIZER_ID, WHISPER_AUDIO_FRONTEND_ID, WHISPER_DECODE_POLICY_ID,
-    WHISPER_GGML_ADAPTER_ID, WHISPER_GGML_ARCHITECTURE_ID, WHISPER_TOKENIZER_ID,
-    XASR_ZIPFORMER_AUDIO_FRONTEND_ID, XASR_ZIPFORMER_DECODE_POLICY_ID,
-    XASR_ZIPFORMER_GGML_ADAPTER_ID, XASR_ZIPFORMER_GGML_ARCHITECTURE_ID,
-    XASR_ZIPFORMER_TOKENIZER_ID, native_word_anchor_support,
+    PARAKEET_TDT_AUDIO_FRONTEND_ID, PARAKEET_TDT_DECODE_POLICY_ID, PARAKEET_TDT_GGML_ADAPTER_ID,
+    PARAKEET_TDT_GGML_ARCHITECTURE_ID, PARAKEET_TDT_TOKENIZER_ID, QWEN3_ASR_AUDIO_FRONTEND_ID,
+    QWEN3_ASR_DECODE_POLICY_ID, QWEN3_ASR_GGML_ADAPTER_ID, QWEN3_ASR_GGML_ARCHITECTURE_ID,
+    QWEN3_ASR_TOKENIZER_ID, SENSEVOICE_AUDIO_FRONTEND_ID, SENSEVOICE_DECODE_POLICY_ID,
+    SENSEVOICE_GGML_ADAPTER_ID, SENSEVOICE_GGML_ARCHITECTURE_ID, SENSEVOICE_TOKENIZER_ID,
+    WHISPER_AUDIO_FRONTEND_ID, WHISPER_DECODE_POLICY_ID, WHISPER_GGML_ADAPTER_ID,
+    WHISPER_GGML_ARCHITECTURE_ID, WHISPER_TOKENIZER_ID, XASR_ZIPFORMER_AUDIO_FRONTEND_ID,
+    XASR_ZIPFORMER_DECODE_POLICY_ID, XASR_ZIPFORMER_GGML_ADAPTER_ID,
+    XASR_ZIPFORMER_GGML_ARCHITECTURE_ID, XASR_ZIPFORMER_TOKENIZER_ID, native_word_anchor_support,
 };
 pub use backend_distribution::local_trial::local_device_fingerprint;
 pub use backend_distribution::{
@@ -109,7 +104,6 @@ pub mod model_store_gc;
 pub mod models;
 mod nn;
 pub(crate) mod output;
-mod ownership_evidence;
 pub(crate) mod pull;
 pub(crate) mod punctuation;
 mod qualification_manifest;
@@ -148,7 +142,7 @@ pub use api::backend::{
     NativeRuntimeModelIdentityError, RecordingRequirements, RequestAttemptId,
     RequestAttemptIdError, RequestExecutionContext, RequestSource, RumbleOptions, Segment,
     SliceBoundaryControl, Transcription, TranscriptionBackend, TranscriptionControl,
-    TranscriptionRequest, TranscriptionTask, TruncatedDecode, WordTimestamp,
+    TranscriptionInput, TranscriptionRequest, TranscriptionTask, TruncatedDecode, WordTimestamp,
     add_segment_word_timestamps, align_plain_transcript_to_audio,
     describe_native_runtime_model_mismatch, format_failure_context_line,
     format_request_context_line, native_adapter_supports_source_language_hint,
@@ -186,10 +180,7 @@ pub use batch::{
     discover_batch_inputs, render_batch_summary, response_format_extension,
 };
 pub use benchmark::{
-    BenchmarkFormat, BenchmarkResult, RegressionFinding, RegressionKind, SuiteBaseline,
-    SuiteConfig, SuiteEntry, SuiteEntryMetrics, Tolerances, check_quant_ordering, check_vs_cpp,
-    compare_to_baseline, probe_audio_duration_seconds, quant_rank, render_benchmark,
-    render_suite_json, render_suite_markdown,
+    BenchmarkFormat, BenchmarkResult, probe_audio_duration_seconds, render_benchmark,
 };
 pub use capability_approval::{
     ApprovedExecutionCandidate, AttestedCapabilityApprovalSnapshot, CapabilityActivationMode,
@@ -278,7 +269,7 @@ pub use config::{
     ConfigError, ConfigKey, DEFAULT_BACKEND_ID, DEFAULT_MODEL_BOOTSTRAP_QUANT, DEFAULT_MODEL_ID,
     MAX_INFERENCE_THREADS, OPENASR_MODELS_DIR_ENV, OpenAsrConfig, OpenAsrConfigDocument,
     config_path, load_config, load_config_document, models_dir, resolve_models_dir, save_config,
-    save_config_document, save_default_model_selection,
+    save_config_document,
 };
 pub use content_store::{ContentLease, ContentStoreError, is_content_addressed_object_path};
 pub use device::capabilities::{
@@ -357,10 +348,6 @@ pub use models::native_execution_services::{
 };
 pub use models::runtime_receipts;
 pub use models::{
-    canary::{
-        CanaryImportRequest, CanaryImportResult, CanaryQuantizationMode,
-        convert_local_canary_source_to_runtime_pack,
-    },
     cohere::COHERE_TRANSCRIBE_MODEL_FAMILY,
     cohere::{
         CohereLocalSourceError, CohereLocalSourceImportRequest,
@@ -396,7 +383,7 @@ pub use models::{
         GgmlAsrBackendPreference, GgmlAsrExecutionDispatch, GgmlAsrExecutionError,
         GgmlAsrExecutionOptions, GgmlAsrExecutionRequest, GgmlAsrExecutionResult, GgmlAsrExecutor,
         GgmlAsrPreparedAudio, GgmlAsrStreamingExecutor, GgmlAsrStreamingSessionConfig,
-        GgmlAsrStreamingSessionRequest, RuntimeBuildIdentity, StreamingPartialGranularity,
+        GgmlAsrStreamingSessionRequest, StreamingPartialGranularity,
     },
     ggml_family_adapter::{
         GGML_TOKENIZER_ID_KEY, GgmlAdapterMetadataSource, GgmlExecutionCapability,
@@ -416,10 +403,6 @@ pub use models::{
         NemotronStreamingImportRequest, NemotronStreamingImportResult,
         NemotronStreamingQuantizationMode, convert_local_nemotron_streaming_source_to_runtime_pack,
     },
-    parakeet_ctc::{
-        ParakeetCtcImportRequest, ParakeetCtcImportResult, ParakeetCtcQuantizationMode,
-        convert_local_parakeet_ctc_source_to_runtime_pack,
-    },
     parakeet_tdt::{
         ParakeetTdtImportRequest, ParakeetTdtImportResult, ParakeetTdtQuantizationMode,
         convert_local_parakeet_tdt_source_to_runtime_pack,
@@ -436,17 +419,9 @@ pub use models::{
         convert_local_qwen_forced_aligner_source_to_runtime_pack,
         convert_local_qwen_source_to_runtime_pack,
     },
-    s2t::{
-        S2tImportRequest, S2tImportResult, S2tQuantizationMode,
-        convert_local_s2t_source_to_runtime_pack,
-    },
     sensevoice::{
         SenseVoiceImportRequest, SenseVoiceImportResult, SenseVoiceQuantizationMode,
         convert_local_sensevoice_source_to_runtime_pack,
-    },
-    wav2vec2_ctc::{
-        Wav2Vec2CtcImportRequest, Wav2Vec2CtcImportResult, Wav2Vec2CtcQuantizationMode,
-        convert_local_wav2vec2_ctc_source_to_runtime_pack,
     },
     whisper::{
         WHISPER_MODEL_FAMILY, WhisperLocalSourceError, WhisperLocalSourceImportRequest,
@@ -462,27 +437,17 @@ pub use output::{
     BatchOutputDirectory, OutputWriteError, ResolvedOutputTarget, atomic_write_text,
     atomic_write_text_to_resolved_target, resolve_output_target, resolve_output_target_handle,
 };
-pub use ownership_evidence::{
-    OWNERSHIP_ACTIVATION_RECEIPT_SCHEMA, OWNERSHIP_EVIDENCE_SCHEMA, OwnershipActivationReceipt,
-    OwnershipActivationReceiptLoadError, OwnershipAdmissionObservation,
-    OwnershipCandidateObservation, OwnershipDaemonStartIdentity, OwnershipEvidenceArtifact,
-    OwnershipEvidenceEnvelope, OwnershipEvidenceError, OwnershipEvidenceLoadError,
-    OwnershipEvidencePhase, OwnershipEvidencePhaseKind, OwnershipEvidenceScenario,
-    OwnershipLeaseReconciliationStatus, OwnershipReleaseBinding,
-};
 pub use pull::{
-    BackendFileFormat, BackendPackDownloadPlan, BackendStoreGcReport, DefaultPackPointer,
-    InstalledBackend, InstalledPack, LegacyMigrationFailure, LegacyMigrationReport,
-    ModelPackPreflightReceipt, PullError, PullModelPackRequest, PullProgress,
+    BackendFileFormat, BackendPackDownloadPlan, BackendStoreGcReport, InstalledBackend,
+    InstalledPack, ModelPackPreflightReceipt, PullError, PullModelPackRequest, PullProgress,
     available_disk_space_bytes, backend_artifact_fingerprint, backend_pack_download_plan,
-    default_pack_pointer_path, gc_backend_store, install_backend_pack,
-    install_backend_pack_from_local_path, install_catalog_model_pack_from_path,
+    gc_backend_store, install_backend_pack, install_backend_pack_from_local_path,
+    install_catalog_model_pack_from_path,
     install_catalog_model_pack_from_path_with_execution_services, install_model_pack_from_path,
     install_model_pack_from_path_with_execution_services, installed_backend_protected_bytes,
-    list_installed_backend_packs, list_installed_packs, migrate_legacy_model_store,
-    migrate_model_store_at_startup, open_installed_content_lease, persist_default_pack_pointer,
+    list_installed_backend_packs, list_installed_packs, open_installed_content_lease,
     preflight_model_pack_for_install, preflight_model_pack_with_receipt, pull_model_pack,
-    read_default_pack_pointer, remove_model_pack, remove_model_pack_with_execution_services,
+    remove_model_pack, remove_model_pack_with_execution_services,
     resolve_catalog_model_pack_from_path, resolve_installed_pack_path,
     resolve_installed_pack_reference, resolve_installed_pack_reference_with_catalog,
     uninstall_backend_packs_for_vendor,
@@ -529,7 +494,7 @@ pub use registry::{
     embedded_catalog_fingerprint, load_embedded_signed_catalog,
     load_local_catalog_file_with_identity, load_model_catalog, load_model_catalog_offline,
     load_model_catalog_with_transport, load_registry, load_verified_home_catalog,
-    model_cards_from_catalog, model_install_license_decision,
+    model_cards_from_catalog, model_install_license_decision, model_install_license_refusal,
     model_reference_matches_resolved_source, model_refs_match_with_optional_tag_alias,
     parse_model_catalog, parse_model_ref, preview_local_catalog_file_with_identity,
     recommend_catalog_quant, resolve_catalog_backend_pull, resolve_catalog_backend_pull_for_host,
@@ -550,3 +515,6 @@ pub use transport::{
     CHINA_CATALOG_ENDPOINT, CHINA_DL_ENDPOINT, CatalogTransportPreference, DL_ENDPOINT_ENV,
     MODELSCOPE_DEFAULT_REVISION, MODELSCOPE_ORIGIN, MODELSCOPE_OWNER, prefer_china_transport,
 };
+
+mod user_data;
+pub use user_data::{UserDataError, UserDataPreparation, prepare_user_data};

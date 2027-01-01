@@ -1,9 +1,7 @@
-use std::cell::{Cell, RefCell};
 use std::path::Path;
-use std::sync::{Mutex, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
-use super::*;
 use crate::api::backend::WorkProgressObserver;
 use crate::arch::{XASR_ZIPFORMER_GGML_ARCHITECTURE_ID, builtin_adapter_descriptor};
 use crate::device::execution_policy::ExecutionIntent;
@@ -13,9 +11,10 @@ use crate::ggml_runtime::{
 };
 use crate::models::ggml_asr_executor::{
     GgmlAsrBackendPreference, GgmlAsrDecoderState, GgmlAsrExecutionResult,
-    GgmlAsrPreparedAudioView, GgmlAsrViewExecutor,
+    GgmlAsrExecutionViewRequest, GgmlAsrPreparedAudioView, GgmlAsrViewExecutor,
 };
 use crate::models::graph_runtime_config::install_request_inference_threads_override;
+use crate::models::native_execution_services::session::is_sealed_store_source;
 #[cfg(unix)]
 use crate::models::native_execution_services::session::matches_sealed_generation;
 use crate::models::native_execution_services::{
@@ -26,75 +25,11 @@ use crate::models::native_execution_services::{
 use crate::models::pack_verifier::{PackCandidate, PackVerifier, VerifiedPack};
 use crate::testing::TinyGgufFixtureSpec;
 
-use super::super::executor::XasrZipformerGgmlExecutor;
-use super::super::runtime_contract::{
+use super::executor::XasrZipformerGgmlExecutor;
+use super::runtime_contract::{
     parse_xasr_zipformer_execution_metadata, xasr_zipformer_loader_ready_runtime_tensors,
 };
 use crate::content_store::{admit_file, open_declared_lease};
-
-use super::super::frontend::XasrFbankFeatures;
-use crate::ggml_runtime::InheritedJobCancelGuard;
-
-// Request-thread rendezvous only. No global switches or timing assumptions.
-struct Pause(mpsc::Sender<()>, mpsc::Receiver<()>);
-
-impl Pause {
-    fn wait(self) {
-        self.0.send(()).unwrap();
-        self.1.recv_timeout(Duration::from_secs(20)).unwrap();
-    }
-}
-
-fn rendezvous() -> (Pause, mpsc::Receiver<()>, mpsc::Sender<()>) {
-    let (send, reached) = mpsc::channel();
-    let (release, recv) = mpsc::channel();
-    (Pause(send, recv), reached, release)
-}
-
-#[derive(Clone, Copy)]
-pub(super) enum Fault {
-    None,
-    Abort,
-    BadShape,
-}
-
-impl Fault {
-    pub(super) fn apply(
-        self,
-        mut features: XasrFbankFeatures,
-    ) -> (XasrFbankFeatures, Option<InheritedJobCancelGuard>) {
-        let abort = match self {
-            Self::None => None,
-            Self::Abort => Some(InheritedJobCancelGuard::arm(&Arc::new(
-                std::sync::atomic::AtomicBool::new(true),
-            ))),
-            Self::BadShape => {
-                features.data.clear();
-                None
-            }
-        };
-        (features, abort)
-    }
-}
-
-thread_local! {
-    static MODEL_LOOKUP: RefCell<Option<Pause>> = const { RefCell::new(None) };
-    static CHECKOUT: RefCell<Option<Pause>> = const { RefCell::new(None) };
-    static FAULT: Cell<Fault> = const { Cell::new(Fault::None) };
-}
-
-pub(super) fn before_model_lookup() {
-    if let Some(pause) = MODEL_LOOKUP.take() {
-        pause.wait();
-    }
-}
-
-pub(super) fn before_checkout() -> Fault {
-    if let Some(pause) = CHECKOUT.take() {
-        pause.wait();
-    }
-    FAULT.replace(Fault::None)
-}
 
 #[cfg(test)]
 fn write_fixture(path: &Path) {
@@ -126,8 +61,8 @@ fn write_fixture(path: &Path) {
             let count = dims.iter().product::<u64>();
             // Keep the deep conv stem finite without making BiasNorm's
             // denominator zero, and give the joiner a stable nonblank class.
-            let output_bias = name
-                == super::super::package_import::compact_xasr_name("joiner.output_linear.bias");
+            let output_bias =
+                name == super::package_import::compact_xasr_name("joiner.output_linear.bias");
             let data = (0..count)
                 .flat_map(|index| {
                     let value: f32 = if output_bias && index == 1 {
@@ -150,7 +85,7 @@ fn write_fixture(path: &Path) {
 }
 
 #[test]
-fn loose_requests_release_the_mapping_and_sealed_sessions_isolate_cancellation() {
+fn file_cpu_admission_and_sealed_sessions_isolate_cancellation() {
     let temp = tempfile::tempdir().unwrap();
     let loose = temp.path().join("direct.oasr");
     write_fixture(&loose);
@@ -219,59 +154,17 @@ fn loose_requests_release_the_mapping_and_sealed_sessions_isolate_cancellation()
                     crate::RequestExecutionContext::uncancellable("direct"),
                 )
                 .unwrap();
-                assert!(
-                    weak.upgrade().is_none(),
-                    "direct request left a live file mapping"
-                );
-                assert_eq!(broker.pack_weight_residency_live_count(), 0);
-                output
+                (output, weak)
             };
-            let expected = loose_run();
-            assert_eq!(loose_run(), expected);
+            let (expected, mapping) = loose_run();
+            assert!(mapping.upgrade().is_some());
+            assert_eq!(loose_run().0, expected);
+            assert_eq!(broker.pack_weight_residency_live_count(), 1);
+            executor.evict_prepared_runtime_content_id(&format!("sha256:{}", installed.digest));
+            assert!(mapping.upgrade().is_none());
+            assert_eq!(broker.pack_weight_residency_live_count(), 0);
             let sealed = open_sealed();
             assert!(is_sealed_store_source(sealed.preflight().runtime_source()));
-            let id = sealed.preflight().runtime_source().content_id().to_owned();
-            let cache = executor.cpu_sessions();
-            let normal = || {
-                run(
-                    open_sealed(),
-                    crate::RequestExecutionContext::uncancellable("sealed"),
-                )
-            };
-            for pause_before_model_lookup in [true, false] {
-                let (pause, reached, release) = rendezvous();
-                std::thread::scope(|scope| {
-                    let stale = scope.spawn(|| {
-                        if pause_before_model_lookup {
-                            MODEL_LOOKUP.set(Some(pause));
-                        } else {
-                            CHECKOUT.set(Some(pause));
-                        }
-                        normal()
-                    });
-                    reached.recv_timeout(Duration::from_secs(20)).unwrap();
-                    if pause_before_model_lookup {
-                        executor.evict_prepared_runtime_content_id(&id);
-                    } else {
-                        GgmlAsrViewExecutor::unload_idle_state(&executor);
-                    }
-                    release.send(()).unwrap();
-                    assert!(
-                        stale
-                            .join()
-                            .unwrap()
-                            .unwrap_err()
-                            .to_string()
-                            .contains("evicted")
-                    );
-                });
-                assert_eq!(cache.sessions.usage_for_test().0, 0);
-                assert_eq!(broker.pack_weight_residency_live_count(), 0);
-            }
-            // Resume the peer's model lookup after publication but before the
-            // publishing caller has committed its candidate.
-            let (lookup, lookup_ready, resume) = rendezvous();
-
             let control = Arc::new(crate::TranscriptionControl::new());
             let (reached_decode, reached) = mpsc::sync_channel(1);
             let (release_decode, release) = mpsc::channel();
@@ -289,8 +182,16 @@ fn loose_requests_release_the_mapping_and_sealed_sessions_isolate_cancellation()
                 let parallel = std::thread::available_parallelism().is_ok_and(|n| n.get() > 2);
                 let run = &run;
                 let open_sealed = &open_sealed;
+                let canceled = scope.spawn(|| run(open_sealed(), context));
+                reached
+                    .recv_timeout(Duration::from_secs(20))
+                    .expect("synthetic inference reached decode");
+                assert!(
+                    crate::models::native_execution_services::session::test_active_cpu_file_sessions(
+                    ) > 0,
+                    "a CPU file must hold a process budget permit on every platform"
+                );
                 let survivor = scope.spawn(move || {
-                    MODEL_LOOKUP.set(Some(lookup));
                     let pack = open_sealed();
                     let context = crate::RequestExecutionContext::uncancellable("peer");
                     let context = if parallel {
@@ -308,12 +209,6 @@ fn loose_requests_release_the_mapping_and_sealed_sessions_isolate_cancellation()
                     };
                     run(pack, context)
                 });
-                lookup_ready.recv_timeout(Duration::from_secs(20)).unwrap();
-                let canceled = scope.spawn(|| run(open_sealed(), context));
-                reached
-                    .recv_timeout(Duration::from_secs(20))
-                    .expect("synthetic inference reached decode");
-                resume.send(()).unwrap();
                 if parallel {
                     peer.recv_timeout(Duration::from_secs(20))
                         .expect("peer decoded before candidate commit");
@@ -342,19 +237,168 @@ fn loose_requests_release_the_mapping_and_sealed_sessions_isolate_cancellation()
                 expected
             );
             assert_eq!(broker.pack_weight_residency_live_count(), 1);
-            for (fault, reason) in [
-                (Fault::Abort, "canceled"),
-                (Fault::BadShape, "feature data"),
-            ] {
-                assert_eq!(cache.sessions.usage_for_test().0, 1);
-                FAULT.set(fault);
-                let error = normal().unwrap_err().to_string();
-                assert!(error.contains(reason), "{error}");
-                assert_eq!(cache.sessions.usage_for_test().0, 0);
-                assert_eq!(normal().unwrap(), expected);
-            }
             GgmlAsrViewExecutor::unload_idle_state(&executor);
             assert_eq!(broker.pack_weight_residency_live_count(), 0);
+        },
+    );
+}
+
+#[test]
+fn cpu_stream_sessions_share_one_accounted_model() {
+    use super::runtime::{XasrHeadPlan, xasr_runtime_system_memory_quote};
+    use crate::device::execution_memory::MemoryDomainKey;
+    use crate::models::ggml_asr_executor::{
+        GgmlAsrStreamingExecutor, GgmlAsrStreamingSessionRequest,
+    };
+    use crate::models::native_execution_services::{
+        ActivationReservationContext, install_activation_reservation_context,
+    };
+
+    let temp = tempfile::tempdir().unwrap();
+    let loose = temp.path().join("model.oasr");
+    write_fixture(&loose);
+    let root = temp.path().join("store");
+    let installed = admit_file(&loose, &root, |_| Ok(())).unwrap();
+    let lease = open_declared_lease(&root, &installed.digest, installed.size_bytes).unwrap();
+    let pack = PackVerifier.verify_admission_lease(&lease).unwrap();
+    crate::test_process_env::with_test_process_env(
+        [("OPENASR_MODELS_DIR", Some(root.into_os_string()))],
+        || {
+            let services = test_native_execution_services();
+            let _services = install_native_execution_services(&services);
+            let _cohort =
+                install_activation_reservation_context(Some(ActivationReservationContext::mint()));
+            let resolved_runtime = ResolvedFamilyRuntimeInput::resolve(
+                Some(crate::ggml_runtime::RequestBackendPreference::CpuOnly),
+                AutoGpuPolicy::Never,
+            );
+            let request = GgmlAsrStreamingSessionRequest {
+                execution_services: Arc::clone(&services),
+                decoder_state: GgmlAsrDecoderState::NoPersistentState,
+                verified_pack: pack.clone(),
+                selected_family: builtin_adapter_descriptor(XASR_ZIPFORMER_GGML_ARCHITECTURE_ID),
+                request_options: Default::default(),
+                configured_diarize: false,
+                backend_preference: GgmlAsrBackendPreference::CpuOnly,
+                resolved_runtime,
+                execution_lane: current_execution_lane_key(resolved_runtime.backend()),
+                final_text_processor: None,
+                session_context: crate::NativeAsrSessionContext::new("shared-cpu-model"),
+                session_config: crate::NativeAsrStreamingSessionConfig::new().into(),
+            };
+            let executor = XasrZipformerGgmlExecutor::default();
+            let usage = || {
+                services
+                    .memory_broker()
+                    .usage(&MemoryDomainKey::SystemMemory)
+                    .committed_bytes
+            };
+            let first = executor.start_streaming_session(&request).unwrap();
+            let first_usage = usage();
+            let second = executor.start_streaming_session(&request).unwrap();
+            let increment = usage().saturating_sub(first_usage);
+            let proof = pack.preflight();
+            let model_quote = xasr_runtime_system_memory_quote(
+                proof.metadata(),
+                proof.tensor_index(),
+                proof.runtime_source().content_id(),
+                XasrHeadPlan::Host,
+            )
+            .unwrap();
+            assert!(
+                increment < model_quote.retained_bytes / 4,
+                "second CPU stream retained {increment} bytes, model quote {}",
+                model_quote.retained_bytes
+            );
+            drop((first, second));
+        },
+    );
+}
+
+#[test]
+fn silent_stream_limit_does_not_block_cpu_file() {
+    use crate::models::ggml_asr_executor::{
+        GgmlAsrStreamingExecutor, GgmlAsrStreamingSessionRequest,
+    };
+    use crate::models::native_execution_services::{
+        ActivationReservationContext, install_activation_reservation_context,
+        install_resolved_execution_lane,
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let loose = temp.path().join("model.oasr");
+    write_fixture(&loose);
+    let root = temp.path().join("store");
+    let installed = admit_file(&loose, &root, |_| Ok(())).unwrap();
+    let lease = open_declared_lease(&root, &installed.digest, installed.size_bytes).unwrap();
+    let pack = PackVerifier.verify_admission_lease(&lease).unwrap();
+    crate::test_process_env::with_test_process_env(
+        [("OPENASR_MODELS_DIR", Some(root.into_os_string()))],
+        || {
+            let services = test_native_execution_services();
+            let _services = install_native_execution_services(&services);
+            let _cohort =
+                install_activation_reservation_context(Some(ActivationReservationContext::mint()));
+            let resolved_runtime = ResolvedFamilyRuntimeInput::resolve(
+                Some(crate::ggml_runtime::RequestBackendPreference::CpuOnly),
+                AutoGpuPolicy::Never,
+            );
+            let lane = current_execution_lane_key(resolved_runtime.backend());
+            let family = builtin_adapter_descriptor(XASR_ZIPFORMER_GGML_ARCHITECTURE_ID);
+            let request = GgmlAsrStreamingSessionRequest {
+                execution_services: Arc::clone(&services),
+                decoder_state: GgmlAsrDecoderState::NoPersistentState,
+                verified_pack: pack.clone(),
+                selected_family: family.clone(),
+                request_options: Default::default(),
+                configured_diarize: false,
+                backend_preference: GgmlAsrBackendPreference::CpuOnly,
+                resolved_runtime,
+                execution_lane: lane.clone(),
+                final_text_processor: None,
+                session_context: crate::NativeAsrSessionContext::new("silent-limit"),
+                session_config: crate::NativeAsrStreamingSessionConfig::new().into(),
+            };
+            let executor = XasrZipformerGgmlExecutor::default();
+            let streams = (0..4)
+                .map(|_| executor.start_streaming_session(&request).unwrap())
+                .collect::<Vec<_>>();
+            let control = Arc::new(crate::TranscriptionControl::new());
+            let file = GgmlAsrExecutionViewRequest {
+                execution_services: Arc::clone(&services),
+                decoder_state: GgmlAsrDecoderState::NoPersistentState,
+                verified_pack: pack.clone(),
+                selected_family: family,
+                prepared_audio: GgmlAsrPreparedAudioView::mono_16khz(vec![0.0; 3200]),
+                request_options: Default::default(),
+                backend_preference: GgmlAsrBackendPreference::CpuOnly,
+                resolved_runtime,
+                execution_context: Arc::new(crate::RequestExecutionContext::new(
+                    None,
+                    Arc::clone(&control),
+                )),
+            };
+            std::thread::scope(|scope| {
+                let (tx, rx) = mpsc::channel();
+                let executor = &executor;
+                let services = &services;
+                scope.spawn(move || {
+                    let _services = install_native_execution_services(services);
+                    let _lane = install_resolved_execution_lane(lane);
+                    let _cohort = install_activation_reservation_context(Some(
+                        ActivationReservationContext::files(1),
+                    ));
+                    let _threads = install_request_inference_threads_override(Some(1));
+                    tx.send(executor.execute_view(&file)).unwrap();
+                });
+                let result = rx.recv_timeout(Duration::from_secs(15));
+                if result.is_err() {
+                    control.request_cancel();
+                }
+                drop(streams);
+                result
+                    .expect("silent streams blocked CPU file")
+                    .expect("CPU file failed");
+            });
         },
     );
 }

@@ -16,8 +16,8 @@ openasr transcribe recording.wav --model whisper-small --offline
 
 `pull` 会下载模型。安装后即可断网转写。需要字幕时，在转写命令末尾加上 `-f srt`。
 
-引擎已实现 20 个模型族。可下载的模型包和许可见[模型目录](https://openasr.org/models/)。实时字幕、说话人标注和 API 示例见[使用文档](https://openasr.org/docs/)。
+引擎已实现 16 个模型族。可下载的模型包和许可见[模型目录](https://openasr.org/models/)。实时字幕、说话人标注和 API 示例见[使用文档](https://openasr.org/docs/)。
 
 ## 开发
 
-[构建与贡献](CONTRIBUTING.md) · [架构](ARCHITECTURE.md) · [安全](SECURITY.md) · [Apache-2.0 许可](LICENSE) · [致谢](ACKNOWLEDGMENTS.md)
+[构建与贡献](.github/CONTRIBUTING.md) · [架构](docs/ARCHITECTURE.md) · [安全](.github/SECURITY.md) · [Apache-2.0 许可](LICENSE) · [致谢](ACKNOWLEDGMENTS.md)

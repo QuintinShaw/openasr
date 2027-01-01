@@ -36,8 +36,7 @@ impl NamedTensor {
     }
 }
 
-/// Per-layer FastConformer weights: the same field set both parakeet-ctc and
-/// parakeet-tdt load, mirroring `nn::encoder::ConformerBlockWeights`. Norms,
+/// Per-layer FastConformer weights, mirroring `nn::encoder::ConformerBlockWeights`. Norms,
 /// biases, and the BN-folded depthwise conv stay plain arena tensors in the
 /// graph; the 2-D linears (`ff*.{up,down}`, `attn.{q,k,v,out,pos}`,
 /// `conv.pw{1,2}`) are bound zero-copy from the mmap'd pack.
@@ -285,25 +284,6 @@ pub(crate) fn load_fastconformer_subsampling<E: FastConformerWeightsError>(
 mod tests {
     use super::*;
 
-    #[derive(Debug, thiserror::Error)]
-    enum TestError {
-        #[error("read: {0}")]
-        Read(#[from] GgufTensorDataReadError),
-        #[error("batchnorm fold: {0}")]
-        BatchNormFold(String),
-        #[error("not in contract: {0}")]
-        NotInContract(String),
-    }
-
-    impl FastConformerWeightsError for TestError {
-        fn batchnorm_fold(reason: String) -> Self {
-            Self::BatchNormFold(reason)
-        }
-        fn not_in_contract(name: String) -> Self {
-            Self::NotInContract(name)
-        }
-    }
-
     #[test]
     fn drops_subsampling_linear_payload_only() {
         let mut subsampling = vec![
@@ -336,20 +316,5 @@ mod tests {
         let t = zero_bias("x".to_string(), 5);
         assert_eq!(t.dims, vec![5]);
         assert_eq!(t.values, vec![0.0; 5]);
-    }
-
-    // Compile-only check that the generic loaders are usable with a
-    // family-shaped error type (the real integration coverage -- BN fold
-    // correctness against a real pack -- stays in each family's own test
-    // module, which already asserts on real tensor values).
-    #[allow(dead_code)]
-    fn _generic_signatures_compile(
-        reader: &GgufTensorDataReader,
-        guard: &crate::models::tensor_binding::TensorReadGuard,
-    ) {
-        let _: Result<NamedTensor, TestError> = load_named(reader, guard, "x");
-        let _: Result<Vec<NamedTensor>, TestError> = load_fastconformer_subsampling(reader, guard);
-        let _: Result<FastConformerLayerWeights, TestError> =
-            load_fastconformer_layer(reader, guard, 0, 1024, true);
     }
 }

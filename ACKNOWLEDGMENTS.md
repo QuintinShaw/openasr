@@ -43,8 +43,6 @@ credits the people who built the original.
   dialects; WeNet/ESPnet E-Branchformer, CTC + attention rescoring).
 - SenseVoice (FunAudioLLM, Alibaba Group; FunASR Model License v1.1) --
   <https://huggingface.co/OpenASR/sensevoice-small>
-- Parakeet-CTC (NVIDIA NeMo) and wav2vec2 / data2vec (Meta AI) run from
-  user-imported packs.
 - Parakeet TDT 0.6B v3 (NVIDIA, CC-BY-4.0) --
   <https://huggingface.co/OpenASR/parakeet-tdt-0.6b-v3> (25 European languages;
   FastConformer + Token-and-Duration Transducer, trained with NeMo on the
@@ -91,11 +89,6 @@ credits the people who built the original.
   from the upstream `b6-vb2+vox2+cnc2_v0-lm.pt` checkpoint;
   <https://github.com/PalabraAI/redimnet2>). Default Voice ID / diarization
   embedder.
-- WeSpeaker ResNet speaker embedder (WeNet / WeSpeaker, CC BY 4.0) --
-  <https://github.com/wenet-e2e/wespeaker> (optional 256-d ggml-graph family,
-  VoxCeleb English LM checkpoints `wespeaker-voxceleb-resnet{34,152,221,293}-LM`;
-  paper: <https://arxiv.org/abs/2210.17016>). Loaded only on an explicit
-  preference; not a silent fallback for ReDimNet2-B6.
 - DiariZen Large-s80-md-v2 (BUT Speech@FIT, CC BY-NC 4.0 weights) --
   <https://huggingface.co/OpenASR/diarizen-large-s80-v2> (optional non-commercial
   segmenter in the public catalog, requiring explicit license acceptance;
@@ -106,9 +99,6 @@ credits the people who built the original.
 - FireRedVAD Stream-VAD (FireRedTeam, Apache-2.0) -- the voice-activity
   detection engine, backing realtime endpointing, long-form speech slicing, and
   diarization — see [NOTICE](NOTICE).
-- The BUT Speech@FIT PLDA parameters (via the pyannote community bundle) power
-  diarization refinement — see [NOTICE](NOTICE) for the vendored-asset
-  attributions.
 
 ## Design and implementation references
 
@@ -170,4 +160,4 @@ its licenses live in the workspace `Cargo.toml` files and are gated by
 ## And you
 
 If you are reading this — trying OpenASR, filing an issue, or sending a patch —
-thank you. See [CONTRIBUTING.md](CONTRIBUTING.md) to get involved.
+thank you. See [CONTRIBUTING.md](.github/CONTRIBUTING.md) to get involved.

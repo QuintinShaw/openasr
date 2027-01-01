@@ -1,5 +1,5 @@
 //! SentencePiece decoding after blank removal and family-specific alignment.
-use super::parakeet::Parakeet;
+use super::parakeet::PARAKEET_TDT_FAMILY;
 use crate::api::backend::WordTimestamp;
 use crate::ggml_runtime::GgufMetadata;
 use crate::models::phrase_bias_decode::{
@@ -13,23 +13,19 @@ use crate::models::token_table::TokenTable;
 
 pub(crate) struct ParakeetTokenizer {
     table: TokenTable,
-    variant: Parakeet,
 }
 
 impl ParakeetTokenizer {
-    pub(crate) fn from_metadata(
-        metadata: &GgufMetadata,
-        variant: Parakeet,
-    ) -> Result<Self, String> {
+    pub(crate) fn from_metadata(metadata: &GgufMetadata) -> Result<Self, String> {
         let table = TokenTable::from_metadata(metadata)
-            .map_err(|reason| format!("{} {reason}", variant.name()))?;
-        Ok(Self { table, variant })
+            .map_err(|reason| format!("{} {reason}", PARAKEET_TDT_FAMILY))?;
+        Ok(Self { table })
     }
 
     pub(crate) fn retained_system_memory_bytes(&self) -> Result<u64, String> {
         self.table
             .retained_system_memory_bytes()
-            .map_err(|reason| format!("{} tokenizer {reason}", self.variant.name()))
+            .map_err(|reason| format!("{} tokenizer {reason}", PARAKEET_TDT_FAMILY))
     }
 
     pub(crate) fn decode(&self, ids: &[u32]) -> Result<String, String> {
@@ -68,16 +64,15 @@ impl ParakeetTokenizer {
     }
 
     #[cfg(test)]
-    pub(crate) fn from_tokens(tokens: Vec<String>, variant: Parakeet) -> Self {
+    pub(crate) fn from_tokens(tokens: Vec<String>) -> Self {
         Self {
             table: TokenTable::from_tokens(tokens).unwrap(),
-            variant,
         }
     }
 }
 
 impl PhraseBiasTokenEncoder for ParakeetTokenizer {
     fn encode_phrase_bias_tokens(&self, phrase: &str) -> Result<Option<Vec<u32>>, String> {
-        encode_sentencepiece_phrase_bias_tokens(phrase, self.table.token_ids(), self.variant.name())
+        encode_sentencepiece_phrase_bias_tokens(phrase, self.table.token_ids(), PARAKEET_TDT_FAMILY)
     }
 }

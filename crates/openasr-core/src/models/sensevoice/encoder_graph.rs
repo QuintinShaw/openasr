@@ -7,8 +7,6 @@
 //! owns the weight residency (arena norms/biases/FSMN kernels + zero-copy bound
 //! quantized linears, the parakeet pattern) and the stage sequencing.
 
-#![allow(dead_code)]
-
 use crate::ggml_runtime::{
     ArenaAllocError, GgmlCpuGraphBuilder, GgmlCpuGraphConfig, GgmlCpuGraphError,
     GgmlCpuGraphRunner, GgmlCpuTensor, GgmlGraphShapeKey, GgmlLoadedTensor,
@@ -69,7 +67,7 @@ pub(crate) struct SenseVoiceEncoderOutput {
 
 // `WeightSlot` (imported above from `ggml_runtime`): arena tensor or
 // zero-copy bound to the mmap'd pack (native f16/q8_0/q4_k — the
-// keep-quantized seam). Shared with parakeet-ctc/parakeet-tdt/wav2vec2-ctc —
+// keep-quantized seam). Shared with parakeet-tdt —
 // see `ggml_runtime::arena_weight_pipeline` — since it is pure residency
 // plumbing with no sensevoice-specific semantics.
 
@@ -191,7 +189,7 @@ pub(crate) struct SenseVoiceEncoderGraph {
     runner: GgmlCpuGraphRunner,
     // `loaded_weights` owns the mmap-backed buffer the `Loaded` slots alias
     // (drop-order note mirrors parakeet/cohere/qwen).
-    loaded_weights: Option<GgmlLoadedWeightContext>,
+    _loaded_weights: Option<GgmlLoadedWeightContext>,
     arena: GgmlStaticTensorArena,
     enc_layers: Vec<LayerArena>,
     tp_layers: Vec<LayerArena>,
@@ -340,7 +338,7 @@ impl SenseVoiceEncoderGraph {
             same_shape: GgmlSameShapePersistentGraph::default(),
             reuse_tensors: None,
             runner,
-            loaded_weights,
+            _loaded_weights: loaded_weights,
             arena,
             enc_layers: enc_handles,
             tp_layers: tp_handles,
@@ -354,62 +352,6 @@ impl SenseVoiceEncoderGraph {
             prompt_embedding_rows,
             positional_inv_timescales: positional_inv_timescales_t,
         })
-    }
-
-    pub(crate) fn backend(&self) -> crate::ggml_runtime::GgmlCpuGraphBackend {
-        self.runner.backend_kind()
-    }
-
-    #[cfg(test)]
-    fn encode(
-        &mut self,
-        input: &super::sanm_support::input::SanmEncoderInput,
-    ) -> Result<SenseVoiceEncoderOutput, SenseVoiceEncoderError> {
-        let metadata = self.metadata;
-        let frames = input.n_frames;
-        if input.feature_dim != metadata.feature_dim
-            || input.data.len() != frames * metadata.feature_dim
-        {
-            return Err(SenseVoiceEncoderError::Shape {
-                reason: format!(
-                    "encoder input {}x{} does not match feature dim {}",
-                    frames, input.feature_dim, metadata.feature_dim
-                ),
-            });
-        }
-
-        let mut graph = self.runner.start_graph();
-        let input_t = graph
-            .new_tensor_2d_f32(metadata.feature_dim, frames, "sensevoice_input")
-            .map_err(bf("new_input"))?;
-        graph.set_input(input_t).map_err(bf("set_input"))?;
-
-        let logits = compose_sensevoice_encoder_logits(
-            &mut graph,
-            input_t,
-            frames,
-            metadata,
-            &self.arena,
-            &self.enc_layers,
-            &self.tp_layers,
-            self.enc_after_norm_weight,
-            self.enc_after_norm_bias,
-            self.tp_norm_weight,
-            self.tp_norm_bias,
-            self.ctc_head_weight,
-            self.ctc_head_bias,
-            self.use_flash_attention,
-        )?;
-        graph.set_output(logits).map_err(bf("set_output_logits"))?;
-
-        graph
-            .prepare_outputs_for_upload(&[logits])
-            .map_err(bf("prepare_outputs"))?;
-        graph
-            .set_f32_slice(input_t, &input.data, "upload_input")
-            .map_err(bf("upload_input"))?;
-
-        read_sensevoice_encoder_logits(&mut graph, logits, metadata.vocab_size, frames)
     }
 
     /// Build the four prompt rows, input scaling, and sinusoidal position
@@ -967,90 +909,5 @@ mod tests {
                 .expect("row output after visitor error");
             assert_eq!(visited, bulk.frame_count);
         }
-    }
-
-    /// Offline bring-up parity vs the PyTorch reference (ref.py oracle).
-    /// Requires SENSEVOICE_BRINGUP_DIR with `ref_lfr_zh.bin` ([94,560] f32 LFR+CMVN
-    /// features) + `ref_logits_zh.bin` ([98,25055] f32) and SENSEVOICE_PACK
-    /// pointing at the fp16 .oasr pack. Asserts the greedy argmax sequence is
-    /// IDENTICAL to the reference and reports the logit max-abs-error.
-    #[test]
-    #[ignore = "requires SENSEVOICE_BRINGUP_DIR + SENSEVOICE_PACK with local oracle refs"]
-    fn encoder_graph_matches_pytorch_reference_logits() {
-        let dir = std::path::PathBuf::from(
-            std::env::var("SENSEVOICE_BRINGUP_DIR").expect("SENSEVOICE_BRINGUP_DIR"),
-        );
-        let pack =
-            std::path::PathBuf::from(std::env::var("SENSEVOICE_PACK").expect("SENSEVOICE_PACK"));
-        let read_f32 = |name: &str| -> Vec<f32> {
-            std::fs::read(dir.join(name))
-                .unwrap_or_else(|e| panic!("read {name}: {e}"))
-                .chunks_exact(4)
-                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-                .collect()
-        };
-        let lfr = read_f32("ref_lfr_zh.bin");
-        let ref_logits = read_f32("ref_logits_zh.bin");
-
-        let preflight =
-            load_runtime_source_metadata_and_tensor_index(&pack).expect("runtime preflight");
-        let reader = build_runtime_tensor_reader_from_preflight(&preflight).expect("reader");
-        let gguf_metadata = preflight.metadata.as_ref();
-        let metadata = parse_sensevoice_execution_metadata(gguf_metadata).expect("contract");
-        let weights = load_sensevoice_encoder_weights(&reader, &metadata).expect("weights");
-
-        // zh prompt: [lang=3, event=1, emotion=2, textnorm(woitn)=15].
-        let embed = &weights.prompt_embed;
-        let dim = metadata.feature_dim;
-        let row = |i: usize| &embed.values[i * dim..(i + 1) * dim];
-        let prompt = [row(3), row(1), row(2), row(15)];
-        let input = super::super::sanm_support::input::build_sanm_encoder_input(
-            &prompt,
-            &lfr,
-            dim,
-            metadata.d_model,
-        )
-        .expect("input");
-        assert_eq!(input.n_frames, ref_logits.len() / metadata.vocab_size);
-
-        let mut graph = SenseVoiceEncoderGraph::new(
-            &weights,
-            metadata,
-            &preflight,
-            crate::ggml_runtime::GgmlCpuGraphBackend::Cpu,
-        )
-        .expect("graph");
-        let out = graph.encode(&input).expect("encode");
-        assert_eq!(out.logits.len(), ref_logits.len());
-
-        let mut max_err = 0.0f32;
-        for (a, b) in out.logits.iter().zip(&ref_logits) {
-            max_err = max_err.max((a - b).abs());
-        }
-        // Greedy argmax parity (the decode-relevant signal).
-        let vocab = metadata.vocab_size;
-        let mut mismatches = 0usize;
-        for frame in 0..out.frame_count {
-            let argmax = |v: &[f32]| -> usize {
-                let mut best = 0usize;
-                for (i, &x) in v.iter().enumerate() {
-                    if x > v[best] {
-                        best = i;
-                    }
-                }
-                best
-            };
-            let ours = argmax(&out.logits[frame * vocab..(frame + 1) * vocab]);
-            let refs = argmax(&ref_logits[frame * vocab..(frame + 1) * vocab]);
-            if ours != refs {
-                mismatches += 1;
-                eprintln!("frame {frame}: ours {ours} vs ref {refs}");
-            }
-        }
-        eprintln!(
-            "sensevoice graph parity: logits max-abs-err = {max_err:e}, argmax mismatches = {mismatches}/{}",
-            out.frame_count
-        );
-        assert_eq!(mismatches, 0, "greedy argmax must match the reference");
     }
 }

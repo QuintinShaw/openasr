@@ -46,6 +46,10 @@ pub(crate) fn has_explicit_thread_override() -> bool {
     std::env::var_os(GgmlCpuGraphConfig::THREADS_ENV).is_some()
 }
 
+pub(crate) fn has_explicit_scheduler_override() -> bool {
+    std::env::var_os(GgmlCpuGraphConfig::USE_SCHEDULER_ENV).is_some()
+}
+
 pub(crate) fn linux_x86_openmp() -> bool {
     cfg!(all(
         target_os = "linux",
@@ -55,39 +59,8 @@ pub(crate) fn linux_x86_openmp() -> bool {
     )) && matches!(option_env!("OPENASR_GGML_OPENMP"), None | Some("1"))
 }
 
-pub(super) fn default_cpu_owners_enabled() -> bool {
-    linux_x86_openmp()
-        && !has_explicit_thread_override()
-        && std::env::var_os(GgmlCpuGraphConfig::USE_SCHEDULER_ENV).is_none()
-}
-
-/// Only the offline single-sequence route has been qualified. In particular,
-/// reusing a graph must not also opt a CPU request into serve-batch.
-pub(crate) fn serial_seq2seq_runtime(
-    runtime: crate::ggml_runtime::ResolvedFamilyRuntimeInput,
-    family: &str,
-    model: Option<&str>,
-    options: &super::ggml_asr_executor::GgmlAsrExecutionOptions,
-    types: impl Iterator<Item = i32>,
-) -> crate::ggml_runtime::ResolvedFamilyRuntimeInput {
-    use crate::ggml_runtime::{GGML_TYPE_F32, GGML_TYPE_Q8_0};
-    if runtime.backend() != GgmlCpuGraphBackend::Cpu
-        || family != crate::arch::MOONSHINE_GGML_ADAPTER_ID
-        || model != Some("moonshine-tiny")
-        || !default_cpu_owners_enabled()
-        || options.serve_batch.enabled()
-        || crate::adapter_pack::active_adapter_path(options.adapter_path.as_deref()).is_some()
-    {
-        return runtime;
-    }
-    // Moonshine derives words after decode. Its unquantized importer writes
-    // F32 matrices; qualify the actual storage rather than the pack label.
-    let mut types = types.peekable();
-    if types.peek().is_some() && types.all(|ty| matches!(ty, GGML_TYPE_F32 | GGML_TYPE_Q8_0)) {
-        runtime.for_serial_cpu_seq2seq()
-    } else {
-        runtime
-    }
+pub(crate) fn default_cpu_owners_enabled() -> bool {
+    linux_x86_openmp() && !has_explicit_thread_override() && !has_explicit_scheduler_override()
 }
 
 /// Make the policy candidate's placement an executable request contract.
@@ -166,7 +139,7 @@ pub(crate) fn configure_model_runtime_graph_config_from_env(
 ) -> GgmlCpuGraphConfig {
     configure_model_runtime_graph_config(
         base,
-        std::env::var_os(GgmlCpuGraphConfig::USE_SCHEDULER_ENV).is_some(),
+        has_explicit_scheduler_override(),
         has_explicit_thread_override(),
         metal_overrides,
     )
@@ -177,75 +150,30 @@ mod tests {
     use super::*;
 
     #[test]
-    fn serial_cpu_seq2seq_requires_a_qualified_layout_and_request() {
-        use crate::arch::{MOONSHINE_GGML_ADAPTER_ID as MOON, WHISPER_GGML_ADAPTER_ID as WHISPER};
-        use crate::ggml_runtime::{
-            AutoGpuPolicy, GGML_TYPE_F16 as F16, GGML_TYPE_F32 as F32, GGML_TYPE_Q4_K as Q4,
-            GGML_TYPE_Q8_0 as Q8, RequestBackendPreference, ResolvedFamilyRuntimeInput,
+    fn qualified_cpu_files_keep_scheduled_stages_in_process_admission() {
+        use crate::models::native_execution_services::session::SessionRequest;
+        use GgmlCpuGraphBackend::{Cpu, Metal};
+
+        let encoder = GgmlCpuGraphConfig {
+            backend: Cpu,
+            n_threads: Some(2),
+            ..Default::default()
         };
-        use crate::models::ggml_asr_executor::GgmlAsrExecutionOptions;
-        let cpu = ResolvedFamilyRuntimeInput::resolve(
-            Some(RequestBackendPreference::CpuOnly),
-            AutoGpuPolicy::AllBackends,
-        );
-        let gpu = ResolvedFamilyRuntimeInput::resolve(
-            Some(RequestBackendPreference::Accelerated),
-            AutoGpuPolicy::AllBackends,
-        );
-        let mut opts = GgmlAsrExecutionOptions::from_transcription_request(None, None, None);
-        let resolve = |runtime, family, id, options: &GgmlAsrExecutionOptions, types: &[i32]| {
-            serial_seq2seq_runtime(runtime, family, Some(id), options, types.iter().copied())
+        let decoder = GgmlCpuGraphConfig {
+            use_scheduler: true,
+            n_threads: Some(3),
+            ..encoder
         };
-        let expected = if linux_x86_openmp()
-            && !has_explicit_thread_override()
-            && std::env::var_os(GgmlCpuGraphConfig::USE_SCHEDULER_ENV).is_none()
-        {
-            cpu.for_serial_cpu_seq2seq()
-        } else {
-            cpu
+        let [encoder, decoder] = SessionRequest::cpu_file_stages(Cpu, [encoder, decoder]).unwrap();
+        assert_eq!(encoder.n_threads, Some(2));
+        assert_eq!(decoder.n_threads, Some(3));
+        assert!(decoder.use_scheduler);
+        let metal = GgmlCpuGraphConfig {
+            backend: Metal,
+            ..decoder
         };
-        assert_eq!(
-            resolve(cpu, WHISPER, "whisper-tiny", &opts, &[F16, F32]),
-            cpu
-        );
-        assert_eq!(resolve(gpu, MOON, "moonshine-tiny", &opts, &[F32]), gpu);
-        assert_eq!(
-            resolve(cpu, WHISPER, "whisper-base", &opts, &[F16, Q8]),
-            cpu
-        );
-        assert_eq!(resolve(cpu, WHISPER, "whisper-large", &opts, &[F16]), cpu);
-        assert_eq!(
-            resolve(cpu, MOON, "moonshine-tiny", &opts, &[Q8, F32, Q4]),
-            cpu
-        );
-        assert_eq!(resolve(cpu, MOON, "whisper-tiny", &opts, &[F32]), cpu);
-        assert_eq!(resolve(cpu, MOON, "moonshine-base", &opts, &[F32]), cpu);
-        assert_eq!(
-            resolve(
-                cpu,
-                crate::arch::FIRERED_AED_GGML_ADAPTER_ID,
-                "firered-aed-l-v2",
-                &opts,
-                &[F16, F32]
-            ),
-            cpu
-        );
-        opts.word_timestamps = true;
-        assert_eq!(resolve(cpu, WHISPER, "whisper-base", &opts, &[F16]), cpu);
-        assert_eq!(
-            resolve(cpu, MOON, "moonshine-tiny", &opts, &[F32]),
-            expected
-        );
-        assert_eq!(
-            resolve(cpu, MOON, "moonshine-tiny", &opts, &[Q8, F32]),
-            expected
-        );
-        assert_eq!(resolve(cpu, MOON, "moonshine-base", &opts, &[Q8, F32]), cpu);
-        opts.serve_batch.max_native_sessions = 2;
-        assert_eq!(resolve(cpu, MOON, "moonshine-tiny", &opts, &[F32]), cpu);
-        opts.serve_batch.max_native_sessions = 1;
-        opts.adapter_path = Some("adapter.oasr".into());
-        assert_eq!(resolve(cpu, MOON, "moonshine-tiny", &opts, &[Q8, F32]), cpu);
+        assert!(SessionRequest::cpu_file_stages(Cpu, [encoder, metal]).is_none());
+        assert!(SessionRequest::cpu_file_stages(Metal, [metal; 2]).is_none());
     }
 
     #[test]
@@ -261,22 +189,22 @@ mod tests {
             backend: Gpu,
             ..cpu
         };
-        assert!(SessionRequest::cpu_stages(Gpu, cpu, cpu, FreshGraph).is_none());
-        assert!(SessionRequest::cpu_stages(Cpu, cpu, gpu, FreshGraph).is_none());
-        assert!(SessionRequest::cpu_stages(Cpu, gpu, cpu, FreshGraph).is_none());
+        assert!(SessionRequest::cpu_live_stages(Gpu, cpu, cpu, FreshGraph).is_none());
+        assert!(SessionRequest::cpu_live_stages(Cpu, cpu, gpu, FreshGraph).is_none());
+        assert!(SessionRequest::cpu_live_stages(Cpu, gpu, cpu, FreshGraph).is_none());
         let scheduled = GgmlCpuGraphConfig {
             use_scheduler: true,
             ..cpu
         };
-        assert!(SessionRequest::cpu_stages(Cpu, cpu, scheduled, ReusableGraph).is_none());
+        assert!(SessionRequest::cpu_live_stages(Cpu, cpu, scheduled, ReusableGraph).is_none());
         assert_eq!(
-            SessionRequest::cpu_stages(Cpu, cpu, cpu, ReusableGraph).is_some(),
-            SessionRequest::cpu_stages(Cpu, cpu, cpu, FreshGraph).is_some()
+            SessionRequest::cpu_live_stages(Cpu, cpu, cpu, ReusableGraph).is_some(),
+            SessionRequest::cpu_live_stages(Cpu, cpu, cpu, FreshGraph).is_some()
         );
         for cap in [None, Some(2), Some(8)] {
             let _guard = install_request_inference_threads_override(cap);
             assert_eq!(
-                SessionRequest::cpu_stages(Cpu, cpu, cpu, FreshGraph).is_some(),
+                SessionRequest::cpu_live_stages(Cpu, cpu, cpu, FreshGraph).is_some(),
                 linux_x86_openmp()
                     && !has_explicit_thread_override()
                     && std::env::var_os(GgmlCpuGraphConfig::USE_SCHEDULER_ENV).is_none()

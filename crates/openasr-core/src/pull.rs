@@ -8,13 +8,13 @@ mod backend_install;
 mod backend_objects;
 mod backend_preparation;
 mod backend_verify;
+mod download;
 mod download_policy;
 mod error;
 mod http_download;
 mod locks;
 mod model_download;
 mod model_install;
-mod model_migration;
 mod model_store;
 mod parallel_download;
 mod segment_worker;
@@ -53,14 +53,9 @@ pub use model_install::{
     install_model_pack_from_path_with_execution_services, preflight_model_pack_for_install,
     preflight_model_pack_with_receipt, resolve_catalog_model_pack_from_path,
 };
-pub use model_migration::{
-    LegacyMigrationFailure, LegacyMigrationReport, migrate_legacy_model_store,
-    migrate_model_store_at_startup,
-};
 pub use model_store::{
-    DefaultPackPointer, default_pack_pointer_path, list_installed_packs,
-    open_installed_content_lease, persist_default_pack_pointer, read_default_pack_pointer,
-    remove_model_pack, remove_model_pack_with_execution_services, resolve_installed_pack_path,
+    list_installed_packs, open_installed_content_lease, remove_model_pack,
+    remove_model_pack_with_execution_services, resolve_installed_pack_path,
     resolve_installed_pack_reference, resolve_installed_pack_reference_with_catalog,
 };
 pub(crate) use model_store::{lock_installed_pack, remove_locked};
@@ -95,9 +90,8 @@ use std::collections::BTreeSet;
 
 #[cfg(test)]
 use backend_download::{
-    backend_partial_paths, check_backend_head, download_backend_file,
-    download_backend_file_attempt, extract_backend_archive_with_expected_size,
-    hashed_backend_image, write_backend_partial_meta,
+    check_backend_head, download_backend_file, extract_backend_archive_with_expected_size,
+    hashed_backend_image, pull_paths_for_backend_dest,
 };
 #[cfg(test)]
 use backend_gc::protected_backend_roots_bytes;
@@ -117,6 +111,11 @@ use backend_preparation::{
 #[cfg(test)]
 use backend_verify::materialized_tree_sha256;
 #[cfg(test)]
+use download::{
+    DownloadedPartial, PartialMeta, ResumeState, download_response, prepare_partial_for_resume,
+    write_partial_meta,
+};
+#[cfg(test)]
 use download_policy::{
     DOWNLOAD_MAX_RETRIES, ImmediateClock, LowSpeedWindow, PullOptions, RecordingClock,
     SEGMENT_LOW_SPEED_ABSOLUTE_FLOOR_BYTES, SegmentLowSpeedWindow, SegmentThroughputReference,
@@ -135,18 +134,15 @@ use locks::LOCK_STALE_AFTER;
 use locks::{BackendInstallLock, lock_is_stale, lock_owner_is_gone};
 #[cfg(test)]
 use model_download::{
-    DownloadedPartial, PartialMeta, download_response, prepare_partial_for_resume,
     pull_model_pack_with_client, pull_model_pack_with_client_and_cancel,
     pull_model_pack_with_client_parallel, pull_model_pack_with_client_sources_and_cancel,
-    source_targets, write_partial_meta,
+    source_targets,
 };
 #[cfg(test)]
 use model_install::{
     ensure_catalog_family_matches, installed_matches, verify_partial_and_install,
     write_installed_record,
 };
-#[cfg(test)]
-use model_migration::read_legacy_record;
 #[cfg(test)]
 use model_store::find_installed_pack;
 #[cfg(test)]

@@ -224,14 +224,6 @@ impl FireRedPuncGraph {
         Ok(bytes.finish())
     }
 
-    pub(crate) fn new(
-        weights: &FireRedPuncWeights,
-        metadata: FireRedPuncExecutionMetadata,
-        backend: crate::ggml_runtime::GgmlCpuGraphBackend,
-    ) -> Result<Self, FireRedPuncGraphError> {
-        Self::new_inner(weights, metadata, backend, None)
-    }
-
     pub(crate) fn new_from_preflight(
         weights: &FireRedPuncWeights,
         metadata: FireRedPuncExecutionMetadata,
@@ -820,10 +812,11 @@ mod tests {
     fn synthetic_forward_matches_hand_computed_argmax() {
         let metadata = tiny_metadata();
         let weights = tiny_weights();
-        let mut graph = FireRedPuncGraph::new(
+        let mut graph = FireRedPuncGraph::new_inner(
             &weights,
             metadata,
             crate::ggml_runtime::GgmlCpuGraphBackend::Cpu,
+            None,
         )
         .expect("build graph");
         // Token 1 embeds to a positive dim-0 (-> label 1); token 0 to zero
@@ -843,10 +836,11 @@ mod tests {
     fn synthetic_forward_is_deterministic() {
         let metadata = tiny_metadata();
         let weights = tiny_weights();
-        let mut graph = FireRedPuncGraph::new(
+        let mut graph = FireRedPuncGraph::new_inner(
             &weights,
             metadata,
             crate::ggml_runtime::GgmlCpuGraphBackend::Cpu,
+            None,
         )
         .expect("build graph");
         let a = graph.forward(&[1, 0, 2]).expect("forward a");
@@ -858,10 +852,11 @@ mod tests {
     fn empty_and_overlong_inputs_fail_closed() {
         let metadata = tiny_metadata();
         let weights = tiny_weights();
-        let mut graph = FireRedPuncGraph::new(
+        let mut graph = FireRedPuncGraph::new_inner(
             &weights,
             metadata,
             crate::ggml_runtime::GgmlCpuGraphBackend::Cpu,
+            None,
         )
         .expect("build graph");
         assert!(matches!(
@@ -880,10 +875,11 @@ mod tests {
         let metadata = tiny_metadata();
         let mut weights = tiny_weights();
         weights.token_embd.dims = vec![metadata.vocab_size, metadata.d_model];
-        let result = FireRedPuncGraph::new(
+        let result = FireRedPuncGraph::new_inner(
             &weights,
             metadata,
             crate::ggml_runtime::GgmlCpuGraphBackend::Cpu,
+            None,
         );
         assert!(matches!(
             result,

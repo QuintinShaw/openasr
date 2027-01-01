@@ -67,33 +67,6 @@ pub(crate) struct NativeStreamingWorkerKey {
 }
 
 impl NativeStreamingWorkerKey {
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn new(
-        model_pack_path: impl Into<PathBuf>,
-        hardware_target: openasr_core::NativeAsrHardwareTarget,
-        inference_threads: Option<u16>,
-    ) -> Self {
-        Self::with_route(model_pack_path, hardware_target, None, inference_threads)
-    }
-
-    pub(crate) fn with_route(
-        model_pack_path: impl Into<PathBuf>,
-        hardware_target: openasr_core::NativeAsrHardwareTarget,
-        resolved_route: Option<&openasr_core::ResolvedExecutionRoute>,
-        inference_threads: Option<u16>,
-    ) -> Self {
-        let model_pack_path = model_pack_path.into();
-        let residency_key =
-            crate::idle_activity::NativeRuntimeResidencyKey::legacy_path(&model_pack_path);
-        Self::with_route_and_residency(
-            model_pack_path,
-            residency_key,
-            hardware_target,
-            resolved_route,
-            inference_threads,
-        )
-    }
-
     pub(crate) fn with_route_and_residency(
         model_pack_path: impl Into<PathBuf>,
         residency_key: crate::idle_activity::NativeRuntimeResidencyKey,
@@ -1224,6 +1197,10 @@ pub(crate) async fn wait_while_native_warmup_in_flight(runtime: &ServerRuntime) 
     while (runtime.model_pack_path.boot_attestation_pending() || native_warmup_in_flight())
         && started.elapsed() < Duration::from_secs(60)
     {
+        #[cfg(test)]
+        if let Some(probe) = &runtime.model_pack_path.admission_probe {
+            probe.waiting.notify_one();
+        }
         let _ = tokio::time::timeout(Duration::from_millis(50), notify.notified()).await;
     }
 }
@@ -1236,6 +1213,10 @@ pub(crate) fn wait_while_native_warmup_in_flight_blocking(runtime: &ServerRuntim
     while (runtime.model_pack_path.boot_attestation_pending() || native_warmup_in_flight())
         && started.elapsed() < Duration::from_secs(60)
     {
+        #[cfg(test)]
+        if let Some(probe) = &runtime.model_pack_path.admission_probe {
+            probe.waiting.notify_one();
+        }
         std::thread::sleep(Duration::from_millis(50));
     }
 }
@@ -1381,7 +1362,7 @@ pub(crate) fn spawn_boot_native_warmup(
                 },
                 Arc::clone(runtime.native_execution.execution_services()),
             );
-            crate::schedule_apply_pending_idle_switch_when_native_idle(runtime, distribution);
+            crate::apply_or_schedule_idle_switch_blocking(runtime, distribution);
         }
     })
 }
@@ -1438,6 +1419,7 @@ pub(crate) async fn probe_native_activation(
     preferences_home: Option<PathBuf>,
     reservation_context: Option<openasr_core::ActivationReservationContext>,
 ) -> Result<Option<openasr_core::NativeExecutionReceiptSnapshot>, ApiError> {
+    #[cfg(any(test, feature = "test-support"))]
     if let Some(failpoint) = runtime.model_pack_path.activation_probe_failpoint() {
         return failpoint.map(|()| None).map_err(ApiError::BadRequest);
     }

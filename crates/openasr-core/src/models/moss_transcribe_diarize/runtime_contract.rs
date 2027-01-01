@@ -113,7 +113,7 @@ pub(crate) const MOSS_TD_ADAPTOR_NORM_EPSILON: f32 = 1e-6;
 /// The checkpoint's `text_config.max_position_embeddings` is 131072 -- the
 /// decoder's *RoPE context limit*, NOT a sane KV-cache capacity. But a decode
 /// allocates TWO KV copies per position -- the host f32 copy
-/// (`Qwen3AsrLayerKvCacheState`, eager on first write) and the device-resident
+/// (`LlmLayerKvCacheState`, eager on first write) and the device-resident
 /// copy (`allocate_zeroed_llm_resident_kv_arena`) -- each shaped 28 layers x
 /// 2 (K+V) x 8 kv-heads x 128 head_dim = 448 rows per position, so feeding
 /// 131072 straight through reserves:
@@ -130,7 +130,7 @@ pub(crate) const MOSS_TD_ADAPTOR_NORM_EPSILON: f32 = 1e-6;
 /// per position is not even a pack constant: the runtime may resolve the
 /// `Q8_0` policy (both copies q8_0, 136 B per 128-value row, 119 KiB/position
 /// total) or fall back to `DEFAULT` (discrete GPU, no native GQA, no flash
-/// attention, wrong head_dim, or `OPENASR_QWEN_KV_CACHE_F32=1`), so static
+/// attention or wrong head_dim), so static
 /// reasoning must take the worst-case DEFAULT figure -- `crate::capacity`
 /// pins both policies' numbers.
 ///

@@ -124,7 +124,6 @@ pub(super) fn fingerprint(devices: &[EnumeratedComputeDevice]) -> Result<String>
             ]
             .iter()
             .any(|prefix| name.starts_with(prefix))
-                || name == "OPENASR_SLICE_PIPELINE_WIDTH"
         })
         .collect::<Vec<_>>();
     settings.sort();

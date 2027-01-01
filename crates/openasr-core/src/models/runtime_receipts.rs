@@ -122,7 +122,6 @@ pub enum ReceiptCompletenessReason {
     EventCapacityExceeded,
     OwnerCapacityExceeded,
     ResourceCapacityExceeded,
-    NotificationCapacityExceeded,
     InvalidLifecycle,
 }
 
@@ -134,7 +133,6 @@ impl ReceiptCompletenessReason {
             Self::EventCapacityExceeded => "event-capacity-exceeded",
             Self::OwnerCapacityExceeded => "owner-capacity-exceeded",
             Self::ResourceCapacityExceeded => "resource-capacity-exceeded",
-            Self::NotificationCapacityExceeded => "notification-capacity-exceeded",
             Self::InvalidLifecycle => "invalid-lifecycle",
         }
     }
@@ -201,7 +199,6 @@ pub enum RuntimeOwnerPlacement {
 #[serde(tag = "kind", content = "domain", rename_all = "kebab-case")]
 pub enum RuntimeResourceLedgerBinding {
     Brokered(SafeMemoryDomainProjection),
-    NoBrokerLease,
     Unknown,
 }
 
@@ -560,8 +557,7 @@ impl RuntimeReceiptCollector {
     }
 
     /// Test fixture for proving that unknown memory never compares as zero.
-    /// Production owner shapes must use a brokered descriptor or an explicit
-    /// semantic [`RuntimeResourceLedgerBinding::NoBrokerLease`] marker.
+    /// Production owner shapes must use a brokered descriptor.
     #[cfg(test)]
     pub(crate) fn unpriced_resource_descriptor(
         &self,
@@ -576,29 +572,6 @@ impl RuntimeReceiptCollector {
             peak: RuntimeReceiptMetric::Unknown,
             retained: RuntimeReceiptMetric::Unknown,
             quote_confidence: QuoteConfidence::Unknown,
-            observation_confidence: None,
-            native: None,
-        })
-    }
-
-    /// Semantic lifetime marker for an object whose physical allocations are
-    /// owned and receipted by child broker leases. This descriptor contributes
-    /// no bytes and is never a substitute for pricing a native/system-memory
-    /// owner; live reconciliation simply skips it after validating the typed
-    /// `NoBrokerLease` binding.
-    pub(crate) fn no_broker_resource_descriptor(
-        &self,
-        kind: &str,
-    ) -> Option<RuntimeResourceDescriptor> {
-        Some(RuntimeResourceDescriptor {
-            kind: self.digest(b"resource-kind", kind)?,
-            placement: RuntimeOwnerPlacement::Unknown,
-            domain: None,
-            ledger_binding: RuntimeResourceLedgerBinding::NoBrokerLease,
-            requested: RuntimeReceiptMetric::Known(0),
-            peak: RuntimeReceiptMetric::Known(0),
-            retained: RuntimeReceiptMetric::Known(0),
-            quote_confidence: QuoteConfidence::ExactCommitted,
             observation_confidence: None,
             native: None,
         })
@@ -639,8 +612,7 @@ impl RuntimeReceiptCollector {
 
     fn mark_incomplete(state: &mut RuntimeReceiptState, reason: ReceiptCompletenessReason) {
         match reason {
-            ReceiptCompletenessReason::EventCapacityExceeded
-            | ReceiptCompletenessReason::NotificationCapacityExceeded => {
+            ReceiptCompletenessReason::EventCapacityExceeded => {
                 state.event_history_complete = false;
                 if state.event_history_reason.is_none() {
                     state.event_history_reason = Some(reason);
@@ -795,18 +767,6 @@ impl RuntimeReceiptCollector {
             },
         );
         true
-    }
-
-    pub(crate) fn record_notification_coalesced(&self) {
-        let mut state = self.lock_state();
-        if !self.state_is_available(&state) {
-            return;
-        }
-        state.dropped_notifications = state.dropped_notifications.saturating_add(1);
-        Self::mark_incomplete(
-            &mut state,
-            ReceiptCompletenessReason::NotificationCapacityExceeded,
-        );
     }
 
     pub(crate) fn acquire_resource(
@@ -1117,18 +1077,12 @@ impl RuntimeReceiptCollector {
                     {
                         domain
                     }
-                    RuntimeResourceLedgerBinding::NoBrokerLease
-                        if resource.descriptor.domain.is_none() =>
-                    {
-                        continue;
-                    }
                     RuntimeResourceLedgerBinding::Unknown => {
                         return LeaseReceiptShadow::Incomparable {
                             reason: LeaseReceiptShadowIncomparable::UnpricedLiveResource,
                         };
                     }
-                    RuntimeResourceLedgerBinding::Brokered(_)
-                    | RuntimeResourceLedgerBinding::NoBrokerLease => {
+                    RuntimeResourceLedgerBinding::Brokered(_) => {
                         return LeaseReceiptShadow::Incomparable {
                             reason: LeaseReceiptShadowIncomparable::InvalidLiveLifecycle,
                         };
@@ -1520,7 +1474,15 @@ mod tests {
             .acquire_resource(
                 owner.owner_id().unwrap(),
                 runtime
-                    .no_broker_resource_descriptor("request-attempt-marker")
+                    .resource_descriptor(
+                        "request-attempt-marker",
+                        &MemoryDomainKey::SystemMemory,
+                        0,
+                        0,
+                        0,
+                        QuoteConfidence::ExactCommitted,
+                        None,
+                    )
                     .unwrap(),
             )
             .unwrap();
@@ -1745,7 +1707,6 @@ mod tests {
         );
 
         first.record_reuse(None);
-        collector.record_notification_coalesced();
         drop(first);
         assert_eq!(collector.snapshot().events, before.events);
     }
@@ -1992,31 +1953,6 @@ mod tests {
             LeaseReceiptShadow::Incomparable {
                 reason: LeaseReceiptShadowIncomparable::UnpricedLiveResource,
             }
-        );
-        drop(resource);
-        drop(owner);
-    }
-
-    #[test]
-    fn semantic_child_marker_does_not_duplicate_its_broker_owned_children() {
-        let collector = collector(8);
-        let owner = owner(&collector);
-        let resource = collector
-            .acquire_resource(
-                owner.owner_id().unwrap(),
-                collector
-                    .no_broker_resource_descriptor("serve-batch.runtime-width=4")
-                    .unwrap(),
-            )
-            .expect("semantic marker receipt");
-        let broker =
-            DeviceMemoryBrokerSet::new(crate::device::execution_memory::DeviceMemoryPolicy {
-                maximum_owned_basis_points: 10_000,
-                minimum_headroom_bytes: 0,
-            });
-        assert_eq!(
-            collector.reconcile_live_leases(&broker),
-            LeaseReceiptShadow::Matched
         );
         drop(resource);
         drop(owner);

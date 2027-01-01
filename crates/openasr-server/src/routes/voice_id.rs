@@ -1,6 +1,6 @@
 //! Operator-only Voice ID v2 routes (`/v1/voice-id/*`).
 
-use std::io::Write;
+use tokio::io::AsyncWriteExt;
 
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use serde::{Deserialize, Deserializer, Serialize};
@@ -96,35 +96,41 @@ pub(crate) struct RevokeConsentRequest {
 pub(crate) async fn list_persons(
     Extension(distribution): Extension<DistributionContext>,
 ) -> Result<(HeaderMap, Json<PersonListResponse>), ApiError> {
-    let store = open_voice_id_store(&distribution)?;
-    let active = active_space(&distribution)?;
-    let data = store
-        .list_persons(active.as_ref())
-        .map_err(voice_id_store_error)?;
-    let revision = global_revision_etag(&store);
-    let mut headers = HeaderMap::new();
-    if let Ok(value) = HeaderValue::from_str(&revision) {
-        headers.insert(header::ETAG, value);
-    }
-    Ok((headers, Json(PersonListResponse { data, revision })))
+    blocking_request(move || {
+        let store = open_voice_id_store(&distribution)?;
+        let active = active_space(&distribution)?;
+        let data = store
+            .list_persons(active.as_ref())
+            .map_err(voice_id_store_error)?;
+        let revision = global_revision_etag(&store);
+        let mut headers = HeaderMap::new();
+        if let Ok(value) = HeaderValue::from_str(&revision) {
+            headers.insert(header::ETAG, value);
+        }
+        Ok((headers, Json(PersonListResponse { data, revision })))
+    })
+    .await
 }
 
 pub(crate) async fn get_person(
     Extension(distribution): Extension<DistributionContext>,
     AxumPath(person_id): AxumPath<String>,
 ) -> Result<(HeaderMap, Json<openasr_core::diarize::voice_id::PersonView>), ApiError> {
-    let store = open_voice_id_store(&distribution)?;
-    let id = openasr_core::diarize::voice_id::PersonId::parse(&person_id)
-        .map_err(|e| ApiError::BadRequest(e.to_string()))?;
-    let person = store
-        .get_person(&id, active_space(&distribution)?.as_ref())
-        .map_err(voice_id_store_error)?;
-    let mut headers = HeaderMap::new();
-    let etag = format!("\"{}\"", person.revision);
-    if let Ok(value) = HeaderValue::from_str(&etag) {
-        headers.insert(header::ETAG, value);
-    }
-    Ok((headers, Json(person)))
+    blocking_request(move || {
+        let store = open_voice_id_store(&distribution)?;
+        let id = openasr_core::diarize::voice_id::PersonId::parse(&person_id)
+            .map_err(|e| ApiError::BadRequest(e.to_string()))?;
+        let person = store
+            .get_person(&id, active_space(&distribution)?.as_ref())
+            .map_err(voice_id_store_error)?;
+        let mut headers = HeaderMap::new();
+        let etag = format!("\"{}\"", person.revision);
+        if let Ok(value) = HeaderValue::from_str(&etag) {
+            headers.insert(header::ETAG, value);
+        }
+        Ok((headers, Json(person)))
+    })
+    .await
 }
 
 pub(crate) async fn enroll_person(
@@ -140,14 +146,28 @@ pub(crate) async fn enroll_person(
     ApiError,
 > {
     let parsed = parse_enroll_multipart(multipart).await?;
-    let idempotency = idempotency_request(&headers, enroll_request_hash(&parsed))?;
-    let store = open_voice_id_store(&distribution)?;
-    let speaker_runtime = active_speaker_runtime(&distribution)?;
-    let embedder = speaker_runtime.embedder();
-    let identity = speaker_runtime.identity();
-    let person = match idempotency {
-        Some(idempotency) => {
-            openasr_core::diarize::voice_id::enroll_person_from_clips_idempotent(
+    blocking_request(move || {
+        let idempotency = idempotency_request(&headers, enroll_request_hash(&parsed))?;
+        let store = open_voice_id_store(&distribution)?;
+        let speaker_runtime = active_speaker_runtime(&distribution)?;
+        let embedder = speaker_runtime.embedder();
+        let identity = speaker_runtime.identity();
+        let person = match idempotency {
+            Some(idempotency) => {
+                openasr_core::diarize::voice_id::enroll_person_from_clips_idempotent(
+                    &store,
+                    parsed.display_name,
+                    parsed.consent,
+                    parsed.clips,
+                    embedder,
+                    identity,
+                    parsed.color_preference,
+                    idempotency,
+                )
+                .map_err(voice_id_service_error)?
+                .person
+            }
+            None => openasr_core::diarize::voice_id::enroll_person_from_clips(
                 &store,
                 parsed.display_name,
                 parsed.consent,
@@ -155,28 +175,17 @@ pub(crate) async fn enroll_person(
                 embedder,
                 identity,
                 parsed.color_preference,
-                idempotency,
             )
-            .map_err(voice_id_service_error)?
-            .person
+            .map_err(voice_id_service_error)?,
+        };
+        let mut headers = HeaderMap::new();
+        let etag = format!("\"{}\"", person.revision);
+        if let Ok(value) = HeaderValue::from_str(&etag) {
+            headers.insert(header::ETAG, value);
         }
-        None => openasr_core::diarize::voice_id::enroll_person_from_clips(
-            &store,
-            parsed.display_name,
-            parsed.consent,
-            parsed.clips,
-            embedder,
-            identity,
-            parsed.color_preference,
-        )
-        .map_err(voice_id_service_error)?,
-    };
-    let mut headers = HeaderMap::new();
-    let etag = format!("\"{}\"", person.revision);
-    if let Ok(value) = HeaderValue::from_str(&etag) {
-        headers.insert(header::ETAG, value);
-    }
-    Ok((StatusCode::CREATED, headers, Json(person)))
+        Ok((StatusCode::CREATED, headers, Json(person)))
+    })
+    .await
 }
 
 pub(crate) async fn enroll_person_from_source_audio(
@@ -193,14 +202,28 @@ pub(crate) async fn enroll_person_from_source_audio(
     ApiError,
 > {
     let parsed = parse_source_enroll_multipart(&runtime, multipart).await?;
-    let idempotency = idempotency_request(&headers, source_enroll_request_hash(&parsed))?;
-    let store = open_voice_id_store(&distribution)?;
-    let speaker_runtime = active_speaker_runtime(&distribution)?;
-    let embedder = speaker_runtime.embedder();
-    let identity = speaker_runtime.identity();
-    let person = match idempotency {
-        Some(idempotency) => {
-            openasr_core::diarize::voice_id::enroll_person_from_clips_idempotent(
+    blocking_request(move || {
+        let idempotency = idempotency_request(&headers, source_enroll_request_hash(&parsed))?;
+        let store = open_voice_id_store(&distribution)?;
+        let speaker_runtime = active_speaker_runtime(&distribution)?;
+        let embedder = speaker_runtime.embedder();
+        let identity = speaker_runtime.identity();
+        let person = match idempotency {
+            Some(idempotency) => {
+                openasr_core::diarize::voice_id::enroll_person_from_clips_idempotent(
+                    &store,
+                    parsed.display_name,
+                    parsed.consent,
+                    vec![parsed.clip],
+                    embedder,
+                    identity,
+                    parsed.color_preference,
+                    idempotency,
+                )
+                .map_err(voice_id_service_error)?
+                .person
+            }
+            None => openasr_core::diarize::voice_id::enroll_person_from_clips(
                 &store,
                 parsed.display_name,
                 parsed.consent,
@@ -208,28 +231,17 @@ pub(crate) async fn enroll_person_from_source_audio(
                 embedder,
                 identity,
                 parsed.color_preference,
-                idempotency,
             )
-            .map_err(voice_id_service_error)?
-            .person
-        }
-        None => openasr_core::diarize::voice_id::enroll_person_from_clips(
-            &store,
-            parsed.display_name,
-            parsed.consent,
-            vec![parsed.clip],
-            embedder,
-            identity,
-            parsed.color_preference,
-        )
-        .map_err(voice_id_service_error)?,
-    };
-    let mut out_headers = HeaderMap::new();
-    out_headers.insert(
-        header::ETAG,
-        HeaderValue::from_str(&format!("\"{}\"", person.revision)).unwrap(),
-    );
-    Ok((StatusCode::CREATED, out_headers, Json(person)))
+            .map_err(voice_id_service_error)?,
+        };
+        let mut out_headers = HeaderMap::new();
+        out_headers.insert(
+            header::ETAG,
+            HeaderValue::from_str(&format!("\"{}\"", person.revision)).unwrap(),
+        );
+        Ok((StatusCode::CREATED, out_headers, Json(person)))
+    })
+    .await
 }
 
 pub(crate) async fn add_sample_from_source_audio(
@@ -240,18 +252,33 @@ pub(crate) async fn add_sample_from_source_audio(
     multipart: Result<Multipart, MultipartRejection>,
 ) -> Result<(HeaderMap, Json<openasr_core::diarize::voice_id::PersonView>), ApiError> {
     let parsed = parse_source_sample_multipart(&runtime, multipart).await?;
-    let id = openasr_core::diarize::voice_id::PersonId::parse(&person_id)
-        .map_err(|error| ApiError::BadRequest(error.to_string()))?;
-    let expected = parse_if_match(&headers)?;
-    let idempotency =
-        idempotency_request(&headers, source_sample_request_hash(&id, expected, &parsed))?;
-    let speaker_runtime = active_speaker_runtime(&distribution)?;
-    let embedder = speaker_runtime.embedder();
-    let identity = speaker_runtime.identity();
-    let store = open_voice_id_store(&distribution)?;
-    let person = match idempotency {
-        Some(idempotency) => {
-            openasr_core::diarize::voice_id::add_sample_from_pcm_idempotent(
+    blocking_request(move || {
+        let id = openasr_core::diarize::voice_id::PersonId::parse(&person_id)
+            .map_err(|error| ApiError::BadRequest(error.to_string()))?;
+        let expected = parse_if_match(&headers)?;
+        let idempotency =
+            idempotency_request(&headers, source_sample_request_hash(&id, expected, &parsed))?;
+        let speaker_runtime = active_speaker_runtime(&distribution)?;
+        let embedder = speaker_runtime.embedder();
+        let identity = speaker_runtime.identity();
+        let store = open_voice_id_store(&distribution)?;
+        let person = match idempotency {
+            Some(idempotency) => {
+                openasr_core::diarize::voice_id::add_sample_from_pcm_idempotent(
+                    &store,
+                    &id,
+                    expected,
+                    parsed.consent,
+                    &parsed.pcm,
+                    parsed.capture_context,
+                    embedder,
+                    identity,
+                    idempotency,
+                )
+                .map_err(voice_id_service_error)?
+                .person
+            }
+            None => openasr_core::diarize::voice_id::add_sample_from_pcm(
                 &store,
                 &id,
                 expected,
@@ -260,29 +287,17 @@ pub(crate) async fn add_sample_from_source_audio(
                 parsed.capture_context,
                 embedder,
                 identity,
-                idempotency,
             )
-            .map_err(voice_id_service_error)?
-            .person
-        }
-        None => openasr_core::diarize::voice_id::add_sample_from_pcm(
-            &store,
-            &id,
-            expected,
-            parsed.consent,
-            &parsed.pcm,
-            parsed.capture_context,
-            embedder,
-            identity,
-        )
-        .map_err(voice_id_service_error)?,
-    };
-    let mut out_headers = HeaderMap::new();
-    out_headers.insert(
-        header::ETAG,
-        HeaderValue::from_str(&format!("\"{}\"", person.revision)).unwrap(),
-    );
-    Ok((out_headers, Json(person)))
+            .map_err(voice_id_service_error)?,
+        };
+        let mut out_headers = HeaderMap::new();
+        out_headers.insert(
+            header::ETAG,
+            HeaderValue::from_str(&format!("\"{}\"", person.revision)).unwrap(),
+        );
+        Ok((out_headers, Json(person)))
+    })
+    .await
 }
 
 pub(crate) async fn patch_person(
@@ -291,38 +306,41 @@ pub(crate) async fn patch_person(
     AxumPath(person_id): AxumPath<String>,
     Json(request): Json<PatchPersonRequest>,
 ) -> Result<(HeaderMap, Json<openasr_core::diarize::voice_id::PersonView>), ApiError> {
-    let store = open_voice_id_store(&distribution)?;
-    let id = openasr_core::diarize::voice_id::PersonId::parse(&person_id)
-        .map_err(|e| ApiError::BadRequest(e.to_string()))?;
-    let expected = parse_if_match(&headers)?;
-    let display_name = match request.display_name {
-        PatchField::Missing => None,
-        PatchField::Null => {
-            return Err(ApiError::BadRequest("display_name must be a string".into()));
+    blocking_request(move || {
+        let store = open_voice_id_store(&distribution)?;
+        let id = openasr_core::diarize::voice_id::PersonId::parse(&person_id)
+            .map_err(|e| ApiError::BadRequest(e.to_string()))?;
+        let expected = parse_if_match(&headers)?;
+        let display_name = match request.display_name {
+            PatchField::Missing => None,
+            PatchField::Null => {
+                return Err(ApiError::BadRequest("display_name must be a string".into()));
+            }
+            PatchField::Value(display_name) => Some(display_name),
+        };
+        let color_preference = match request.color_preference {
+            PatchField::Missing => None,
+            PatchField::Null => Some(None),
+            PatchField::Value(color_preference) => Some(Some(color_preference)),
+        };
+        let person = store
+            .update_person_metadata(
+                &id,
+                expected,
+                openasr_core::diarize::voice_id::PersonMetadataUpdate {
+                    display_name,
+                    color_preference,
+                },
+            )
+            .map_err(voice_id_store_error)?;
+        let mut out_headers = HeaderMap::new();
+        let etag = format!("\"{}\"", person.revision);
+        if let Ok(value) = HeaderValue::from_str(&etag) {
+            out_headers.insert(header::ETAG, value);
         }
-        PatchField::Value(display_name) => Some(display_name),
-    };
-    let color_preference = match request.color_preference {
-        PatchField::Missing => None,
-        PatchField::Null => Some(None),
-        PatchField::Value(color_preference) => Some(Some(color_preference)),
-    };
-    let person = store
-        .update_person_metadata(
-            &id,
-            expected,
-            openasr_core::diarize::voice_id::PersonMetadataUpdate {
-                display_name,
-                color_preference,
-            },
-        )
-        .map_err(voice_id_store_error)?;
-    let mut out_headers = HeaderMap::new();
-    let etag = format!("\"{}\"", person.revision);
-    if let Ok(value) = HeaderValue::from_str(&etag) {
-        out_headers.insert(header::ETAG, value);
-    }
-    Ok((out_headers, Json(person)))
+        Ok((out_headers, Json(person)))
+    })
+    .await
 }
 
 pub(crate) async fn delete_person(
@@ -330,17 +348,20 @@ pub(crate) async fn delete_person(
     headers: HeaderMap,
     AxumPath(person_id): AxumPath<String>,
 ) -> Result<Json<DeleteResponse>, ApiError> {
-    let store = open_voice_id_store(&distribution)?;
-    let id = openasr_core::diarize::voice_id::PersonId::parse(&person_id)
-        .map_err(|e| ApiError::BadRequest(e.to_string()))?;
-    let expected = parse_if_match(&headers)?;
-    store
-        .delete_person(&id, expected, "api_delete")
-        .map_err(voice_id_store_error)?;
-    Ok(Json(DeleteResponse {
-        id: person_id,
-        deleted: true,
-    }))
+    blocking_request(move || {
+        let store = open_voice_id_store(&distribution)?;
+        let id = openasr_core::diarize::voice_id::PersonId::parse(&person_id)
+            .map_err(|e| ApiError::BadRequest(e.to_string()))?;
+        let expected = parse_if_match(&headers)?;
+        store
+            .delete_person(&id, expected, "api_delete")
+            .map_err(voice_id_store_error)?;
+        Ok(Json(DeleteResponse {
+            id: person_id,
+            deleted: true,
+        }))
+    })
+    .await
 }
 
 pub(crate) async fn add_sample(
@@ -350,18 +371,33 @@ pub(crate) async fn add_sample(
     multipart: Result<Multipart, MultipartRejection>,
 ) -> Result<(HeaderMap, Json<openasr_core::diarize::voice_id::PersonView>), ApiError> {
     let parsed = parse_sample_multipart(multipart).await?;
-    let store = open_voice_id_store(&distribution)?;
-    let id = openasr_core::diarize::voice_id::PersonId::parse(&person_id)
-        .map_err(|e| ApiError::BadRequest(e.to_string()))?;
-    let expected = parse_if_match(&headers)?;
-    let idempotency =
-        idempotency_request(&headers, add_sample_request_hash(&id, expected, &parsed))?;
-    let speaker_runtime = active_speaker_runtime(&distribution)?;
-    let embedder = speaker_runtime.embedder();
-    let identity = speaker_runtime.identity();
-    let person = match idempotency {
-        Some(idempotency) => {
-            openasr_core::diarize::voice_id::add_sample_from_pcm_idempotent(
+    blocking_request(move || {
+        let store = open_voice_id_store(&distribution)?;
+        let id = openasr_core::diarize::voice_id::PersonId::parse(&person_id)
+            .map_err(|e| ApiError::BadRequest(e.to_string()))?;
+        let expected = parse_if_match(&headers)?;
+        let idempotency =
+            idempotency_request(&headers, add_sample_request_hash(&id, expected, &parsed))?;
+        let speaker_runtime = active_speaker_runtime(&distribution)?;
+        let embedder = speaker_runtime.embedder();
+        let identity = speaker_runtime.identity();
+        let person = match idempotency {
+            Some(idempotency) => {
+                openasr_core::diarize::voice_id::add_sample_from_pcm_idempotent(
+                    &store,
+                    &id,
+                    expected,
+                    parsed.consent,
+                    &parsed.pcm,
+                    parsed.capture_context,
+                    embedder,
+                    identity,
+                    idempotency,
+                )
+                .map_err(voice_id_service_error)?
+                .person
+            }
+            None => openasr_core::diarize::voice_id::add_sample_from_pcm(
                 &store,
                 &id,
                 expected,
@@ -370,29 +406,17 @@ pub(crate) async fn add_sample(
                 parsed.capture_context,
                 embedder,
                 identity,
-                idempotency,
             )
-            .map_err(voice_id_service_error)?
-            .person
+            .map_err(voice_id_service_error)?,
+        };
+        let mut out_headers = HeaderMap::new();
+        let etag = format!("\"{}\"", person.revision);
+        if let Ok(value) = HeaderValue::from_str(&etag) {
+            out_headers.insert(header::ETAG, value);
         }
-        None => openasr_core::diarize::voice_id::add_sample_from_pcm(
-            &store,
-            &id,
-            expected,
-            parsed.consent,
-            &parsed.pcm,
-            parsed.capture_context,
-            embedder,
-            identity,
-        )
-        .map_err(voice_id_service_error)?,
-    };
-    let mut out_headers = HeaderMap::new();
-    let etag = format!("\"{}\"", person.revision);
-    if let Ok(value) = HeaderValue::from_str(&etag) {
-        out_headers.insert(header::ETAG, value);
-    }
-    Ok((out_headers, Json(person)))
+        Ok((out_headers, Json(person)))
+    })
+    .await
 }
 
 pub(crate) async fn delete_sample(
@@ -400,19 +424,22 @@ pub(crate) async fn delete_sample(
     headers: HeaderMap,
     AxumPath(sample_id): AxumPath<String>,
 ) -> Result<(HeaderMap, Json<openasr_core::diarize::voice_id::PersonView>), ApiError> {
-    let store = open_voice_id_store(&distribution)?;
-    let id = openasr_core::diarize::voice_id::SampleId::parse(&sample_id)
-        .map_err(|e| ApiError::BadRequest(e.to_string()))?;
-    let expected = parse_if_match(&headers)?;
-    let person = store
-        .delete_sample(&id, expected)
-        .map_err(voice_id_store_error)?;
-    let mut out_headers = HeaderMap::new();
-    let etag = format!("\"{}\"", person.revision);
-    if let Ok(value) = HeaderValue::from_str(&etag) {
-        out_headers.insert(header::ETAG, value);
-    }
-    Ok((out_headers, Json(person)))
+    blocking_request(move || {
+        let store = open_voice_id_store(&distribution)?;
+        let id = openasr_core::diarize::voice_id::SampleId::parse(&sample_id)
+            .map_err(|e| ApiError::BadRequest(e.to_string()))?;
+        let expected = parse_if_match(&headers)?;
+        let person = store
+            .delete_sample(&id, expected)
+            .map_err(voice_id_store_error)?;
+        let mut out_headers = HeaderMap::new();
+        let etag = format!("\"{}\"", person.revision);
+        if let Ok(value) = HeaderValue::from_str(&etag) {
+            out_headers.insert(header::ETAG, value);
+        }
+        Ok((out_headers, Json(person)))
+    })
+    .await
 }
 
 pub(crate) async fn patch_sample(
@@ -421,25 +448,28 @@ pub(crate) async fn patch_sample(
     AxumPath(sample_id): AxumPath<String>,
     Json(request): Json<PatchSampleRequest>,
 ) -> Result<(HeaderMap, Json<openasr_core::diarize::voice_id::PersonView>), ApiError> {
-    let store = open_voice_id_store(&distribution)?;
-    let id = openasr_core::diarize::voice_id::SampleId::parse(&sample_id)
-        .map_err(|e| ApiError::BadRequest(e.to_string()))?;
-    let expected = parse_if_match(&headers)?;
-    let sample_label = match request.sample_label {
-        PatchField::Value(sample_label) => sample_label,
-        PatchField::Missing | PatchField::Null => {
-            return Err(ApiError::BadRequest("PATCH requires sample_label".into()));
+    blocking_request(move || {
+        let store = open_voice_id_store(&distribution)?;
+        let id = openasr_core::diarize::voice_id::SampleId::parse(&sample_id)
+            .map_err(|e| ApiError::BadRequest(e.to_string()))?;
+        let expected = parse_if_match(&headers)?;
+        let sample_label = match request.sample_label {
+            PatchField::Value(sample_label) => sample_label,
+            PatchField::Missing | PatchField::Null => {
+                return Err(ApiError::BadRequest("PATCH requires sample_label".into()));
+            }
+        };
+        let person = store
+            .rename_sample(&id, sample_label, expected)
+            .map_err(voice_id_store_error)?;
+        let mut out_headers = HeaderMap::new();
+        let etag = format!("\"{}\"", person.revision);
+        if let Ok(value) = HeaderValue::from_str(&etag) {
+            out_headers.insert(header::ETAG, value);
         }
-    };
-    let person = store
-        .rename_sample(&id, sample_label, expected)
-        .map_err(voice_id_store_error)?;
-    let mut out_headers = HeaderMap::new();
-    let etag = format!("\"{}\"", person.revision);
-    if let Ok(value) = HeaderValue::from_str(&etag) {
-        out_headers.insert(header::ETAG, value);
-    }
-    Ok((out_headers, Json(person)))
+        Ok((out_headers, Json(person)))
+    })
+    .await
 }
 
 pub(crate) async fn revoke_consent(
@@ -448,30 +478,36 @@ pub(crate) async fn revoke_consent(
     AxumPath(person_id): AxumPath<String>,
     Json(request): Json<RevokeConsentRequest>,
 ) -> Result<Json<DeleteResponse>, ApiError> {
-    let store = open_voice_id_store(&distribution)?;
-    let id = openasr_core::diarize::voice_id::PersonId::parse(&person_id)
-        .map_err(|e| ApiError::BadRequest(e.to_string()))?;
-    let expected = parse_if_match(&headers)?;
-    let reason = request
-        .reason
-        .unwrap_or_else(|| "consent_revoked".to_string());
-    store
-        .revoke_consent(&id, expected, &reason)
-        .map_err(voice_id_store_error)?;
-    Ok(Json(DeleteResponse {
-        id: person_id,
-        deleted: true,
-    }))
+    blocking_request(move || {
+        let store = open_voice_id_store(&distribution)?;
+        let id = openasr_core::diarize::voice_id::PersonId::parse(&person_id)
+            .map_err(|e| ApiError::BadRequest(e.to_string()))?;
+        let expected = parse_if_match(&headers)?;
+        let reason = request
+            .reason
+            .unwrap_or_else(|| "consent_revoked".to_string());
+        store
+            .revoke_consent(&id, expected, &reason)
+            .map_err(voice_id_store_error)?;
+        Ok(Json(DeleteResponse {
+            id: person_id,
+            deleted: true,
+        }))
+    })
+    .await
 }
 
 pub(crate) async fn export_metadata(
     Extension(distribution): Extension<DistributionContext>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let store = open_voice_id_store(&distribution)?;
-    let json = store.export_metadata_json().map_err(voice_id_store_error)?;
-    let value: serde_json::Value =
-        serde_json::from_str(&json).map_err(|e| ApiError::JobStore(e.to_string()))?;
-    Ok(Json(value))
+    blocking_request(move || {
+        let store = open_voice_id_store(&distribution)?;
+        let json = store.export_metadata_json().map_err(voice_id_store_error)?;
+        let value: serde_json::Value =
+            serde_json::from_str(&json).map_err(|e| ApiError::JobStore(e.to_string()))?;
+        Ok(Json(value))
+    })
+    .await
 }
 
 struct ParsedEnroll {
@@ -749,11 +785,8 @@ async fn stream_voice_id_source(mut field: Field<'_>) -> Result<UploadedVoiceIdS
         .file_name()
         .and_then(safe_extension_suffix)
         .unwrap_or_default();
-    let mut file = tempfile::Builder::new()
-        .prefix("openasr-voice-id-source-")
-        .suffix(&suffix)
-        .tempfile()
-        .map_err(ApiError::TempFile)?;
+    let (mut file, path) =
+        super::transcription::create_upload_file("openasr-voice-id-source-", suffix).await?;
     let mut digest = Sha256::new();
     let mut bytes = 0u64;
     while let Some(chunk) = field.chunk().await.map_err(ApiError::Multipart)? {
@@ -765,11 +798,11 @@ async fn stream_voice_id_source(mut field: Field<'_>) -> Result<UploadedVoiceIdS
             )));
         }
         digest.update(&chunk);
-        file.write_all(&chunk).map_err(ApiError::TempFile)?;
+        file.write_all(&chunk).await.map_err(ApiError::TempFile)?;
     }
-    file.flush().map_err(ApiError::TempFile)?;
+    file.flush().await.map_err(ApiError::TempFile)?;
     Ok(UploadedVoiceIdSource {
-        path: file.into_temp_path(),
+        path,
         fingerprint: UploadedWavFingerprint {
             sha256: hex_digest(digest.finalize()),
             bytes,
@@ -844,36 +877,39 @@ async fn parse_enroll_multipart(
     }
     let sample_labels = resolve_initial_sample_labels(sample_labels, wavs.len())?;
 
-    // Prepare all clips first; any failure leaves zero DB writes.
-    let mut clips = Vec::with_capacity(wavs.len());
-    let mut wav_fingerprints = Vec::with_capacity(wavs.len());
-    for (idx, wav) in wavs.iter().enumerate() {
-        let pcm = load_enrollment_wav(wav.path.as_ref())?;
-        wav_fingerprints.push(wav.fingerprint.clone());
-        clips.push(openasr_core::diarize::voice_id::EnrollmentClip {
-            samples: pcm,
-            capture_context: openasr_core::diarize::voice_id::CaptureContext {
-                device_class: device_class.clone(),
-                input_route: input_route.clone(),
-                environment_hint: environment_hint.clone(),
-                sample_label: Some(sample_labels[idx].clone()),
-            },
-        });
-    }
+    blocking_request(move || {
+        // Prepare all clips first; any failure leaves zero DB writes.
+        let mut clips = Vec::with_capacity(wavs.len());
+        let mut wav_fingerprints = Vec::with_capacity(wavs.len());
+        for (idx, wav) in wavs.iter().enumerate() {
+            let pcm = load_enrollment_wav(wav.path.as_ref())?;
+            wav_fingerprints.push(wav.fingerprint.clone());
+            clips.push(openasr_core::diarize::voice_id::EnrollmentClip {
+                samples: pcm,
+                capture_context: openasr_core::diarize::voice_id::CaptureContext {
+                    device_class: device_class.clone(),
+                    input_route: input_route.clone(),
+                    environment_hint: environment_hint.clone(),
+                    sample_label: Some(sample_labels[idx].clone()),
+                },
+            });
+        }
 
-    let consent = openasr_core::diarize::voice_id::ConsentRecord {
-        // Server-side clock; do not trust client timestamps for consent.
-        granted_at: openasr_core::diarize::voice_id::timestamp_now(),
-        notice_version,
-        capture_method,
-    };
-    Ok(ParsedEnroll {
-        display_name,
-        consent,
-        color_preference,
-        clips,
-        wav_fingerprints,
+        let consent = openasr_core::diarize::voice_id::ConsentRecord {
+            // Server-side clock; do not trust client timestamps for consent.
+            granted_at: openasr_core::diarize::voice_id::timestamp_now(),
+            notice_version,
+            capture_method,
+        };
+        Ok(ParsedEnroll {
+            display_name,
+            consent,
+            color_preference,
+            clips,
+            wav_fingerprints,
+        })
     })
+    .await
 }
 
 fn resolve_initial_sample_labels(
@@ -943,22 +979,25 @@ async fn parse_sample_multipart(
             "Missing required form field: wav".into(),
         ));
     };
-    let pcm = load_enrollment_wav(wav.path.as_ref())?;
-    Ok(ParsedSample {
-        consent: openasr_core::diarize::voice_id::ConsentRecord {
-            granted_at: openasr_core::diarize::voice_id::timestamp_now(),
-            notice_version,
-            capture_method,
-        },
-        capture_context: openasr_core::diarize::voice_id::CaptureContext {
-            device_class,
-            input_route,
-            environment_hint,
-            sample_label,
-        },
-        pcm,
-        wav_fingerprint: wav.fingerprint,
+    blocking_request(move || {
+        let pcm = load_enrollment_wav(wav.path.as_ref())?;
+        Ok(ParsedSample {
+            consent: openasr_core::diarize::voice_id::ConsentRecord {
+                granted_at: openasr_core::diarize::voice_id::timestamp_now(),
+                notice_version,
+                capture_method,
+            },
+            capture_context: openasr_core::diarize::voice_id::CaptureContext {
+                device_class,
+                input_route,
+                environment_hint,
+                sample_label,
+            },
+            pcm,
+            wav_fingerprint: wav.fingerprint,
+        })
     })
+    .await
 }
 
 #[cfg(fuzzing)]
@@ -1025,11 +1064,8 @@ fn fuzz_runtime() -> Option<&'static tokio::runtime::Runtime> {
 }
 
 async fn stream_voice_id_wav(mut field: Field<'_>) -> Result<UploadedVoiceIdWav, ApiError> {
-    let mut file = tempfile::Builder::new()
-        .prefix("openasr-voice-id-")
-        .suffix(".wav")
-        .tempfile()
-        .map_err(ApiError::TempFile)?;
+    let (mut file, path) =
+        super::transcription::create_upload_file("openasr-voice-id-", ".wav".to_owned()).await?;
     let mut digest = Sha256::new();
     let mut bytes = 0u64;
     while let Some(chunk) = field.chunk().await.map_err(ApiError::Multipart)? {
@@ -1041,11 +1077,11 @@ async fn stream_voice_id_wav(mut field: Field<'_>) -> Result<UploadedVoiceIdWav,
             )));
         }
         digest.update(&chunk);
-        file.write_all(&chunk).map_err(ApiError::TempFile)?;
+        file.write_all(&chunk).await.map_err(ApiError::TempFile)?;
     }
-    file.flush().map_err(ApiError::TempFile)?;
+    file.flush().await.map_err(ApiError::TempFile)?;
     Ok(UploadedVoiceIdWav {
-        path: file.into_temp_path(),
+        path,
         fingerprint: UploadedWavFingerprint {
             sha256: hex_digest(digest.finalize()),
             bytes,

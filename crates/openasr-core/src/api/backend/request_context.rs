@@ -37,15 +37,9 @@ pub enum RequestSource {
     /// finalized utterance. Covers both the desktop's dictation and
     /// live-captions features -- see the type-level doc above.
     ServerRealtime,
-    /// `openasr bench-suite` (CLI, `crates/openasr-cli/src/bench_suite_cli.rs`),
-    /// the committed performance regression gate that replays `perf/suite.toml`
-    /// through the real native backend. Distinct from `CliTranscribe` even
-    /// though `transcribe --benchmark` also measures timing: that flag is a
-    /// mode of the interactive `transcribe` command (see
-    /// `crates/openasr-cli/src/native_segment_cli.rs::run_benchmark`, which
-    /// logs `CliTranscribe`), while `bench-suite` is a separate, CI/perf-only
-    /// subcommand a human never runs to get a transcript.
-    CliBenchSuite,
+    /// Isolated `openasr bench-entry` invocation by diagnostic and publishing tools.
+    /// Distinct from `transcribe --benchmark`, which remains a transcription request.
+    CliBenchEntry,
     /// `openasr_transcribe_pcm` (the `openasr-ffi` C ABI, embedded in a host
     /// app such as the iOS app via the xcframework -- see
     /// `crates/openasr-ffi/src/lib.rs`). The C ABI carries no field
@@ -71,7 +65,7 @@ impl RequestSource {
             Self::ServerTranscribe => "server_transcribe",
             Self::ServerTranslate => "server_translate",
             Self::ServerRealtime => "server_realtime",
-            Self::CliBenchSuite => "cli_bench_suite",
+            Self::CliBenchEntry => "cli_bench_entry",
             Self::Ffi => "ffi",
             Self::Unspecified => "unspecified",
         }
@@ -127,7 +121,7 @@ pub fn format_request_context_line(
 }
 
 /// Logs [`format_request_context_line`]'s output as an unconditional (not
-/// `OPENASR_TIMING`-gated) `daemon.log` line -- request-context is baseline
+/// `OPENASR_DIAGNOSTICS=timing`-gated) `daemon.log` line -- request-context is baseline
 /// observability, not opt-in profiling, matching `stage=ggml_backend` and
 /// `stage=host_system`'s always-on posture.
 #[allow(clippy::too_many_arguments)]
@@ -178,7 +172,7 @@ pub enum FailureCategory {
     UnsupportedCapability,
     /// The request was canceled by the caller at a slice boundary.
     Canceled,
-    /// A transient, retryable condition (e.g. serve-batch decode busy).
+    /// A transient, retryable condition.
     Transient,
     /// Any other fail-closed decode/dispatch error not covered above.
     Decode,
@@ -385,7 +379,7 @@ mod tests {
             RequestSource::ServerTranscribe,
             RequestSource::ServerTranslate,
             RequestSource::ServerRealtime,
-            RequestSource::CliBenchSuite,
+            RequestSource::CliBenchEntry,
             RequestSource::Ffi,
             RequestSource::Unspecified,
         ];
@@ -405,7 +399,7 @@ mod tests {
             RequestSource::CliTranscribe,
             RequestSource::ServerTranscribe,
             RequestSource::ServerTranslate,
-            RequestSource::CliBenchSuite,
+            RequestSource::CliBenchEntry,
             RequestSource::Ffi,
             RequestSource::Unspecified,
         ] {
@@ -414,19 +408,14 @@ mod tests {
     }
 
     #[test]
-    fn cli_bench_suite_source_label_is_distinct_from_cli_transcribe() {
-        // Regression guard for the two CLI timing paths' distinction: `openasr
-        // bench-suite` (the CI/perf regression gate) must never collapse to
-        // the same label as `transcribe --benchmark`, or a `daemon.log`
-        // reader could not tell a human-triggered benchmark run from the
-        // committed perf gate replaying `perf/suite.toml`.
+    fn cli_bench_entry_source_label_is_distinct_from_cli_transcribe() {
         assert_ne!(
-            RequestSource::CliBenchSuite.as_log_label(),
+            RequestSource::CliBenchEntry.as_log_label(),
             RequestSource::CliTranscribe.as_log_label()
         );
         assert_eq!(
-            RequestSource::CliBenchSuite.as_log_label(),
-            "cli_bench_suite"
+            RequestSource::CliBenchEntry.as_log_label(),
+            "cli_bench_entry"
         );
     }
 

@@ -1,19 +1,7 @@
-//! Load a sensevoice `.oasr` pack into host weights.
-//!
-//! Mirrors `parakeet_ctc::encoder_weights`: every tensor is read generically
-//! (dims from the GGUF index, values dequantized to f32); the 2-D linear
-//! projections (`attn.qkv/out`, `ffn.up/down`, `ctc.head.weight`) are bound
-//! zero-copy from the mmap'd pack by the encoder graph, so their f32 host
-//! payloads are dropped after shape validation (keep-quantized: the graph's
-//! `mul_mat` consumes the native q8_0/q4_k blocks straight from the pack).
-//! Norms, biases, and the FSMN depthwise kernels stay host-resident (arena
-//! uploads); the CMVN vectors and the 16x560 prompt-embedding table are
-//! consumed host-side by the frontend/prompt splice, never by the graph.
-
-#![allow(dead_code)]
+//! SenseVoice tensor loading and encoder weight binding.
 
 use crate::ggml_runtime::{GgufTensorDataReadError, GgufTensorDataReader, GgufTensorIndex};
-use crate::models::runtime_memory::{ConstructionMemoryPlan, element_bytes, tensor_f32_bytes};
+use crate::models::runtime_memory::{ConstructionMemoryPlan, element_bytes};
 use crate::models::system_memory_owner::SystemMemoryOwnerError;
 
 use super::runtime_contract::SenseVoiceExecutionMetadata;
@@ -67,9 +55,6 @@ pub(crate) struct SenseVoiceEncoderWeights {
     pub ctc_head_bias: NamedTensor,
     /// 16x560 prompt-embedding table (host f32, spliced by the frontend).
     pub prompt_embed: NamedTensor,
-    /// `am.mvn` CMVN vectors (host f32, applied by the frontend).
-    pub cmvn_neg_mean: NamedTensor,
-    pub cmvn_inv_stddev: NamedTensor,
 }
 
 /// Count-only host-memory topology for one SenseVoice runtime build.
@@ -78,9 +63,6 @@ pub(crate) struct SenseVoiceSystemMemoryPlan {
     pub(crate) weights_peak_bytes: u64,
     pub(crate) weights_stable_bytes: u64,
     pub(crate) graph_retained_bytes: u64,
-    pub(crate) prompt_embed_bytes: u64,
-    pub(crate) cmvn_neg_mean_bytes: u64,
-    pub(crate) cmvn_inv_stddev_bytes: u64,
 }
 
 /// Mirrors every named tensor materialized by `load_sensevoice_encoder_weights`.
@@ -125,7 +107,7 @@ pub(crate) fn plan_sensevoice_system_memory(
     }
 
     // Mirror `load_sensevoice_encoder_weights` statement order. The CTC head
-    // payload is dropped before the prompt, CMVN and trailing norm tensors are
+    // payload is dropped before the prompt and trailing norm tensors are
     // loaded, so those later resident tensors cannot inflate its transient
     // peak.
     lifetime.materialize_f32_batch(
@@ -135,8 +117,6 @@ pub(crate) fn plan_sensevoice_system_memory(
     )?;
     for name in [
         "embed.prompt.weight",
-        "frontend.cmvn.neg_mean",
-        "frontend.cmvn.inv_stddev",
         "enc.after_norm.weight",
         "enc.after_norm.bias",
         "tp.norm.weight",
@@ -151,19 +131,11 @@ pub(crate) fn plan_sensevoice_system_memory(
             metadata.n_layers,
             metadata.tp_layers,
         )?;
-    let prompt_embed_bytes = tensor_f32_bytes(tensor_index, "embed.prompt.weight", "sensevoice")?;
-    let cmvn_neg_mean_bytes =
-        tensor_f32_bytes(tensor_index, "frontend.cmvn.neg_mean", "sensevoice")?;
-    let cmvn_inv_stddev_bytes =
-        tensor_f32_bytes(tensor_index, "frontend.cmvn.inv_stddev", "sensevoice")?;
 
     Ok(SenseVoiceSystemMemoryPlan {
         weights_peak_bytes: lifetime.peak_bytes(),
         weights_stable_bytes: lifetime.stable_bytes(),
         graph_retained_bytes,
-        prompt_embed_bytes,
-        cmvn_neg_mean_bytes,
-        cmvn_inv_stddev_bytes,
     })
 }
 
@@ -184,6 +156,27 @@ fn load_named(
         dims,
         values,
     })
+}
+
+pub(super) const CMVN_MEAN: &str = "frontend.cmvn.neg_mean";
+pub(super) const CMVN_INV_STDDEV: &str = "frontend.cmvn.inv_stddev";
+
+pub(super) fn load_sensevoice_cmvn(
+    reader: &GgufTensorDataReader,
+    feature_dim: usize,
+) -> Result<[Vec<f32>; 2], SenseVoiceEncoderWeightsError> {
+    let load = |name| {
+        let tensor = load_named(reader, name)?;
+        if tensor.element_count() != feature_dim {
+            return Err(SenseVoiceEncoderWeightsError::ElementCount {
+                name: tensor.name,
+                got: tensor.values.len(),
+                expected: feature_dim,
+            });
+        }
+        Ok(tensor.values)
+    };
+    Ok([load(CMVN_MEAN)?, load(CMVN_INV_STDDEV)?])
 }
 
 fn load_layer(
@@ -234,18 +227,6 @@ pub(crate) fn load_sensevoice_encoder_weights(
             expected: metadata.feature_dim,
         });
     }
-    let cmvn_neg_mean = load_named(reader, "frontend.cmvn.neg_mean")?;
-    let cmvn_inv_stddev = load_named(reader, "frontend.cmvn.inv_stddev")?;
-    for cmvn in [&cmvn_neg_mean, &cmvn_inv_stddev] {
-        if cmvn.element_count() != metadata.feature_dim {
-            return Err(SenseVoiceEncoderWeightsError::ElementCount {
-                name: cmvn.name.clone(),
-                got: cmvn.element_count(),
-                expected: metadata.feature_dim,
-            });
-        }
-    }
-
     Ok(SenseVoiceEncoderWeights {
         enc_layers,
         tp_layers,
@@ -256,7 +237,5 @@ pub(crate) fn load_sensevoice_encoder_weights(
         ctc_head_weight,
         ctc_head_bias,
         prompt_embed,
-        cmvn_neg_mean,
-        cmvn_inv_stddev,
     })
 }

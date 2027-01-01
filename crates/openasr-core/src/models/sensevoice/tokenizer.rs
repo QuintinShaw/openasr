@@ -3,8 +3,6 @@
 //! bare CJK pieces, and the `<|...|>` tag pieces) is embedded in the pack as
 //! `tokenizer.ggml.tokens`.
 
-#![allow(dead_code)]
-
 use crate::models::token_table::TokenTable;
 
 use crate::ggml_runtime::GgufMetadata;

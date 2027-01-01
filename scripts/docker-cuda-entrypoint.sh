@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Fail-closed GPU gate for the CUDA Docker image (Dockerfile.cuda).
+# Fail-closed GPU gate for the CUDA Docker image (docker/Dockerfile.cuda).
 #
 # Why this exists: openasr's per-request execution target (`auto` / `cpu` /
 # `accelerated`) is a request-level API field, not a server-wide CLI flag --
@@ -37,10 +37,10 @@ run_gpu_check() {
     if ! printf '%s\n' "${doctor_output}" | grep -Eq '\(gpu,|\(integrated-gpu,'; then
         echo "${doctor_output}" >&2
         fail "no GPU device reported by 'openasr doctor'. This image only" \
-             "runs GPU-accelerated (see Dockerfile.cuda); it refuses to fall" \
+             "runs GPU-accelerated (see docker/Dockerfile.cuda); it refuses to fall" \
              "back to CPU silently. Start the container with GPU access" \
              "(e.g. 'docker run --gpus all ...', or the compose 'gpu' profile" \
-             "in compose.yaml) and confirm the NVIDIA Container Toolkit is" \
+             "in docker/compose.yaml) and confirm the NVIDIA Container Toolkit is" \
              "installed and the host driver is compatible."
     fi
 }

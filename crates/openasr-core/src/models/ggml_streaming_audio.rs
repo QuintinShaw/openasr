@@ -1,5 +1,3 @@
-#![cfg_attr(not(test), allow(dead_code))]
-
 use thiserror::Error;
 
 use crate::{GgmlAsrPreparedAudioView, RealtimeAudioFrame};
@@ -103,11 +101,26 @@ impl GgmlStreamingAudioBuffer {
         }
     }
 
+    pub(crate) fn samples(&self) -> &[i16] {
+        &self.samples_i16
+    }
+
     pub(crate) fn prepared_audio_snapshot(&self) -> GgmlAsrPreparedAudioView<'static> {
+        Self::prepare(&self.samples_i16)
+    }
+
+    pub(crate) fn prepared_audio_prefix(
+        &self,
+        sample_count: usize,
+    ) -> GgmlAsrPreparedAudioView<'static> {
+        Self::prepare(&self.samples_i16[..sample_count])
+    }
+
+    fn prepare(samples: &[i16]) -> GgmlAsrPreparedAudioView<'static> {
         GgmlAsrPreparedAudioView::mono_16khz(
-            self.samples_i16
+            samples
                 .iter()
-                .map(|sample| f32::from(*sample) / 32768.0)
+                .map(|&sample| f32::from(sample) / 32768.0)
                 .collect(),
         )
     }
@@ -155,12 +168,7 @@ impl GgmlStreamingAudioBuffer {
     ) -> GgmlAsrPreparedAudioView<'static> {
         let window_samples = window_ms.saturating_mul(SAMPLES_PER_MS_16KHZ) as usize;
         let start = self.samples_i16.len().saturating_sub(window_samples);
-        GgmlAsrPreparedAudioView::mono_16khz(
-            self.samples_i16[start..]
-                .iter()
-                .map(|sample| f32::from(*sample) / 32768.0)
-                .collect(),
-        )
+        Self::prepare(&self.samples_i16[start..])
     }
 }
 

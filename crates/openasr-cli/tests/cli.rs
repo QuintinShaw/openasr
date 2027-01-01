@@ -312,13 +312,13 @@ fn write_gated_catalog_fixture(path: &std::path::Path) {
     write_catalog_models_fixture(
         path,
         vec![catalog_model_fixture(
-            "parakeet-ctc-0.6b",
-            "Parakeet CTC 0.6B",
-            "parakeet-ctc",
-            vec!["parakeet"],
+            "restricted-model-fixture",
+            "Restricted model fixture",
+            "whisper",
+            vec!["restricted-legacy"],
             "0.6b",
             "NVIDIA model license",
-            "https://catalog.ngc.nvidia.com/orgs/nvidia/teams/nemo/models/parakeet-ctc-0_6b",
+            "https://catalog.ngc.nvidia.com/orgs/nvidia/teams/nemo/models/fixture-model",
             "gated",
             "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
             1,
@@ -459,7 +459,7 @@ fn agent_backend_status_is_local_and_install_requires_a_plan_even_with_assume_ye
 }
 
 #[test]
-fn agent_list_json_discovers_a_pack_from_a_pre_content_store_install() {
+fn agent_list_json_leaves_pre_content_store_install_untouched() {
     let home = tempfile::tempdir().unwrap();
     let model = "whisper-runtime";
     let dir = home.path().join("models").join(model).join("q8_0");
@@ -487,17 +487,23 @@ fn agent_list_json_discovers_a_pack_from_a_pre_content_store_install() {
     let result = openasr_with_home(home.path())
         .args(["list", "--json"])
         .assert()
-        .success();
+        .success()
+        .stderr(predicate::str::contains("legacy model installation"));
     let packs: Vec<openasr_core::InstalledPack> =
         serde_json::from_slice(&result.get_output().stdout).unwrap();
-    assert_eq!(packs.len(), 1);
-    assert_eq!(packs[0].pull, "whisper-runtime:q8");
-    assert!(
-        packs[0]
-            .path
-            .starts_with(home.path().join("models/objects"))
-    );
-    assert!(packs[0].path.is_file());
+    assert!(packs.is_empty());
+    assert_eq!(std::fs::read(pack).unwrap(), bytes);
+    assert!(dir.join("installed.json").is_file());
+    openasr_with_home(home.path())
+        .args(["config", "list"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("legacy model installation").not());
+    openasr_with_home(home.path())
+        .arg("doctor")
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("legacy model installation"));
 }
 
 #[test]
@@ -692,16 +698,6 @@ fn transcription_refuses_impossible_language_and_explicit_missing_embedder_befor
             .stderr(predicate::str::contains("--language"))
             .stderr(predicate::str::contains("openasr pull").not());
     }
-    let missing = home.path().join("missing-wespeaker.oasr");
-    openasr_with_home(home.path())
-        .env("OPENASR_WESPEAKER_PACK", missing)
-        .arg("transcribe")
-        .arg(input.path())
-        .args(["--offline", "--yes", "--diarize"])
-        .assert()
-        .failure()
-        .stderr(predicate::str::contains("WeSpeaker"))
-        .stderr(predicate::str::contains("redimnet2").not());
     openasr_with_home(home.path())
         .env(
             "OPENASR_PYANNOTE_PACK",
@@ -1020,36 +1016,13 @@ fn model_pack_validate_rejects_unknown_magic() {
         .stderr(predicate::str::contains("unknown magic bytes"));
 }
 
-// --- New local-import subcommands (parakeet-ctc / wav2vec2-ctc / moonshine) ---
+// --- New local-import subcommands (moonshine) ---
 //
 // These cover the CLI surface (parser wiring, required flags, quantization
 // default) and the `.oasr`-only output contract at the CLI boundary, without
 // needing a multi-GB HF source on disk: the suffix gate runs before any source
 // read, so a non-.oasr output fails fast. The importer's heavy round-trip is
 // covered by the (`#[ignore]`d) core round-trip tests + the bench suite.
-
-#[test]
-fn import_parakeet_ctc_local_help_lists_flags_and_quant_default() {
-    openasr()
-        .args(["model-pack", "import", "parakeet-ctc", "--help"])
-        .assert()
-        .success()
-        .stdout(predicate::str::contains("--package-id"))
-        .stdout(predicate::str::contains("--quantization"))
-        .stdout(predicate::str::contains("[default: fp16]"))
-        .stdout(predicate::str::contains("q4-k"));
-}
-
-#[test]
-fn import_wav2vec2_ctc_local_help_lists_flags_and_quant_default() {
-    openasr()
-        .args(["model-pack", "import", "wav2vec2-ctc", "--help"])
-        .assert()
-        .success()
-        .stdout(predicate::str::contains("--package-id"))
-        .stdout(predicate::str::contains("--quantization"))
-        .stdout(predicate::str::contains("[default: q4-k]"));
-}
 
 #[test]
 fn import_moonshine_local_help_lists_flags_and_quant_default() {
@@ -1129,67 +1102,6 @@ fn import_cohere_local_rejects_non_oasr_output() {
             "2026-03",
             "--license-source",
             "https://example.com/license",
-        ])
-        .assert()
-        .failure()
-        .stderr(predicate::str::contains("must end with .oasr"));
-}
-
-#[test]
-fn import_parakeet_ctc_local_requires_package_id() {
-    let temp = tempfile::tempdir().expect("tempdir");
-    let source = temp.path().join("src");
-    let output = temp.path().join("out.oasr");
-
-    openasr()
-        .args([
-            "model-pack",
-            "import",
-            "parakeet-ctc",
-            &source.display().to_string(),
-            &output.display().to_string(),
-        ])
-        .assert()
-        .failure()
-        .stderr(predicate::str::contains("--package-id"));
-}
-
-#[test]
-fn import_parakeet_ctc_local_rejects_non_oasr_output() {
-    let temp = tempfile::tempdir().expect("tempdir");
-    let source = temp.path().join("nonexistent-src");
-    let output = temp.path().join("model.gguf");
-
-    openasr()
-        .args([
-            "model-pack",
-            "import",
-            "parakeet-ctc",
-            &source.display().to_string(),
-            &output.display().to_string(),
-            "--package-id",
-            "parakeet-ctc-0.6b",
-        ])
-        .assert()
-        .failure()
-        .stderr(predicate::str::contains("must end with .oasr"));
-}
-
-#[test]
-fn import_wav2vec2_ctc_local_rejects_non_oasr_output() {
-    let temp = tempfile::tempdir().expect("tempdir");
-    let source = temp.path().join("nonexistent-src");
-    let output = temp.path().join("model.gguf");
-
-    openasr()
-        .args([
-            "model-pack",
-            "import",
-            "wav2vec2-ctc",
-            &source.display().to_string(),
-            &output.display().to_string(),
-            "--package-id",
-            "wav2vec2-base-960h",
         ])
         .assert()
         .failure()
@@ -1876,38 +1788,7 @@ fn serve_model_pack_loose_file_does_not_listen() {
 }
 
 #[test]
-fn startup_migration_runs_before_serve_resolves_its_pack() {
-    let temp = tempfile::tempdir().unwrap();
-    assert!(std::env::var_os("OPENASR_MODELS_DIR").is_none());
-    let home = temp.path();
-    install_default_moonshine_pack(home);
-    let mut pack = openasr_core::list_installed_packs(home).unwrap().remove(0);
-    let dir = home.join("models/moonshine-tiny/q8_0");
-    std::fs::create_dir_all(&dir).unwrap();
-    let object = pack.path.clone();
-    pack.path = dir.join(&pack.filename);
-    std::fs::rename(&object, &pack.path).unwrap();
-    std::fs::remove_file(home.join("models/refs/moonshine-tiny/q8_0.json")).unwrap();
-    std::fs::write(
-        dir.join("installed.json"),
-        serde_json::to_vec(&pack).unwrap(),
-    )
-    .unwrap();
-
-    // The explicit path is absent until migration. Resolving it before the
-    // startup pass would fail before the server ever binds.
-    let (mut child, _) = spawn_serve_with_extra_args_and_wait_until_listening(
-        home,
-        &["--model-pack", object.to_str().unwrap()],
-    );
-    let _ = child.kill();
-    let _ = child.wait();
-    assert!(object.is_file());
-    assert!(!pack.path.exists());
-}
-
-#[test]
-fn serve_model_pack_migrates_legacy_default_and_listens() {
+fn serve_model_pack_retains_durable_selection_and_listens() {
     let temp = tempfile::tempdir().unwrap();
     install_default_fixture_pack(
         temp.path(),
@@ -1923,13 +1804,6 @@ fn serve_model_pack_migrates_legacy_default_and_listens() {
         .into_iter()
         .next()
         .expect("installed whisper fixture");
-    assert!(
-        openasr_core::default_selection::read_active_model_selection_v2(temp.path())
-            .unwrap()
-            .is_none(),
-        "fixture must start as a pre-V2 home"
-    );
-
     let pack_path = pack.path.display().to_string();
     let (mut child, _addr) = spawn_serve_with_extra_args_and_wait_until_listening(
         temp.path(),
@@ -1937,7 +1811,7 @@ fn serve_model_pack_migrates_legacy_default_and_listens() {
     );
     let record = openasr_core::default_selection::read_active_model_selection_v2(temp.path())
         .unwrap()
-        .expect("legacy default must migrate to V2 before --model-pack binds");
+        .expect("durable V2 must survive startup");
     assert_eq!(
         record.status,
         openasr_core::default_selection::ActiveModelSelectionStatus::Installed
@@ -1972,6 +1846,15 @@ fn spawn_serve_with_extra_args_and_wait_until_listening(
     home: &Path,
     extra_args: &[&str],
 ) -> (std::process::Child, String) {
+    spawn_serve_with_backend_and_wait_until_listening(home, "native", extra_args)
+}
+
+#[allow(clippy::zombie_processes)]
+fn spawn_serve_with_backend_and_wait_until_listening(
+    home: &Path,
+    backend: &str,
+    extra_args: &[&str],
+) -> (std::process::Child, String) {
     // `--addr 127.0.0.1:0` asks the OS for an ephemeral port; `serve` reports
     // back the listener's actual bound address (not the `:0` it was given
     // verbatim), so the real port is parsed straight from that banner line
@@ -1984,7 +1867,7 @@ fn spawn_serve_with_extra_args_and_wait_until_listening(
         .env_remove("OPENASR_ADDR")
         .env_remove("OPENASR_ASSUME_YES")
         .env_remove("OPENASR_OFFLINE")
-        .args(["serve", "--backend", "native", "--addr", "127.0.0.1:0"])
+        .args(["serve", "--backend", backend, "--addr", "127.0.0.1:0"])
         .args(extra_args)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
@@ -2068,14 +1951,12 @@ fn install_default_fixture_pack(
         serde_json::to_vec(&pack).expect("serialize installed pack"),
     )
     .expect("write model reference");
-    openasr_core::save_config(
+    openasr_core::default_selection::persist(
         home,
-        &openasr_core::OpenAsrConfig {
-            default_model: Some(model_id.to_string()),
-            ..Default::default()
-        },
+        &pack,
+        openasr_core::QuantPreference::pinned(quant),
     )
-    .expect("persist installed default model");
+    .unwrap();
 }
 
 fn install_whisper_runtime_pack_with_v2(home: &Path) -> PathBuf {
@@ -2127,36 +2008,200 @@ fn install_default_cohere_pack(home: &Path) {
     );
 }
 
+#[derive(Debug)]
+enum RawHttpError {
+    BeforeRead(&'static str, std::io::Error),
+    Read {
+        received_bytes: usize,
+        source: std::io::Error,
+    },
+}
+
+impl std::fmt::Display for RawHttpError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::BeforeRead(operation, source) => {
+                write!(f, "{operation} (received 0 bytes): {source}")
+            }
+            Self::Read {
+                received_bytes,
+                source,
+            } => {
+                write!(
+                    f,
+                    "read response (received {received_bytes} bytes): {source}"
+                )
+            }
+        }
+    }
+}
+
+fn remaining_http_budget(deadline: std::time::Instant) -> std::io::Result<std::time::Duration> {
+    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+    if remaining.is_zero() {
+        return Err(std::io::ErrorKind::TimedOut.into());
+    }
+    Ok(remaining)
+}
+
 fn raw_http_request(addr: &str, request: &[u8]) -> String {
+    try_raw_http_request(addr, request, None)
+        .expect("read daemon response")
+        .0
+}
+
+fn try_raw_http_request(
+    addr: &str,
+    request: &[u8],
+    deadline: Option<std::time::Instant>,
+) -> Result<(String, usize), RawHttpError> {
     use std::io::{Read, Write};
-    let stream = std::net::TcpStream::connect(addr).expect("connect to daemon");
+    use std::net::{SocketAddr, TcpStream};
+    use std::time::Duration;
+
+    let connect_error = |error| RawHttpError::BeforeRead("connect", error);
+    let stream = if let Some(deadline) = deadline {
+        let addr = addr.parse::<SocketAddr>().map_err(|error| {
+            connect_error(std::io::Error::new(std::io::ErrorKind::InvalidInput, error))
+        })?;
+        TcpStream::connect_timeout(
+            &addr,
+            remaining_http_budget(deadline).map_err(connect_error)?,
+        )
+    } else {
+        TcpStream::connect(addr)
+    }
+    .map_err(connect_error)?;
     stream
-        .set_read_timeout(Some(std::time::Duration::from_secs(5)))
-        .unwrap();
-    (&stream).write_all(request).unwrap();
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .map_err(|error| RawHttpError::BeforeRead("set read timeout", error))?;
+    if let Some(deadline) = deadline {
+        let write_error = |error| RawHttpError::BeforeRead("set write timeout", error);
+        stream
+            .set_write_timeout(Some(remaining_http_budget(deadline).map_err(write_error)?))
+            .map_err(write_error)?;
+    }
+    (&stream)
+        .write_all(request)
+        .map_err(|error| RawHttpError::BeforeRead("write request", error))?;
     let mut response = Vec::new();
-    (&stream).read_to_end(&mut response).expect("read response");
-    String::from_utf8_lossy(&response).into_owned()
+    if let Some(deadline) = deadline {
+        let mut buffer = [0; 4096];
+        loop {
+            let read_error = |source| RawHttpError::Read {
+                received_bytes: response.len(),
+                source,
+            };
+            stream
+                .set_read_timeout(Some(remaining_http_budget(deadline).map_err(read_error)?))
+                .map_err(read_error)?;
+            match (&stream).read(&mut buffer) {
+                Ok(0) => break,
+                Ok(count) => response.extend_from_slice(&buffer[..count]),
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(read_error(error)),
+            }
+        }
+    } else {
+        (&stream)
+            .read_to_end(&mut response)
+            .map_err(|source| RawHttpError::Read {
+                received_bytes: response.len(),
+                source,
+            })?;
+    }
+    Ok((
+        String::from_utf8_lossy(&response).into_owned(),
+        response.len(),
+    ))
 }
 
 fn wait_for_reactivated_health(addr: &str) -> Result<String, String> {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
-    loop {
-        let response = raw_http_request(
-            addr,
-            format!("GET /health HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n").as_bytes(),
+    use std::time::{Duration, Instant};
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let request = format!("GET /health HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+    poll_reactivated_health(deadline, |attempt_deadline| {
+        try_raw_http_request(addr, request.as_bytes(), Some(attempt_deadline))
+    })
+}
+
+fn poll_reactivated_health(
+    deadline: std::time::Instant,
+    mut request: impl FnMut(std::time::Instant) -> Result<(String, usize), RawHttpError>,
+) -> Result<String, String> {
+    use std::io::ErrorKind;
+    use std::time::{Duration, Instant};
+
+    let mut last = "health budget expired (received 0 bytes)".to_string();
+    while Instant::now() < deadline {
+        let attempt_deadline = deadline.min(Instant::now() + Duration::from_secs(5));
+        last = match request(attempt_deadline) {
+            Ok((response, _))
+                if response.starts_with("HTTP/1.1 200")
+                    && response.contains("\"model_installed\":true")
+                    && response.contains("\"model_resident\":true")
+                    && Instant::now() < deadline =>
+            {
+                return Ok(response);
+            }
+            Ok((response, bytes)) => {
+                format!("received {bytes} bytes in last health response: {response}")
+            }
+            Err(error)
+                if matches!(&error, RawHttpError::Read { source, .. }
+                    if matches!(source.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut)) =>
+            {
+                error.to_string()
+            }
+            Err(error) => return Err(error.to_string()),
+        };
+        std::thread::sleep(
+            Duration::from_millis(50).min(deadline.saturating_duration_since(Instant::now())),
         );
-        if response.starts_with("HTTP/1.1 200")
-            && response.contains("\"model_installed\":true")
-            && response.contains("\"model_resident\":true")
-        {
-            return Ok(response);
-        }
-        if std::time::Instant::now() >= deadline {
-            return Err(response);
-        }
-        std::thread::sleep(std::time::Duration::from_millis(50));
     }
+    Err(last)
+}
+
+#[test]
+fn reactivation_health_retries_only_read_timeouts_within_the_fixed_budget() {
+    use std::io::ErrorKind;
+    use std::time::{Duration, Instant};
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let ready = "HTTP/1.1 200 OK\r\n\r\n{\"model_installed\":true,\"model_resident\":true}";
+    let mut attempts = 0;
+    let health = poll_reactivated_health(deadline, |attempt_deadline| {
+        assert_eq!(attempt_deadline, deadline);
+        attempts += 1;
+        if attempts == 1 {
+            return Err(RawHttpError::Read {
+                received_bytes: 0,
+                source: ErrorKind::WouldBlock.into(),
+            });
+        }
+        Ok((ready.to_string(), ready.len()))
+    })
+    .unwrap();
+    assert_eq!(health, ready);
+    assert_eq!(attempts, 2);
+
+    let mut attempts = 0;
+    let error = poll_reactivated_health(deadline, |_| {
+        attempts += 1;
+        Err(RawHttpError::BeforeRead(
+            "connect",
+            ErrorKind::ConnectionRefused.into(),
+        ))
+    })
+    .unwrap_err();
+    assert!(error.starts_with("connect (received 0 bytes)"));
+    assert_eq!(attempts, 1);
+    assert!(
+        poll_reactivated_health(Instant::now(), |_| panic!(
+            "expired deadline must not retry"
+        ))
+        .is_err()
+    );
 }
 
 #[test]
@@ -2219,7 +2264,8 @@ fn committed_v2_reactivates_across_real_daemon_process_restarts() {
     let orphan = temp.path().join(".openasr-a-b-c.tmp");
     std::fs::write(&orphan, b"incomplete selection").unwrap();
 
-    for restart in 0..2 {
+    for startup in 1..=2 {
+        eprintln!("starting daemon {startup}/2 (received 0 health response bytes)");
         let (mut child, addr) = spawn_serve_and_wait_until_listening(temp.path());
         let health = match wait_for_reactivated_health(&addr) {
             Ok(health) => health,
@@ -2232,13 +2278,13 @@ fn committed_v2_reactivates_across_real_daemon_process_restarts() {
                     let _ = handle.read_to_string(&mut stderr);
                 }
                 panic!(
-                    "durable V2 selection was not re-attested after restart {restart}; last health: {last_health}; stderr: {stderr}"
+                    "durable V2 selection was not re-attested on startup {startup}/2; last health: {last_health}; stderr: {stderr}"
                 );
             }
         };
         assert!(
             health.contains("\"model_resident\":true"),
-            "restart {restart} published the selection without retaining its attested runtime: {health}"
+            "startup {startup}/2 published the selection without retaining its attested runtime: {health}"
         );
         assert_eq!(
             openasr_core::default_selection::read_active_model_selection_v2(temp.path()).unwrap(),
@@ -2265,9 +2311,8 @@ fn serve_no_model_keeps_an_installed_default_unbound_in_health() {
     assert_eq!(installed.len(), 1);
     assert_eq!(installed[0].pull, "moonshine-tiny:q8");
     assert_eq!(
-        openasr_core::load_config(temp.path())
-            .expect("load fixture config")
-            .default_model
+        openasr_core::default_selection::current_default_model(temp.path())
+            .unwrap()
             .as_deref(),
         Some("moonshine-tiny")
     );
@@ -2329,6 +2374,57 @@ fn transcriptions_via_daemon_with_no_installed_model_return_clear_400() {
 
     let _ = child.kill();
     let _ = child.wait();
+}
+
+#[test]
+fn future_history_does_not_block_serve_or_transcription() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    openasr_core::prepare_user_data(home).unwrap();
+    let path = home.join("history/history.db");
+    let mut future = std::fs::read(&path).unwrap();
+    assert_eq!(&future[..16], b"SQLite format 3\0");
+    // SQLite stores PRAGMA user_version at header offset 60, big endian.
+    future[60..64].copy_from_slice(&71_u32.to_be_bytes());
+    std::fs::write(&path, &future).unwrap();
+    let voices = home.join("diarize/voice-id.db");
+    std::fs::write(&voices, b"intentionally unreadable voice library").unwrap();
+
+    openasr_with_home(home)
+        .args(["list", "--json"])
+        .assert()
+        .success();
+    let (mut child, addr) = spawn_serve_with_backend_and_wait_until_listening(home, "mock", &[]);
+    let boundary = "openasr-future-history-boundary";
+    let wav = valid_temp_input_wav();
+    let mut body = format!("--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"sample.wav\"\r\nContent-Type: audio/wav\r\n\r\n").into_bytes();
+    body.extend(std::fs::read(wav.path()).unwrap());
+    body.extend(format!("\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nqwen3-asr-0.6b\r\n--{boundary}--\r\n").as_bytes());
+    let mut request = format!("POST /v1/audio/transcriptions HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nContent-Type: multipart/form-data; boundary={boundary}\r\nContent-Length: {}\r\n\r\n", body.len()).into_bytes();
+    request.extend(body);
+    let transcription = raw_http_request(&addr, &request);
+    let history = raw_http_request(
+        &addr,
+        format!("GET /v1/history HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n").as_bytes(),
+    );
+    let _ = child.kill();
+    let logs = child.wait_with_output().unwrap();
+    assert!(transcription.starts_with("HTTP/1.1 200"), "{transcription}");
+    assert!(transcription.contains("OpenASR mock transcription"));
+    assert!(history.starts_with("HTTP/1.1 500"), "{history}");
+    assert!(
+        history.contains("Unsupported history SQLite schema 71"),
+        "{history}"
+    );
+    assert!(
+        String::from_utf8_lossy(&logs.stderr)
+            .contains("could not record file transcription history (continuing)")
+    );
+    assert_eq!(std::fs::read(path).unwrap(), future);
+    assert_eq!(
+        std::fs::read(voices).unwrap(),
+        b"intentionally unreadable voice library"
+    );
 }
 
 #[test]
@@ -2820,7 +2916,7 @@ fn native_file_window_preserves_completed_outputs_and_stops_after_write_failure(
         std::fs::write(&sentinel, b"existing").unwrap();
         let mut command = openasr();
         command
-            .env("OPENASR_TIMING", "1")
+            .env("OPENASR_DIAGNOSTICS", "timing")
             .arg("transcribe")
             .args(&files)
             .args(["--model", "cohere-transcribe-2.0-nano:q4_k", "--model-pack"])
@@ -2863,12 +2959,34 @@ fn native_file_window_preserves_completed_outputs_and_stops_after_write_failure(
 }
 
 #[test]
+fn offline_inventory_queries_keep_internal_diagnostics_off_stderr() {
+    let home = TempDir::new().unwrap();
+    for args in [
+        &["list"][..],
+        &["list", "--json"],
+        &["search", "whisper"],
+        &["show", "whisper-tiny"],
+    ] {
+        openasr_with_home(home.path())
+            .env("OPENASR_OFFLINE", "1")
+            // Keep backend diagnostics visible: an accidental Metal probe
+            // on a query must fail this test even with a quiet CLI default.
+            .env("OPENASR_DIAGNOSTICS", "graph")
+            .args(args)
+            .assert()
+            .success()
+            .stderr("");
+    }
+}
+
+#[test]
 fn recommend_checks_one_exact_pack_offline_without_installing_or_calibrating() {
     let home = TempDir::new().unwrap();
     let run = |args: &[&str]| {
         let mut cmd = openasr_with_home(home.path());
         cmd.env("OPENASR_OFFLINE", "1")
             .env_remove("OPENASR_GGML_BACKEND")
+            .env_remove("OPENASR_DIAGNOSTICS")
             .args(["recommend", "--json"])
             .args(args);
         cmd
@@ -2881,6 +2999,7 @@ fn recommend_checks_one_exact_pack_offline_without_installing_or_calibrating() {
     ])
     .assert()
     .success()
+    .stderr("")
     .get_output()
     .stdout
     .clone();
@@ -3566,27 +3685,29 @@ fn pull_preserves_existing_default_selection() {
         pack.to_str().expect("pack path"),
     ];
 
-    openasr_with_home(home.path()).args(args).assert().success();
-    let installed = openasr_core::list_installed_packs(home.path())
-        .expect("load installed pack after local pull")
-        .into_iter()
-        .next()
-        .expect("local pull must install a pack");
-    openasr_core::save_default_model_selection(
-        home.path(),
-        installed.model_id.clone(),
-        openasr_core::QuantPreference::pinned(&installed.quant),
-    )
-    .expect("write explicit default config fixture");
-    openasr_core::persist_default_pack_pointer(home.path(), &installed)
-        .expect("write valid default pointer fixture");
+    openasr_core::save_config(home.path(), &openasr_core::OpenAsrConfig::default()).unwrap();
+    install_whisper_runtime_pack_with_v2(home.path());
+    let selection = || {
+        openasr_core::default_selection::read_active_model_selection_v2(home.path())
+            .unwrap()
+            .unwrap()
+    };
+    let before = selection();
+    assert_eq!(before.model_id.as_deref(), Some("whisper-runtime"));
 
     let config_before = std::fs::read(home.path().join("config.json"))
         .expect("read configured default before pull");
-    let pointer_before =
-        std::fs::read(home.path().join("default.json")).expect("read default pointer before pull");
+    let pointer_before = std::fs::read(home.path().join("default-selection.json"))
+        .expect("read default pointer before pull");
 
     openasr_with_home(home.path()).args(args).assert().success();
+    assert!(
+        openasr_core::list_installed_packs(home.path())
+            .unwrap()
+            .iter()
+            .any(|pack| pack.model_id == "moonshine-tiny")
+    );
+    assert_eq!(selection(), before, "pull must preserve the active default");
 
     assert_eq!(
         std::fs::read(home.path().join("config.json")).expect("read configured default after pull"),
@@ -3594,7 +3715,8 @@ fn pull_preserves_existing_default_selection() {
         "ordinary pull must not rewrite config default selection"
     );
     assert_eq!(
-        std::fs::read(home.path().join("default.json")).expect("read default pointer after pull"),
+        std::fs::read(home.path().join("default-selection.json"))
+            .expect("read default pointer after pull"),
         pointer_before,
         "ordinary pull must not rewrite default pointer"
     );
@@ -3611,7 +3733,7 @@ fn pull_gated_catalog_entry_requires_explicit_license_acceptance() {
     openasr_with_home(home.path())
         .args([
             "pull",
-            "parakeet-ctc-0.6b:q8",
+            "restricted-model-fixture:q8",
             "--catalog-url",
             &catalog_url,
         ])
@@ -3800,8 +3922,18 @@ fn live_diarize_compatibility_flag_is_removed() {
 }
 
 #[test]
+fn transcribe_rejects_the_removed_adapter_option_during_argument_parsing() {
+    openasr()
+        .args(["transcribe", "input.wav", "--adapter", "adapter.oadp"])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("unexpected argument '--adapter'"));
+}
+
+#[test]
 fn transcribe_rejects_unknown_saved_default_model_value() {
     let home = temp_home();
+    openasr_core::testing::write_uninstalled_selection_fixture(home.path(), "not-a-model");
     std::fs::write(
         home.path().join("config.json"),
         r#"{
@@ -3825,6 +3957,7 @@ fn transcribe_rejects_unknown_saved_default_model_value() {
 #[test]
 fn transcribe_rejects_saved_default_model_when_unknown_family_ref_is_present() {
     let home = temp_home();
+    openasr_core::testing::write_uninstalled_selection_fixture(home.path(), "no-such-model-xyz");
     std::fs::write(
         home.path().join("config.json"),
         r#"{
@@ -3848,9 +3981,11 @@ fn transcribe_rejects_saved_default_model_when_unknown_family_ref_is_present() {
 #[test]
 fn doctor_reports_native_backend_line() {
     openasr()
+        .env_remove("OPENASR_DIAGNOSTICS")
         .arg("doctor")
         .assert()
         .success()
+        .stderr(predicate::str::contains("ggml_").not())
         .stdout(predicate::str::contains("- mock: ok"))
         .stdout(predicate::str::contains("native").or(predicate::str::contains("Backends")));
 }
@@ -3952,6 +4087,7 @@ fn doctor_marks_sensevoice_cpp_saved_default_backend_as_legacy() {
 #[test]
 fn doctor_marks_unknown_saved_default_model_as_unknown() {
     let home = temp_home();
+    openasr_core::testing::write_uninstalled_selection_fixture(home.path(), "no-such-model-xyz");
     std::fs::write(
         home.path().join("config.json"),
         r#"{

@@ -1,7 +1,14 @@
 //! RNN-T greedy search for X-ASR.
 
+use crate::models::frame_sync_streaming_driver::{
+    FrameSyncDecodeState, TransducerStep, TransducerStepExecutor,
+};
+
+pub(super) use crate::models::frame_sync_streaming_driver::FrameSyncDecodeError as DecodeError;
+
 use super::decoder::XasrDecoder;
 use super::joiner::{XasrJoiner, XasrJoinerScratch};
+#[cfg(test)]
 use super::tokenizer::XasrZipformerTokenizer;
 
 pub(crate) const DEFAULT_MAX_SYMBOLS_PER_FRAME: usize = 8;
@@ -150,6 +157,7 @@ pub(crate) struct XasrGreedyDecodeResult {
     pub text: String,
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn greedy_decode_frames_with_limit(
     encoder_frames: &[f32],
@@ -177,7 +185,7 @@ pub(crate) fn greedy_decode_frames_with_limit(
         &mut emitted,
         &mut emit_frames,
         &mut emit_probabilities,
-        0,
+        &mut FrameSyncDecodeState::default(),
         &|| false,
     )
     .map_err(|e| e.to_string())?;
@@ -217,7 +225,7 @@ pub(super) fn greedy_decode_frames_incremental(
     emitted: &mut Vec<u32>,
     emit_frames: &mut Vec<usize>,
     emit_probabilities: &mut Vec<f32>,
-    frame_offset: usize,
+    state: &mut FrameSyncDecodeState,
     is_canceled: &dyn Fn() -> bool,
 ) -> Result<usize, DecodeError> {
     let mut backend = HostXasrGreedyDecodeBackend::new(decoder, joiner);
@@ -232,23 +240,9 @@ pub(super) fn greedy_decode_frames_incremental(
         emitted,
         emit_frames,
         emit_probabilities,
-        frame_offset,
+        state,
         is_canceled,
     )
-}
-
-#[derive(Debug, thiserror::Error)]
-pub(super) enum DecodeError {
-    #[error("xasr transcription canceled")]
-    Canceled,
-    #[error("{0}")]
-    Failed(String),
-}
-
-impl From<String> for DecodeError {
-    fn from(reason: String) -> Self {
-        Self::Failed(reason)
-    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -263,7 +257,7 @@ pub(super) fn greedy_decode_frames_incremental_with_backend<B: XasrGreedyDecodeB
     emitted: &mut Vec<u32>,
     emit_frames: &mut Vec<usize>,
     emit_probabilities: &mut Vec<f32>,
-    frame_offset: usize,
+    state: &mut FrameSyncDecodeState,
     is_canceled: &dyn Fn() -> bool,
 ) -> Result<usize, DecodeError> {
     let expected = frame_count
@@ -277,74 +271,103 @@ pub(super) fn greedy_decode_frames_incremental_with_backend<B: XasrGreedyDecodeB
         .into());
     }
     let start_len = emitted.len();
-    let mut decoder_projection_valid = false;
-    let mut frame_idx = 0usize;
-    while frame_idx < frame_count {
-        // The token-control loop remains host-side on every backend, so poll at
-        // each encoder-frame boundary in addition to the shared graph-abort
-        // callback used by device graph execution.
-        if is_canceled() {
-            return Err(DecodeError::Canceled);
-        }
-        let remaining_frames = frame_count - frame_idx;
-        let remaining_values = &encoder_frames[frame_idx * encoder_dim..];
-        let speculative_context = (!decoder_projection_valid).then_some(context.as_slice());
-        let speculative_blank_prefix_len = backend.speculative_blank_prefix_len(
-            speculative_context,
-            remaining_values,
-            remaining_frames,
-            encoder_dim,
-        )?;
-        let speculative_evidence = backend.take_selection_evidence();
-        if speculative_blank_prefix_len.is_none() && speculative_evidence.is_some() {
+    let mut executor = ChunkSearch {
+        backend,
+        encoder_frames,
+        encoder_dim,
+        frame_offset: state.frame,
+        blank_id,
+        context,
+        emitted,
+        emit_frames,
+        emit_probabilities,
+        decoder_projection_valid: false,
+    };
+    state.decode(
+        frame_count,
+        max_symbols_per_frame,
+        &mut executor,
+        is_canceled,
+        |_| {},
+    )?;
+    Ok(emitted.len() - start_len)
+}
+
+struct ChunkSearch<'a, B> {
+    backend: &'a mut B,
+    encoder_frames: &'a [f32],
+    encoder_dim: usize,
+    frame_offset: usize,
+    blank_id: u32,
+    context: &'a mut Vec<u32>,
+    emitted: &'a mut Vec<u32>,
+    emit_frames: &'a mut Vec<usize>,
+    emit_probabilities: &'a mut Vec<f32>,
+    decoder_projection_valid: bool,
+}
+
+impl<B: XasrGreedyDecodeBackend> TransducerStepExecutor for ChunkSearch<'_, B> {
+    const POLL_EACH_SYMBOL: bool = false;
+
+    fn prepare_frame(&mut self, frame: usize, remaining: usize) -> Result<usize, String> {
+        let dim = self.encoder_dim;
+        let frames = &self.encoder_frames[(frame - self.frame_offset) * dim..];
+        let context = (!self.decoder_projection_valid).then_some(self.context.as_slice());
+        let blank_prefix = self
+            .backend
+            .speculative_blank_prefix_len(context, frames, remaining, dim)?;
+        let evidence = self.backend.take_selection_evidence();
+        if blank_prefix.is_none() && evidence.is_some() {
             return Err(
-                "xasr backend produced selection evidence without a speculative result"
-                    .to_string()
-                    .into(),
+                "xasr backend produced selection evidence without a speculative result".into(),
             );
         }
-        if let Some(blank_prefix_len) = speculative_blank_prefix_len {
-            if blank_prefix_len > remaining_frames {
-                return Err("xasr speculative blank prefix exceeds remaining frames"
-                    .to_string()
-                    .into());
-            }
-            for output_index in 0..blank_prefix_len {
-                record_selection_receipt(speculative_evidence.as_ref(), output_index, blank_id);
-            }
-            if speculative_context.is_some() {
-                decoder_projection_valid = true;
-            }
-            frame_idx += blank_prefix_len;
-            if frame_idx == frame_count {
-                break;
-            }
+        let skipped = blank_prefix.unwrap_or(0);
+        if skipped > remaining {
+            return Err("xasr speculative blank prefix exceeds remaining frames".into());
         }
-        let frame = &encoder_frames[frame_idx * encoder_dim..(frame_idx + 1) * encoder_dim];
-        backend.project_encoder_frame(frame)?;
-        for _ in 0..max_symbols_per_frame {
-            if !decoder_projection_valid {
-                backend.project_decoder_context(context)?;
-                decoder_projection_valid = true;
-            }
-            let token_id = backend.next_token()?;
-            let selection_evidence = backend.take_selection_evidence();
-            if token_id == blank_id {
-                record_selection_receipt(selection_evidence.as_ref(), 0, token_id);
-                break;
-            }
-            let probability = backend.token_probability(token_id)?;
-            record_selection_receipt(selection_evidence.as_ref(), 0, token_id);
-            emitted.push(token_id);
-            emit_frames.push(frame_offset + frame_idx);
-            emit_probabilities.push(probability);
-            context.remove(0);
-            context.push(token_id);
-            decoder_projection_valid = false;
+        for index in 0..skipped {
+            record_selection_receipt(evidence.as_ref(), index, self.blank_id);
         }
-        frame_idx += 1;
+        self.decoder_projection_valid |= blank_prefix.is_some() && context.is_some();
+        if skipped < remaining {
+            self.backend
+                .project_encoder_frame(&frames[skipped * dim..(skipped + 1) * dim])?;
+        }
+        Ok(skipped)
     }
-    Ok(emitted.len() - start_len)
+
+    fn step(&mut self, _: usize) -> Result<TransducerStep, String> {
+        if !self.decoder_projection_valid {
+            self.backend.project_decoder_context(self.context)?;
+            self.decoder_projection_valid = true;
+        }
+        let id = self.backend.next_token()?;
+        let evidence = self.backend.take_selection_evidence();
+        let probability = if id == self.blank_id {
+            0.0
+        } else {
+            self.backend.token_probability(id)?
+        };
+        record_selection_receipt(evidence.as_ref(), 0, id);
+        Ok(TransducerStep::rnnt(id, probability, self.blank_id))
+    }
+
+    fn accept_token(
+        &mut self,
+        frame: usize,
+        id: u32,
+        probability: f32,
+        _: usize,
+    ) -> Result<(), String> {
+        self.emitted.push(id);
+        self.emit_frames.push(frame);
+        self.emit_probabilities.push(probability);
+        self.context.remove(0);
+        self.context.push(id);
+        self.decoder_projection_valid = false;
+        Ok(())
+    }
 }
 
 pub(super) fn argmax(values: &[f32]) -> Option<u32> {
@@ -466,7 +489,7 @@ mod tests {
             &mut emitted,
             &mut emit_frames,
             &mut emit_probabilities,
-            7,
+            &mut FrameSyncDecodeState { frame: 7 },
             &|| false,
         )
         .unwrap();
@@ -498,7 +521,7 @@ mod tests {
             &mut emitted,
             &mut emit_frames,
             &mut emit_probabilities,
-            0,
+            &mut FrameSyncDecodeState::default(),
             &|| true,
         )
         .expect_err("a canceled decode must fail closed");
@@ -575,7 +598,7 @@ mod tests {
             &mut emitted,
             &mut frames,
             &mut probabilities,
-            7,
+            &mut FrameSyncDecodeState { frame: 7 },
             &|| false,
         )
         .expect("speculative blank prefix decode");
@@ -613,7 +636,7 @@ mod tests {
             &mut emitted,
             &mut frames,
             &mut probabilities,
-            0,
+            &mut FrameSyncDecodeState::default(),
             &|| false,
         )
         .expect_err("speculative prefix beyond remaining frames must fail closed");
@@ -743,7 +766,7 @@ mod tests {
             &mut emitted,
             &mut frames,
             &mut probabilities,
-            0,
+            &mut FrameSyncDecodeState::default(),
             &|| false,
         )
         .expect("receipt-bound XASR decode");

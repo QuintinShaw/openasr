@@ -22,18 +22,17 @@
 /// Which hz<->mel warping (and filter-construction convention) to use.
 ///
 /// `Htk`/`Kaldi` are not yet consumed by any switched-over family (only
-/// `Slaney` is, via `parakeet_ctc`) -- they're declared now per this
+/// `Slaney` is, via the Parakeet frontend) -- they're declared now per this
 /// module's target API and covered by their own unit tests below, so the
 /// family PRs that migrate `xasr_zipformer` / `kaldi_fbank`'s consumers
 /// onto this module can wire them in directly instead of inventing the
 /// scale math a second time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)]
 pub(crate) enum MelScale {
     /// librosa `norm="slaney"`, `htk=False`: linear below 1 kHz, log above;
     /// filter edges are converted back to Hz and the resulting triangle is
     /// area-normalized (`2 / (right_hz - left_hz)`). Used by
-    /// `parakeet_ctc`/`parakeet_tdt` and `whisper`.
+    /// `parakeet_tdt` and `whisper`.
     Slaney,
     /// Classic HTK mel scale (`1127 * ln(1 + hz / 700)`); filter edges are
     /// converted back to Hz, triangles are *not* area-normalized. Used by
@@ -69,7 +68,7 @@ pub(crate) enum MelScale {
 pub(crate) enum MelPointOrder {
     /// `mel_min + (mel_max - mel_min) * i / (n_mels + 1)`: multiply the mel
     /// span by the point index before dividing by the point count. Used by
-    /// `parakeet_ctc`/`parakeet_tdt` and `xasr_zipformer`'s Htk filterbank.
+    /// `parakeet_tdt` and `xasr_zipformer`'s Htk filterbank.
     SpanTimesIndexFirst,
     /// `mel_min + (i / (n_mels + 1)) * (mel_max - mel_min)`: compute the
     /// `[0, 1]` ratio first, then scale by the mel span. Used by `whisper`.
@@ -372,7 +371,7 @@ mod tests {
     use super::*;
 
     /// Exact reimplementation of the pre-refactor
-    /// `parakeet_ctc::frontend::slaney_mel_filterbank`, kept only in this
+    /// the Parakeet frontend’s Slaney filterbank, kept only in this
     /// test to pin `MelScale::Slaney` to the values the parakeet family
     /// shipped before this module existed.
     fn reference_parakeet_slaney_filterbank(

@@ -22,10 +22,6 @@ impl TensorOwnedF32 {
         &self.data
     }
 
-    pub fn into_data(self) -> Vec<f32> {
-        self.data
-    }
-
     pub fn layout(&self) -> &TensorLayout {
         &self.layout
     }

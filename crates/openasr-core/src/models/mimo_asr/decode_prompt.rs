@@ -10,7 +10,7 @@
 //! text token, with zero speech-embedding contribution. That means this
 //! family's audio splice has the SAME shape as qwen3-asr's
 //! `<|audio_start|>...<|audio_pad|>...<|audio_end|>` prompt and reuses
-//! `crate::nn::causal_lm::Qwen3AsrDecodePrompt`/`build_qwen3_prompt_embeddings_with_audio_splice`
+//! `crate::nn::causal_lm::LlmDecodePrompt`/`build_qwen3_prompt_embeddings_with_audio_splice`
 //! directly (see `firered_llm::decode_prompt`'s identical reasoning) -- the
 //! only per-frame audio-channel-specific work (8-codebook sum, input-local
 //! transformer, group downcast) happens upstream in
@@ -18,7 +18,7 @@
 
 use thiserror::Error;
 
-use crate::nn::causal_lm::Qwen3AsrDecodePrompt;
+use crate::nn::causal_lm::LlmDecodePrompt;
 
 use super::tokenizer::MimoAsrTokenizer;
 
@@ -41,7 +41,7 @@ pub(crate) enum MimoDecodePromptError {
 pub(crate) fn build_mimo_asr_decode_prompt(
     tokenizer: &MimoAsrTokenizer,
     audio_group_count: usize,
-) -> Result<Qwen3AsrDecodePrompt, MimoDecodePromptError> {
+) -> Result<LlmDecodePrompt, MimoDecodePromptError> {
     if audio_group_count == 0 {
         return Err(MimoDecodePromptError::EmptyAudioGroups);
     }
@@ -83,7 +83,7 @@ pub(crate) fn build_mimo_asr_decode_prompt(
     token_ids.push(tokenizer.special.eosp_id);
     token_ids.extend(suffix_ids.iter().copied());
 
-    Ok(Qwen3AsrDecodePrompt {
+    Ok(LlmDecodePrompt {
         token_ids,
         audio_pad_start_index,
         audio_pad_count: audio_group_count,

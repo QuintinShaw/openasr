@@ -322,7 +322,7 @@ pub(crate) fn project_fixture_tensors(
 /// enumeration: exact name-set equality both directions, then each traced
 /// read's dims must satisfy its descriptor's requirement at the precision it
 /// declares. Shared by every family whose loaders read through the GGUF
-/// tensor index (parakeet-ctc, parakeet-tdt, funasr-nano encoder half).
+/// tensor index (parakeet-tdt, funasr-nano encoder half).
 ///
 /// In-crate unit tests only; not part of the cross-crate `testing` surface.
 #[cfg(test)]

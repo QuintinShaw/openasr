@@ -182,19 +182,6 @@ fn graph_backend_matches_device(
     }
 }
 
-pub(super) fn native_argmax_first_op_supported_for_name(
-    backend: GgmlCpuGraphBackend,
-    backend_name: &str,
-) -> bool {
-    crate::ggml_runtime::backend::devices_for_operator_support()
-        .into_iter()
-        .any(|device| {
-            device.name == backend_name
-                && graph_backend_matches_device(backend, &device)
-                && device.supports_argmax_first()
-        })
-}
-
 pub(super) fn native_argmax_first_op_supported_by_guard(backend: &GgmlBackendGuard) -> bool {
     let device = unsafe { ffi::ggml_backend_get_device(backend.raw.as_ptr()) };
     NonNull::new(device).is_some_and(crate::ggml_runtime::backend::device_supports_argmax_first)
@@ -203,7 +190,7 @@ pub(super) fn native_argmax_first_op_supported_by_guard(backend: &GgmlBackendGua
 /// Resolved, request-scoped execution input handed down to family code as an
 /// explicit value -- a required field on the work object that reaches family
 /// code (`GgmlAsrExecutionViewRequest`, `GgmlAsrStreamingSessionRequest`, and the
-/// serve-batch job types), never a thread-local. Computed once, from the
+/// worker jobs), never a thread-local. Computed once, from the
 /// family's declared [`AutoGpuPolicy`] and the request's own
 /// `backend_preference` field (see [`Self::resolve`]), so every graph-build
 /// call site reads the identical value from the object it was already given

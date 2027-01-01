@@ -10,13 +10,15 @@ import subprocess
 import tempfile
 import tomllib
 import shutil
+import sys
 
 import backend_catalog as catalog
 import gh_release
 import qualification_manifest as qualification
 import release_completeness as release
 import release_metadata as metadata
-from preview_backend_catalog_0493 import _verified_catalog
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "publish-model" / "scripts"))
+from check_catalog_consistency import check_manifest_binding
 
 
 def require(condition, message):
@@ -63,7 +65,7 @@ def policy(target, commit=None):
 REVIEW_ONLY = frozenset({
     POLICY,
     "README.md",
-    "RELEASING.md",
+    "docs/RELEASING.md",
     ".github/workflows/deploy-catalog.yml",
     "scripts/deploy-catalog-edgeone.sh",
     "tooling/release-manifest/README.md",
@@ -193,6 +195,13 @@ def check_inputs(source, target, commits, row, *, host_surface=None):
     validate_review(review, review_inputs(commits[target], target, row), commits[source], target,
                     {k: v for k, v in entries.items() if v["version"] == source})
     return before, after, review
+
+
+def _verified_catalog(path: Path, signature: Path) -> dict:
+    check_manifest_binding(
+        label=str(path), catalog_path=path, manifest_path=signature, allow_dev_key=False,
+    )
+    return json.loads(path.read_bytes())
 
 
 def current_catalog(work):

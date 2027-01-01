@@ -1575,27 +1575,6 @@ impl DeviceMemoryBrokerSet {
             .unwrap_or(0)
     }
 
-    /// Diagnostic snapshot of every physical-domain ledger row. Receipts
-    /// compare against this map; admission never reads it.
-    #[allow(dead_code)]
-    pub(crate) fn ledger_snapshot(&self) -> BTreeMap<MemoryDomainKey, DeviceMemoryUsage> {
-        self.lock_accounts()
-            .iter()
-            .map(|(domain, account)| {
-                (
-                    domain.clone(),
-                    DeviceMemoryUsage {
-                        pending_bytes: account.pending_bytes,
-                        committed_bytes: account.committed_bytes,
-                        unreclaimable_bytes: account.unreclaimable_bytes,
-                        exclusive_pending: account.exclusive_pending_children != 0,
-                        quarantined: account.quarantined,
-                    },
-                )
-            })
-            .collect()
-    }
-
     /// Diagnostic rows for one service root, split by the placement captured
     /// before admission. Receipt attestation uses this projection so equal
     /// byte totals in two execution lanes cannot cancel each other out.

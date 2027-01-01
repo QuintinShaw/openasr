@@ -20,13 +20,10 @@
 //!
 //! Family-varying semantics stay in typed descriptor facets plus narrow
 //! adapters: phrase bias is `OpenAsrPhraseBiasStrategy::Always` with the SPM
-//! encoder riding the shared [`crate::models::phrase_bias_decode`] seam;
-//! eligible batched serving goes through the shared seq2seq serve-batch owner
-//! ([`batched_decode`] is the family adapter, not a second batch loop); and
+//! encoder riding the shared [`crate::models::phrase_bias_decode`] seam; and
 //! source-language steering is the descriptor's `SelectsViaPrompt` hint,
 //! whose conditioned default is read from the facet in [`prompt`].
 
-mod batched_decode;
 pub(crate) mod capacity;
 mod decode_budget;
 mod decoder_graph;
@@ -50,7 +47,4 @@ pub(crate) use package_import::TENSOR_QUANTIZATION_CONTRACT;
 pub use package_import::{
     CohereLocalSourceError, CohereLocalSourceImportRequest, CohereLocalSourceImportRuntimeResult,
     CohereRuntimeQuantizationMode, convert_local_cohere_source_to_runtime_pack,
-};
-pub(crate) use prepared_runtime::{
-    CoherePreparedRuntime, CoherePreparedRuntimeError, build_cohere_prepared_runtime,
 };

@@ -1,5 +1,5 @@
 //! Parakeet source-to-pack mapping. Keep decoder names in the family importers.
-use super::parakeet::Parakeet;
+use super::parakeet::PARAKEET_TDT_FAMILY;
 use crate::ggml_runtime::{GgufWriteTensor, GgufWriteTensorType};
 use crate::models::local_source_import::{
     LocalSourceImportError, SafetensorsFile, encode_mapped_tensor, validate_error,
@@ -8,7 +8,7 @@ use crate::models::pack_quant::{PackQuant, TensorQuantizationContract};
 use std::collections::BTreeSet;
 
 /// `enc.blk.{i}.{suffix}` — the conformer encoder-layer convention shared with
-/// parakeet-ctc/cohere (consumed by `nn::encoder::conformer_block`).
+/// Cohere (consumed by `nn::encoder::conformer_block`).
 pub(crate) fn enc_blk(layer: usize, suffix: &str) -> String {
     format!("enc.blk.{layer}.{suffix}")
 }
@@ -38,7 +38,7 @@ pub(crate) fn mapped(target_name: String, storage: TensorStorage) -> Option<Mapp
     })
 }
 
-pub(crate) fn map_encoder(source_name: &str, variant: Parakeet) -> Option<MappedTensor> {
+pub(crate) fn map_encoder(source_name: &str) -> Option<MappedTensor> {
     if let Some(rest) = source_name.strip_prefix("encoder.subsampling.") {
         return mapped(format!("enc.sub.{rest}"), TensorStorage::F32);
     }
@@ -46,49 +46,35 @@ pub(crate) fn map_encoder(source_name: &str, variant: Parakeet) -> Option<Mapped
     let (layer, tail) = rest.split_once('.')?;
     let layer: usize = layer.parse().ok()?;
     use TensorStorage::{F16Quantizable, F32};
-    let (suffix, storage) = match (variant, tail) {
-        (_, "norm_feed_forward1.weight") => ("ff1.norm.weight", F32),
-        (_, "norm_feed_forward1.bias") => ("ff1.norm.bias", F32),
-        (_, "feed_forward1.linear1.weight") => ("ff1.up.weight", F16Quantizable),
-        (_, "feed_forward1.linear2.weight") => ("ff1.down.weight", F16Quantizable),
-        (_, "norm_self_att.weight") => ("attn.norm.weight", F32),
-        (_, "norm_self_att.bias") => ("attn.norm.bias", F32),
-        (_, "self_attn.q_proj.weight") => ("attn.q.weight", F16Quantizable),
-        (_, "self_attn.k_proj.weight") => ("attn.k.weight", F16Quantizable),
-        (_, "self_attn.v_proj.weight") => ("attn.v.weight", F16Quantizable),
-        (_, "self_attn.o_proj.weight") => ("attn.out.weight", F16Quantizable),
-        (_, "self_attn.relative_k_proj.weight") => ("attn.pos.weight", F16Quantizable),
-        // CTC uses the normal writer policy for relative biases; TDT forces f32.
-        (Parakeet::Ctc, "self_attn.bias_u") => ("attn.pos_bias_u", F16Quantizable),
-        (Parakeet::Ctc, "self_attn.bias_v") => ("attn.pos_bias_v", F16Quantizable),
-        (_, "self_attn.bias_u") => ("attn.pos_bias_u", F32),
-        (_, "self_attn.bias_v") => ("attn.pos_bias_v", F32),
-        (_, "norm_conv.weight") => ("conv.norm.weight", F32),
-        (_, "norm_conv.bias") => ("conv.norm.bias", F32),
-        (_, "conv.pointwise_conv1.weight") => ("conv.pw1.weight", F32),
-        (_, "conv.depthwise_conv.weight") => ("conv.dw.weight", F32),
-        (_, "conv.norm.weight") => ("conv.bn.weight", F32),
-        (_, "conv.norm.bias") => ("conv.bn.bias", F32),
-        (_, "conv.norm.running_mean") => ("conv.bn.mean", F32),
-        (_, "conv.norm.running_var") => ("conv.bn.var", F32),
-        (_, "conv.pointwise_conv2.weight") => ("conv.pw2.weight", F32),
-        (_, "norm_feed_forward2.weight") => ("ff2.norm.weight", F32),
-        (_, "norm_feed_forward2.bias") => ("ff2.norm.bias", F32),
-        (_, "feed_forward2.linear1.weight") => ("ff2.up.weight", F16Quantizable),
-        (_, "feed_forward2.linear2.weight") => ("ff2.down.weight", F16Quantizable),
-        (_, "norm_out.weight") => ("out.norm.weight", F32),
-        (_, "norm_out.bias") => ("out.norm.bias", F32),
-        (Parakeet::Ctc, "feed_forward1.linear1.bias") => ("ff1.up.bias", F32),
-        (Parakeet::Ctc, "feed_forward1.linear2.bias") => ("ff1.down.bias", F32),
-        (Parakeet::Ctc, "self_attn.q_proj.bias") => ("attn.q.bias", F32),
-        (Parakeet::Ctc, "self_attn.k_proj.bias") => ("attn.k.bias", F32),
-        (Parakeet::Ctc, "self_attn.v_proj.bias") => ("attn.v.bias", F32),
-        (Parakeet::Ctc, "self_attn.o_proj.bias") => ("attn.out.bias", F32),
-        (Parakeet::Ctc, "conv.pointwise_conv1.bias") => ("conv.pw1.bias", F32),
-        (Parakeet::Ctc, "conv.depthwise_conv.bias") => ("conv.dw.bias", F32),
-        (Parakeet::Ctc, "conv.pointwise_conv2.bias") => ("conv.pw2.bias", F32),
-        (Parakeet::Ctc, "feed_forward2.linear1.bias") => ("ff2.up.bias", F32),
-        (Parakeet::Ctc, "feed_forward2.linear2.bias") => ("ff2.down.bias", F32),
+    let (suffix, storage) = match tail {
+        "norm_feed_forward1.weight" => ("ff1.norm.weight", F32),
+        "norm_feed_forward1.bias" => ("ff1.norm.bias", F32),
+        "feed_forward1.linear1.weight" => ("ff1.up.weight", F16Quantizable),
+        "feed_forward1.linear2.weight" => ("ff1.down.weight", F16Quantizable),
+        "norm_self_att.weight" => ("attn.norm.weight", F32),
+        "norm_self_att.bias" => ("attn.norm.bias", F32),
+        "self_attn.q_proj.weight" => ("attn.q.weight", F16Quantizable),
+        "self_attn.k_proj.weight" => ("attn.k.weight", F16Quantizable),
+        "self_attn.v_proj.weight" => ("attn.v.weight", F16Quantizable),
+        "self_attn.o_proj.weight" => ("attn.out.weight", F16Quantizable),
+        "self_attn.relative_k_proj.weight" => ("attn.pos.weight", F16Quantizable),
+        "self_attn.bias_u" => ("attn.pos_bias_u", F32),
+        "self_attn.bias_v" => ("attn.pos_bias_v", F32),
+        "norm_conv.weight" => ("conv.norm.weight", F32),
+        "norm_conv.bias" => ("conv.norm.bias", F32),
+        "conv.pointwise_conv1.weight" => ("conv.pw1.weight", F32),
+        "conv.depthwise_conv.weight" => ("conv.dw.weight", F32),
+        "conv.norm.weight" => ("conv.bn.weight", F32),
+        "conv.norm.bias" => ("conv.bn.bias", F32),
+        "conv.norm.running_mean" => ("conv.bn.mean", F32),
+        "conv.norm.running_var" => ("conv.bn.var", F32),
+        "conv.pointwise_conv2.weight" => ("conv.pw2.weight", F32),
+        "norm_feed_forward2.weight" => ("ff2.norm.weight", F32),
+        "norm_feed_forward2.bias" => ("ff2.norm.bias", F32),
+        "feed_forward2.linear1.weight" => ("ff2.up.weight", F16Quantizable),
+        "feed_forward2.linear2.weight" => ("ff2.down.weight", F16Quantizable),
+        "norm_out.weight" => ("out.norm.weight", F32),
+        "norm_out.bias" => ("out.norm.bias", F32),
         _ => return None,
     };
     mapped(enc_blk(layer, suffix), storage)
@@ -96,15 +82,11 @@ pub(crate) fn map_encoder(source_name: &str, variant: Parakeet) -> Option<Mapped
 
 /// Reverse matrix and convolution weights and relative position biases.
 /// TDT also stores the recurrent matrices in reversed dimension order.
-pub(crate) fn normalize_weight_dims(
-    variant: Parakeet,
-    target_name: &str,
-    source_shape: &[u64],
-) -> Vec<u64> {
+pub(crate) fn normalize_weight_dims(target_name: &str, source_shape: &[u64]) -> Vec<u64> {
     let reverse = target_name.ends_with(".weight")
         || target_name.contains("pos_bias")
-        || (matches!(variant, Parakeet::Tdt)
-            && (target_name.contains("w_ih") || target_name.contains("w_hh")));
+        || target_name.contains("w_ih")
+        || target_name.contains("w_hh");
     if reverse && source_shape.len() >= 2 {
         let mut dims = source_shape.to_vec();
         dims.reverse();
@@ -128,13 +110,12 @@ pub(crate) fn quantized_tensor_type_for_tensor(
 }
 
 pub(crate) fn build_runtime_tensors(
-    variant: Parakeet,
     contract: TensorQuantizationContract,
     remap: fn(&str) -> Option<MappedTensor>,
     safetensors: &SafetensorsFile,
     quantization: PackQuant,
 ) -> Result<Vec<GgufWriteTensor>, LocalSourceImportError> {
-    let family = variant.name();
+    let family = PARAKEET_TDT_FAMILY;
     let mut seen = BTreeSet::new();
     let mut out = Vec::new();
     for tensor in &safetensors.header().tensors {
@@ -147,8 +128,7 @@ pub(crate) fn build_runtime_tensors(
                 mapped.target_name
             )));
         }
-        let target_dims =
-            normalize_weight_dims(variant, &mapped.target_name, tensor.shape.as_slice());
+        let target_dims = normalize_weight_dims(&mapped.target_name, tensor.shape.as_slice());
         let data = safetensors.tensor_data(tensor)?;
         let tensor_type = quantized_tensor_type_for_tensor(
             contract,
@@ -175,20 +155,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn projection_bias_presence_and_relative_bias_storage_are_checkpoint_specific() {
-        let bias = "encoder.layers.3.self_attn.q_proj.bias";
-        let mapped = map_encoder(bias, Parakeet::Ctc).unwrap();
-        assert_eq!(mapped.target_name, "enc.blk.3.attn.q.bias");
-        assert_eq!(mapped.storage, TensorStorage::F32);
-        assert!(map_encoder(bias, Parakeet::Tdt).is_none());
-
+    fn tdt_omits_projection_biases_and_stores_relative_biases_as_f32() {
+        assert!(map_encoder("encoder.layers.3.self_attn.q_proj.bias").is_none());
         for suffix in ["bias_u", "bias_v"] {
             let name = format!("encoder.layers.3.self_attn.{suffix}");
-            let ctc = map_encoder(&name, Parakeet::Ctc).unwrap();
-            let tdt = map_encoder(&name, Parakeet::Tdt).unwrap();
-            assert_eq!(ctc.target_name, tdt.target_name);
-            assert_eq!(ctc.storage, TensorStorage::F16Quantizable);
-            assert_eq!(tdt.storage, TensorStorage::F32);
+            let mapped = map_encoder(&name).unwrap();
+            assert_eq!(mapped.storage, TensorStorage::F32);
         }
     }
 }

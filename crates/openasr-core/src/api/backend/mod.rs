@@ -436,17 +436,71 @@ pub enum SpeakerEmbeddingPolicy {
     BestEffort,
 }
 
+/// Where an offline transcription request's audio comes from.
+///
+/// [`Self::FileWithSamples`] keeps a real source file path for display and
+/// diagnostics while decoding from already-prepared in-memory samples.
+/// [`Self::Samples`] carries no path at all, so an in-memory request cannot
+/// name a file the backend might try to open.
+#[derive(Debug, Clone, PartialEq)]
+pub enum TranscriptionInput {
+    /// Path to a real audio file; the backend reads and decodes it.
+    File(std::path::PathBuf),
+    /// Decoded 16 kHz mono f32 samples with no backing file.
+    Samples(Arc<Vec<f32>>),
+    /// A real audio file plus its already-decoded in-memory samples; the
+    /// samples are the decode source and the path stays for display/logging.
+    FileWithSamples {
+        path: std::path::PathBuf,
+        samples: Arc<Vec<f32>>,
+    },
+}
+
+impl TranscriptionInput {
+    pub fn file(path: impl Into<std::path::PathBuf>) -> Self {
+        Self::File(path.into())
+    }
+
+    pub fn samples(samples: Arc<Vec<f32>>) -> Self {
+        Self::Samples(samples)
+    }
+
+    /// The real file path, if this input names one.
+    pub fn file_path(&self) -> Option<&std::path::Path> {
+        match self {
+            Self::File(path) | Self::FileWithSamples { path, .. } => Some(path),
+            Self::Samples(_) => None,
+        }
+    }
+
+    /// Already-decoded in-memory samples, if this input carries them.
+    pub fn prepared_samples(&self) -> Option<&Arc<Vec<f32>>> {
+        match self {
+            Self::File(_) => None,
+            Self::Samples(samples) | Self::FileWithSamples { samples, .. } => Some(samples),
+        }
+    }
+
+    /// Attaches or replaces in-memory samples on this input.
+    pub fn with_prepared_samples(self, prepared_samples: Option<Arc<Vec<f32>>>) -> Self {
+        match (self, prepared_samples) {
+            (Self::File(path), Some(samples)) => Self::FileWithSamples { path, samples },
+            (Self::File(path), None) => Self::File(path),
+            (Self::Samples(_), Some(samples)) => Self::Samples(samples),
+            (Self::Samples(samples), None) => Self::Samples(samples),
+            (Self::FileWithSamples { path, .. }, Some(samples)) => {
+                Self::FileWithSamples { path, samples }
+            }
+            (Self::FileWithSamples { path, .. }, None) => Self::File(path),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct TranscriptionRequest {
-    pub input_path: std::path::PathBuf,
+    pub input: TranscriptionInput,
     pub model_id: String,
     pub model_pack_path: Option<std::path::PathBuf>,
-    /// OADP Phase 0: optional `.oadp` adapter pack to activate for this
-    /// request (CLI `--adapter`). The native executor validates it fail-closed
-    /// against the executing base pack; families without a concrete adapter
-    /// binding strategy hard-error.
-    /// `None` leaves the server-side `OPENASR_ADAPTER` env surface in charge.
-    pub adapter_path: Option<std::path::PathBuf>,
     pub language: Option<String>,
     pub task: Option<TranscriptionTask>,
     pub prompt: Option<String>,
@@ -454,9 +508,6 @@ pub struct TranscriptionRequest {
     pub phrase_bias: Option<PhraseBiasConfig>,
     pub inference_threads: Option<u16>,
     pub execution_target: Option<ExecutionTarget>,
-    /// Server-owned upper bound for concurrent native sessions of this model.
-    /// `None` keeps non-server callers serial.
-    pub serve_batch_max_native_sessions: Option<usize>,
     pub word_timestamps: bool,
     /// Opt-in refinement tier (`--word-timestamps=aligned` / API
     /// `word_timestamps_mode=aligned`): after the family's own decode produces
@@ -541,17 +592,6 @@ pub struct TranscriptionRequest {
     /// genuinely unknown, never guessed, and never the *file name* or any
     /// other path component -- extension only.
     pub source_container: Option<String>,
-    /// Ready-to-decode 16 kHz mono f32 samples already resident in memory,
-    /// set when `prepare_audio_input`'s in-process symphonia decode path
-    /// produced them directly (see `crate::audio::PreparedAudioInput::
-    /// shared_samples`). When `Some`, the native backend decodes straight
-    /// from these samples instead of re-reading `input_path` from disk --
-    /// `input_path` is still populated in that case (for display/logging and
-    /// the mock backend's placeholder text), it just is not the actual
-    /// decode source. `None` for the WAV-passthrough and external
-    /// ffmpeg/afconvert conversion paths, and for any caller that built this
-    /// request without going through `prepare_audio_input` at all.
-    pub prepared_samples: Option<Arc<Vec<f32>>>,
     /// Cancel/pause/resume control and request id for this decode, carried
     /// explicitly rather than through the (removed) thread-local
     /// transcription control -- see [`crate::RequestExecutionContext`].
@@ -564,10 +604,9 @@ pub struct TranscriptionRequest {
 impl TranscriptionRequest {
     pub fn new(input_path: impl Into<std::path::PathBuf>, model_id: impl Into<String>) -> Self {
         Self {
-            input_path: input_path.into(),
+            input: TranscriptionInput::file(input_path),
             model_id: model_id.into(),
             model_pack_path: None,
-            adapter_path: None,
             language: None,
             task: None,
             prompt: None,
@@ -575,7 +614,6 @@ impl TranscriptionRequest {
             phrase_bias: None,
             inference_threads: None,
             execution_target: None,
-            serve_batch_max_native_sessions: None,
             word_timestamps: false,
             word_timestamps_refine: false,
             timeline_precision: crate::subtitle::TimelinePrecisionPolicy::Auto,
@@ -594,7 +632,6 @@ impl TranscriptionRequest {
             source_sample_rate_hz: None,
             source_channels: None,
             source_container: None,
-            prepared_samples: None,
             execution_context: Arc::new(crate::RequestExecutionContext::uncancellable(
                 "TranscriptionRequest::new()'s pre-opt-in default; a caller needing \
                  cancellation attaches a real context via with_execution_context",
@@ -624,9 +661,9 @@ impl TranscriptionRequest {
     }
 
     /// Attaches in-memory samples so the native backend can skip re-reading
-    /// `input_path` from disk -- see the field's doc comment.
+    /// a file from disk -- see [`TranscriptionInput`].
     pub fn with_prepared_samples(mut self, prepared_samples: Option<Arc<Vec<f32>>>) -> Self {
-        self.prepared_samples = prepared_samples;
+        self.input = self.input.with_prepared_samples(prepared_samples);
         self
     }
 
@@ -696,14 +733,6 @@ impl TranscriptionRequest {
         self
     }
 
-    pub fn with_serve_batch_max_native_sessions(
-        mut self,
-        max_native_sessions: Option<usize>,
-    ) -> Self {
-        self.serve_batch_max_native_sessions = max_native_sessions;
-        self
-    }
-
     pub fn with_word_timestamps(mut self, word_timestamps: bool) -> Self {
         self.word_timestamps = word_timestamps;
         self
@@ -734,11 +763,6 @@ impl TranscriptionRequest {
 
     pub fn with_model_pack_path(mut self, model_pack_path: Option<std::path::PathBuf>) -> Self {
         self.model_pack_path = model_pack_path;
-        self
-    }
-
-    pub fn with_adapter_path(mut self, adapter_path: Option<std::path::PathBuf>) -> Self {
-        self.adapter_path = adapter_path;
         self
     }
 
@@ -1434,10 +1458,6 @@ pub enum BackendError {
     )]
     PhraseBiasNotSupported { backend: &'static str },
     #[error(
-        "Adapter packs (--adapter / .oadp) are not supported by the {backend} backend.\nThe request was rejected instead of silently ignoring the adapter."
-    )]
-    AdapterNotSupported { backend: &'static str },
-    #[error(
         "Phrase bias / hotword boosting is not supported by the '{model_family}' native model family ({adapter}).\nThe request was rejected instead of silently ignoring phrase_bias."
     )]
     PhraseBiasUnsupportedByModel {
@@ -1480,10 +1500,6 @@ pub enum BackendError {
     ExecutionDeviceNotAddressable { detail: String },
     #[error("Native ASR execution device failed to initialize: {detail}")]
     ExecutionDeviceInitFailed { detail: String },
-    #[error(
-        "Native ASR Core serve-batch decode is temporarily unavailable: {reason}\nThis is a transient condition; retry the request."
-    )]
-    ServeBatchUnavailable { reason: String, retryable: bool },
     #[error(
         "Native ASR Core transcription was canceled before completion.\nThe already-decoded portion was discarded; no partial transcript is returned."
     )]

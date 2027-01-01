@@ -2,12 +2,9 @@ use super::*;
 
 use crate::models::device_greedy_token::device_top1_token_id;
 
-fn validate_top1_token_id(
-    token_id: i32,
-    vocab_size: usize,
-) -> Result<u32, Qwen3AsrLlmLogitsHeadError> {
+fn validate_top1_token_id(token_id: i32, vocab_size: usize) -> Result<u32, LlmLogitsHeadError> {
     if token_id < 0 || token_id as usize >= vocab_size {
-        return Err(Qwen3AsrLlmLogitsHeadError::InvalidTop1Token {
+        return Err(LlmLogitsHeadError::InvalidTop1Token {
             token_id,
             vocab_size,
         });
@@ -15,7 +12,7 @@ fn validate_top1_token_id(
     Ok(token_id as u32)
 }
 
-impl Qwen3AsrLlmLogitsHead {
+impl LlmLogitsHead {
     pub(crate) fn mapped_output_weight_payload(&self) -> Option<&GgufOwnedWeightTensorPayload> {
         match &self.ggml_output_weight.as_ref()?.payload {
             LogitsWeightPayload::Mapped(payload) => Some(payload),
@@ -26,15 +23,15 @@ impl Qwen3AsrLlmLogitsHead {
     pub(crate) fn compute_top1_token_for_last_hidden(
         &self,
         hidden: &[f32],
-    ) -> Result<u32, Qwen3AsrLlmLogitsHeadError> {
+    ) -> Result<u32, LlmLogitsHeadError> {
         if hidden.len() != self.d_model {
-            return Err(Qwen3AsrLlmLogitsHeadError::InvalidHiddenStateShape {
+            return Err(LlmLogitsHeadError::InvalidHiddenStateShape {
                 got: hidden.len(),
                 expected: self.d_model,
             });
         }
         if hidden.iter().any(|value| !value.is_finite()) {
-            return Err(Qwen3AsrLlmLogitsHeadError::NonFiniteInputs);
+            return Err(LlmLogitsHeadError::NonFiniteInputs);
         }
 
         let logits = self.compute_logits_for_last_hidden(hidden)?;
@@ -46,11 +43,11 @@ impl Qwen3AsrLlmLogitsHead {
                 best_index = index;
             }
         }
-        u32::try_from(best_index).map_err(|_| Qwen3AsrLlmLogitsHeadError::AllocationOverflow)
+        u32::try_from(best_index).map_err(|_| LlmLogitsHeadError::AllocationOverflow)
     }
 }
 
-impl Qwen3AsrLlmLogitsHeadRuntime {
+impl LlmLogitsHeadRuntime {
     pub(crate) fn reused_logits_row_count_for_test(&self) -> Option<usize> {
         self.executor
             .as_ref()
@@ -68,22 +65,22 @@ impl Qwen3AsrLlmLogitsHeadRuntime {
 
     pub(crate) fn compute_top1_token_for_last_hidden(
         &mut self,
-        head: &Qwen3AsrLlmLogitsHead,
+        head: &LlmLogitsHead,
         hidden: &[f32],
-    ) -> Result<u32, Qwen3AsrLlmLogitsHeadError> {
+    ) -> Result<u32, LlmLogitsHeadError> {
         self.validate_head(head)?;
         if let Some(executor) = self.executor.as_mut() {
             if hidden.len() != head.d_model {
-                return Err(Qwen3AsrLlmLogitsHeadError::InvalidHiddenStateShape {
+                return Err(LlmLogitsHeadError::InvalidHiddenStateShape {
                     got: hidden.len(),
                     expected: head.d_model,
                 });
             }
             if hidden.iter().any(|value| !value.is_finite()) {
-                return Err(Qwen3AsrLlmLogitsHeadError::NonFiniteInputs);
+                return Err(LlmLogitsHeadError::NonFiniteInputs);
             }
             let token_id = executor.compute_top1(hidden).map_err(|source| {
-                Qwen3AsrLlmLogitsHeadError::GgmlGraphFailed {
+                LlmLogitsHeadError::GgmlGraphFailed {
                     reason: source.to_string(),
                 }
             })?;
@@ -94,29 +91,29 @@ impl Qwen3AsrLlmLogitsHeadRuntime {
 
     pub(crate) fn compute_top1_tokens_for_hidden_rows(
         &mut self,
-        head: &Qwen3AsrLlmLogitsHead,
+        head: &LlmLogitsHead,
         hidden: &[f32],
         row_count: usize,
-    ) -> Result<Vec<u32>, Qwen3AsrLlmLogitsHeadError> {
+    ) -> Result<Vec<u32>, LlmLogitsHeadError> {
         self.validate_head(head)?;
         let expected_hidden = head
             .d_model
             .checked_mul(row_count)
-            .ok_or(Qwen3AsrLlmLogitsHeadError::AllocationOverflow)?;
+            .ok_or(LlmLogitsHeadError::AllocationOverflow)?;
         if row_count == 0 || hidden.len() != expected_hidden {
-            return Err(Qwen3AsrLlmLogitsHeadError::InvalidHiddenRowsShape {
+            return Err(LlmLogitsHeadError::InvalidHiddenRowsShape {
                 got: hidden.len(),
                 row_count,
                 hidden_size: head.d_model,
             });
         }
         if hidden.iter().any(|value| !value.is_finite()) {
-            return Err(Qwen3AsrLlmLogitsHeadError::NonFiniteInputs);
+            return Err(LlmLogitsHeadError::NonFiniteInputs);
         }
         if let Some(executor) = self.executor.as_mut() {
             let token_ids = executor
                 .compute_top1_rows(hidden, row_count)
-                .map_err(|source| Qwen3AsrLlmLogitsHeadError::GgmlGraphFailed {
+                .map_err(|source| LlmLogitsHeadError::GgmlGraphFailed {
                     reason: source.to_string(),
                 })?;
             return token_ids
@@ -128,9 +125,9 @@ impl Qwen3AsrLlmLogitsHeadRuntime {
         let expected = head
             .vocab_size
             .checked_mul(row_count)
-            .ok_or(Qwen3AsrLlmLogitsHeadError::AllocationOverflow)?;
+            .ok_or(LlmLogitsHeadError::AllocationOverflow)?;
         if logits.len() != expected {
-            return Err(Qwen3AsrLlmLogitsHeadError::InvalidLogitsRowsShape {
+            return Err(LlmLogitsHeadError::InvalidLogitsRowsShape {
                 got: logits.len(),
                 row_count,
                 vocab_size: head.vocab_size,
@@ -147,14 +144,13 @@ impl Qwen3AsrLlmLogitsHeadRuntime {
                         best_value = value;
                     }
                 }
-                u32::try_from(best_index)
-                    .map_err(|_| Qwen3AsrLlmLogitsHeadError::AllocationOverflow)
+                u32::try_from(best_index).map_err(|_| LlmLogitsHeadError::AllocationOverflow)
             })
             .collect()
     }
 }
 
-impl Qwen3AsrLlmLogitsHeadGraphExecutor {
+impl LlmLogitsHeadGraphExecutor {
     fn compute_top1(&mut self, hidden: &[f32]) -> Result<i32, GgmlCpuGraphError> {
         if hidden.len() != self.d_model {
             return Err(GgmlCpuGraphError::UnsupportedInputs {

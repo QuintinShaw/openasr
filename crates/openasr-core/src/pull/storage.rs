@@ -28,7 +28,7 @@ use super::{PullError, download_policy::PullOptions, http_download::DOWNLOAD_BUF
 pub(super) struct PullTarget {
     pub(super) model_id: String,
     /// Present only for targets resolved from a signed catalog. Explicit
-    /// legacy-store migration has no catalog assertion to invent; it trusts
+    /// Explicit local admission has no catalog assertion to invent; it trusts
     /// the route already proven from its admitted bytes.
     pub(super) expected_catalog_family_id: Option<String>,
     pub(super) display_name: String,
@@ -65,25 +65,8 @@ pub(super) fn ensure_storage_dir_within_root(
     paths: &PullPaths,
 ) -> Result<(), PullError> {
     let root = models_root(home);
-    let legacy_model_dir = root.join(
-        paths
-            .installed_meta_path
-            .parent()
-            .and_then(Path::file_name)
-            .and_then(|name| name.to_str())
-            .unwrap_or_default(),
-    );
-    let legacy_quant_dir = legacy_model_dir.join(
-        paths
-            .installed_meta_path
-            .file_stem()
-            .and_then(|name| name.to_str())
-            .unwrap_or_default(),
-    );
     for path in [
         &root,
-        legacy_model_dir.as_path(),
-        legacy_quant_dir.as_path(),
         paths.dir.as_path(),
         paths.partial_path.parent().expect("partial has parent"),
         paths.installed_meta_path.parent().expect("ref has parent"),

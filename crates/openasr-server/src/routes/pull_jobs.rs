@@ -367,99 +367,90 @@ pub(crate) async fn queue_catalog_pull(
     from: Option<PathBuf>,
     license_accepted: bool,
 ) -> Result<(StatusCode, PullJobSnapshot), ApiError> {
-    let home = distribution.openasr_home()?;
-    let catalog = load_catalog_for_optional_source(distribution.catalog_source(), &home)
+    blocking_request(move || {
+        let home = distribution.openasr_home()?;
+        let catalog = load_catalog_for_optional_source(distribution.catalog_source(), &home)
+            .map_err(ApiError::Catalog)?;
+        let resolved = resolve_catalog_pull(
+            &catalog,
+            &CatalogPullRequest {
+                reference,
+                quant,
+                size,
+            },
+        )
         .map_err(ApiError::Catalog)?;
-    let resolved = resolve_catalog_pull(
-        &catalog,
-        &CatalogPullRequest {
-            reference,
-            quant,
-            size,
-        },
-    )
-    .map_err(ApiError::Catalog)?;
 
-    ensure_explicit_model_license_acceptance(&resolved, license_accepted)?;
+        ensure_explicit_model_license_acceptance(&resolved, license_accepted)?;
 
-    if let Some(snapshot) = distribution.nonterminal_snapshot_for_pull(&resolved) {
-        // An install click doubles as the resume decision for a
-        // restart-interrupted job: the daemon no longer auto-resumes at
-        // startup (downloads stay user-consented), so a coalesced `Queued`
-        // snapshot with no live worker would otherwise sit forever. The
-        // user asking to install this exact pull IS the consent to resume
-        // it; live (worker-backed) jobs are returned untouched.
-        if snapshot.state == PullJobState::Queued && !distribution.is_job_active(&snapshot.job_id) {
-            distribution.spawn_restart_resume_job(snapshot.clone())?;
+        if let Some(snapshot) = distribution.nonterminal_snapshot_for_pull(&resolved) {
+            // An install click doubles as the resume decision for a
+            // restart-interrupted job: the daemon no longer auto-resumes at
+            // startup (downloads stay user-consented), so a coalesced `Queued`
+            // snapshot with no live worker would otherwise sit forever. The
+            // user asking to install this exact pull IS the consent to resume
+            // it; live (worker-backed) jobs are returned untouched.
+            if snapshot.state == PullJobState::Queued
+                && !distribution.is_job_active(&snapshot.job_id)
+            {
+                distribution.spawn_restart_resume_job(snapshot.clone())?;
+            }
+            return Ok((StatusCode::ACCEPTED, snapshot));
         }
-        return Ok((StatusCode::ACCEPTED, snapshot));
-    }
 
-    let job_id = distribution.next_job_id();
-    if let Some(pack) = matching_installed_pack(&home, &resolved).map_err(ApiError::Pull)? {
-        let snapshot =
-            PullJobSnapshot::already_installed(job_id, &resolved, pack, license_accepted);
+        let job_id = distribution.next_job_id();
+        if let Some(pack) = matching_installed_pack(&home, &resolved).map_err(ApiError::Pull)? {
+            let snapshot =
+                PullJobSnapshot::already_installed(job_id, &resolved, pack, license_accepted);
+            distribution.insert_job(snapshot.clone())?;
+            return Ok((StatusCode::OK, snapshot));
+        }
+
+        let source_path = from.map(resolve_local_pull_source_path).transpose()?;
+        let snapshot = PullJobSnapshot::queued(
+            job_id.clone(),
+            &resolved,
+            source_path.clone(),
+            license_accepted,
+        );
         distribution.insert_job(snapshot.clone())?;
-        return Ok((StatusCode::OK, snapshot));
-    }
-
-    let source_path = from.map(resolve_local_pull_source_path).transpose()?;
-    let snapshot = PullJobSnapshot::queued(
-        job_id.clone(),
-        &resolved,
-        source_path.clone(),
-        license_accepted,
-    );
-    distribution.insert_job(snapshot.clone())?;
-    let cancel_flag = Arc::new(AtomicBool::new(false));
-    let pause_flag = Arc::new(AtomicBool::new(false));
-    spawn_pull_job(
-        distribution,
-        job_id,
-        home,
-        resolved,
-        source_path,
-        cancel_flag,
-        pause_flag,
-    );
-    Ok((StatusCode::ACCEPTED, snapshot))
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let pause_flag = Arc::new(AtomicBool::new(false));
+        spawn_pull_job(
+            distribution,
+            job_id,
+            home,
+            resolved,
+            source_path,
+            cancel_flag,
+            pause_flag,
+        );
+        Ok((StatusCode::ACCEPTED, snapshot))
+    })
+    .await
 }
 
 pub(crate) fn ensure_explicit_model_license_acceptance(
     resolved: &ResolvedCatalogPull,
     accepted: bool,
 ) -> Result<(), ApiError> {
-    match model_install_license_decision(&resolved.license_class, accepted) {
-        ModelInstallLicenseDecision::Allowed => Ok(()),
-        ModelInstallLicenseDecision::Unsupported => Err(ApiError::BadRequest(format!(
-            "Model '{}' has an unsupported license class and cannot be installed by this OpenASR version.",
-            resolved.model_id
-        ))),
-        ModelInstallLicenseDecision::ExplicitAcceptanceRequired
-            if resolved.license_class == LicenseClass::Noncommercial =>
-        {
-            Err(ApiError::BadRequest(format!(
-                "Model '{}' is licensed for non-commercial use only ({}). Review {} and retry with accept_license=true.",
-                resolved.model_id, resolved.license, resolved.license_url
-            )))
-        }
-        ModelInstallLicenseDecision::ExplicitAcceptanceRequired => {
-            Err(ApiError::BadRequest(format!(
-                "Model '{}' requires accepting the vendor license before installation. Review {} and retry with accept_license=true.",
-                resolved.model_id, resolved.license_url
-            )))
-        }
+    if let Some(reason) = openasr_core::model_install_license_refusal(resolved, accepted, None) {
+        return Err(ApiError::BadRequest(reason));
     }
+    Ok(())
 }
 
 pub(crate) async fn pull_job(
     AxumPath(job_id): AxumPath<String>,
     Extension(distribution): Extension<DistributionContext>,
 ) -> Result<Json<PullJobSnapshot>, ApiError> {
-    let snapshot = distribution
-        .snapshot(&job_id)
-        .ok_or_else(|| ApiError::NotFound(format!("Pull job not found: {job_id}")))?;
-    Ok(Json(snapshot))
+    blocking_request(move || {
+        let snapshot = distribution
+            .snapshot(&job_id)
+            .ok_or_else(|| ApiError::NotFound(format!("Pull job not found: {job_id}")))?;
+        Ok(Json(snapshot))
+    })
+    .await
 }
 
 /// Lists currently non-terminal pull jobs so a client that lost its in-memory
@@ -473,10 +464,13 @@ pub(crate) async fn pull_job(
 /// request after a restart.
 pub(crate) async fn list_pull_jobs(
     Extension(distribution): Extension<DistributionContext>,
-) -> Json<PullJobsListResponse> {
-    Json(PullJobsListResponse {
-        jobs: distribution.nonterminal_snapshots(),
+) -> Result<Json<PullJobsListResponse>, ApiError> {
+    blocking_request(move || {
+        Ok(Json(PullJobsListResponse {
+            jobs: distribution.nonterminal_snapshots(),
+        }))
     })
+    .await
 }
 
 #[derive(Debug, Serialize)]
@@ -518,130 +512,139 @@ pub(crate) async fn cancel_pull_job(
     AxumPath(job_id): AxumPath<String>,
     Extension(distribution): Extension<DistributionContext>,
 ) -> Result<Response, ApiError> {
-    let snapshot = distribution
-        .snapshot(&job_id)
-        .ok_or_else(|| ApiError::NotFound(format!("Pull job not found: {job_id}")))?;
-    if snapshot.state.is_terminal() {
-        return Ok((StatusCode::OK, Json(snapshot)).into_response());
-    }
-    if !distribution.cancel_job(&job_id) {
-        // No live worker to signal. A non-terminal job without a worker is
-        // a restart-interrupted download (Queued) or a paused one: nothing
-        // is downloading for it, so settle the terminal state directly
-        // instead of failing the cancel. A worker racing into existence
-        // between the two checks still gets caught by the spawn-side
-        // terminal-state guard in `spawn_pull_job_registered`.
-        if distribution.is_job_active(&job_id) {
-            return Err(ApiError::BadRequest(format!(
-                "Pull job '{job_id}' is not currently cancelable."
-            )));
+    blocking_request(move || {
+        let snapshot = distribution
+            .snapshot(&job_id)
+            .ok_or_else(|| ApiError::NotFound(format!("Pull job not found: {job_id}")))?;
+        if snapshot.state.is_terminal() {
+            return Ok((StatusCode::OK, Json(snapshot)).into_response());
+        }
+        if !distribution.cancel_job(&job_id) {
+            // No live worker to signal. A non-terminal job without a worker is
+            // a restart-interrupted download (Queued) or a paused one: nothing
+            // is downloading for it, so settle the terminal state directly
+            // instead of failing the cancel. A worker racing into existence
+            // between the two checks still gets caught by the spawn-side
+            // terminal-state guard in `spawn_pull_job_registered`.
+            if distribution.is_job_active(&job_id) {
+                return Err(ApiError::BadRequest(format!(
+                    "Pull job '{job_id}' is not currently cancelable."
+                )));
+            }
+            distribution.update_job(&job_id, |snapshot| {
+                snapshot.state = PullJobState::Canceled;
+                snapshot.control_requested = None;
+                snapshot.speed_bps = None;
+                snapshot.eta_s = None;
+                snapshot.error = Some("Pull job was canceled.".to_string());
+            })?;
+            let snapshot = distribution
+                .snapshot(&job_id)
+                .ok_or_else(|| ApiError::NotFound(format!("Pull job not found: {job_id}")))?;
+            return Ok((StatusCode::OK, Json(snapshot)).into_response());
         }
         distribution.update_job(&job_id, |snapshot| {
-            snapshot.state = PullJobState::Canceled;
-            snapshot.control_requested = None;
-            snapshot.speed_bps = None;
-            snapshot.eta_s = None;
-            snapshot.error = Some("Pull job was canceled.".to_string());
+            snapshot.control_requested = Some(PullControlRequest::Cancel);
+            snapshot.error = Some("Cancellation requested.".to_string());
         })?;
         let snapshot = distribution
             .snapshot(&job_id)
             .ok_or_else(|| ApiError::NotFound(format!("Pull job not found: {job_id}")))?;
-        return Ok((StatusCode::OK, Json(snapshot)).into_response());
-    }
-    distribution.update_job(&job_id, |snapshot| {
-        snapshot.control_requested = Some(PullControlRequest::Cancel);
-        snapshot.error = Some("Cancellation requested.".to_string());
-    })?;
-    let snapshot = distribution
-        .snapshot(&job_id)
-        .ok_or_else(|| ApiError::NotFound(format!("Pull job not found: {job_id}")))?;
-    Ok((StatusCode::ACCEPTED, Json(snapshot)).into_response())
+        Ok((StatusCode::ACCEPTED, Json(snapshot)).into_response())
+    })
+    .await
 }
 
 pub(crate) async fn pause_pull_job(
     AxumPath(job_id): AxumPath<String>,
     Extension(distribution): Extension<DistributionContext>,
 ) -> Result<Response, ApiError> {
-    let snapshot = distribution
-        .snapshot(&job_id)
-        .ok_or_else(|| ApiError::NotFound(format!("Pull job not found: {job_id}")))?;
-    if snapshot.state == PullJobState::Paused || snapshot.state.is_terminal() {
-        return Ok((StatusCode::OK, Json(snapshot)).into_response());
-    }
-    if !distribution.pause_job(&job_id) {
-        return Err(ApiError::BadRequest(format!(
-            "Pull job '{job_id}' is not currently pausable."
-        )));
-    }
-    distribution.update_job(&job_id, |snapshot| {
-        snapshot.control_requested = Some(PullControlRequest::Pause);
-        snapshot.error = Some("Pause requested.".to_string());
-    })?;
-    let snapshot = distribution
-        .snapshot(&job_id)
-        .ok_or_else(|| ApiError::NotFound(format!("Pull job not found: {job_id}")))?;
-    Ok((StatusCode::ACCEPTED, Json(snapshot)).into_response())
+    blocking_request(move || {
+        let snapshot = distribution
+            .snapshot(&job_id)
+            .ok_or_else(|| ApiError::NotFound(format!("Pull job not found: {job_id}")))?;
+        if snapshot.state == PullJobState::Paused || snapshot.state.is_terminal() {
+            return Ok((StatusCode::OK, Json(snapshot)).into_response());
+        }
+        if !distribution.pause_job(&job_id) {
+            return Err(ApiError::BadRequest(format!(
+                "Pull job '{job_id}' is not currently pausable."
+            )));
+        }
+        distribution.update_job(&job_id, |snapshot| {
+            snapshot.control_requested = Some(PullControlRequest::Pause);
+            snapshot.error = Some("Pause requested.".to_string());
+        })?;
+        let snapshot = distribution
+            .snapshot(&job_id)
+            .ok_or_else(|| ApiError::NotFound(format!("Pull job not found: {job_id}")))?;
+        Ok((StatusCode::ACCEPTED, Json(snapshot)).into_response())
+    })
+    .await
 }
 
 pub(crate) async fn resume_pull_job(
     AxumPath(job_id): AxumPath<String>,
     Extension(distribution): Extension<DistributionContext>,
 ) -> Result<Response, ApiError> {
-    let snapshot = distribution
-        .snapshot(&job_id)
-        .ok_or_else(|| ApiError::NotFound(format!("Pull job not found: {job_id}")))?;
-    if snapshot.state.is_terminal() {
-        return Ok((StatusCode::OK, Json(snapshot)).into_response());
-    }
-    if snapshot.state != PullJobState::Paused {
-        // Restart-interrupted jobs (the daemon no longer auto-resumes them
-        // at startup) sit in a restart-resumable state with no live worker.
-        // This route is the client's explicit resume decision for them.
-        if distribution.is_job_active(&job_id) {
-            // A worker IS attached (e.g. a concurrent resume won the race,
-            // or the job merely looks queued while waiting on the pull
-            // semaphore): already downloading, attach-only -- never spawn
-            // a second, competing worker.
-            let snapshot = distribution
-                .snapshot(&job_id)
-                .ok_or_else(|| ApiError::NotFound(format!("Pull job not found: {job_id}")))?;
-            return Ok((StatusCode::OK, Json(snapshot)).into_response());
-        }
-        if !snapshot.state.is_restart_resumable() {
-            return Err(ApiError::BadRequest(format!(
-                "Pull job '{job_id}' is not resumable."
-            )));
-        }
-        distribution.spawn_restart_resume_job(snapshot.clone())?;
+    blocking_request(move || {
         let snapshot = distribution
             .snapshot(&job_id)
             .ok_or_else(|| ApiError::NotFound(format!("Pull job not found: {job_id}")))?;
-        return Ok((StatusCode::ACCEPTED, Json(snapshot)).into_response());
-    }
+        if snapshot.state.is_terminal() {
+            return Ok((StatusCode::OK, Json(snapshot)).into_response());
+        }
+        if snapshot.state != PullJobState::Paused {
+            // Restart-interrupted jobs (the daemon no longer auto-resumes them
+            // at startup) sit in a restart-resumable state with no live worker.
+            // This route is the client's explicit resume decision for them.
+            if distribution.is_job_active(&job_id) {
+                // A worker IS attached (e.g. a concurrent resume won the race,
+                // or the job merely looks queued while waiting on the pull
+                // semaphore): already downloading, attach-only -- never spawn
+                // a second, competing worker.
+                let snapshot = distribution
+                    .snapshot(&job_id)
+                    .ok_or_else(|| ApiError::NotFound(format!("Pull job not found: {job_id}")))?;
+                return Ok((StatusCode::OK, Json(snapshot)).into_response());
+            }
+            if !snapshot.state.is_restart_resumable() {
+                return Err(ApiError::BadRequest(format!(
+                    "Pull job '{job_id}' is not resumable."
+                )));
+            }
+            distribution.spawn_restart_resume_job(snapshot.clone())?;
+            let snapshot = distribution
+                .snapshot(&job_id)
+                .ok_or_else(|| ApiError::NotFound(format!("Pull job not found: {job_id}")))?;
+            return Ok((StatusCode::ACCEPTED, Json(snapshot)).into_response());
+        }
 
-    let home = distribution.openasr_home()?;
-    let resolved = resolved_pull_from_snapshot(&snapshot)?;
-    let source_path = snapshot.source_path.clone();
-    distribution.update_job(&job_id, |stored| {
-        stored.state = PullJobState::Queued;
-        stored.error = None;
-        stored.control_requested = None;
-    })?;
-    let snapshot = distribution
-        .snapshot(&job_id)
-        .ok_or_else(|| ApiError::NotFound(format!("Pull job not found: {job_id}")))?;
-    let cancel_flag = Arc::new(AtomicBool::new(false));
-    let pause_flag = Arc::new(AtomicBool::new(false));
-    spawn_pull_job(
-        distribution,
-        job_id,
-        home,
-        resolved,
-        source_path,
-        cancel_flag,
-        pause_flag,
-    );
-    Ok((StatusCode::ACCEPTED, Json(snapshot)).into_response())
+        let home = distribution.openasr_home()?;
+        let resolved = resolved_pull_from_snapshot(&snapshot)?;
+        let source_path = snapshot.source_path.clone();
+        distribution.update_job(&job_id, |stored| {
+            stored.state = PullJobState::Queued;
+            stored.error = None;
+            stored.control_requested = None;
+        })?;
+        let snapshot = distribution
+            .snapshot(&job_id)
+            .ok_or_else(|| ApiError::NotFound(format!("Pull job not found: {job_id}")))?;
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let pause_flag = Arc::new(AtomicBool::new(false));
+        spawn_pull_job(
+            distribution,
+            job_id,
+            home,
+            resolved,
+            source_path,
+            cancel_flag,
+            pause_flag,
+        );
+        Ok((StatusCode::ACCEPTED, Json(snapshot)).into_response())
+    })
+    .await
 }
 
 pub(crate) fn resolved_pull_from_snapshot(
@@ -714,44 +717,43 @@ pub(crate) fn spawn_pull_job_registered(
     let limiter = pull_limiter_for_home(&home);
     task::spawn(async move {
         let Ok(permit) = limiter.acquire_owned().await else {
-            fail_queued_pull_job(
-                &distribution,
-                &job_id,
-                "Pull scheduler was closed before this job could start.",
-            );
-            distribution.clear_active_job(&job_id);
+            finish_failed_pull_task(
+                distribution,
+                job_id,
+                "Pull scheduler was closed before this job could start.".to_string(),
+            )
+            .await;
             return;
         };
-        if cancel_flag.load(Ordering::SeqCst) {
-            distribution.update_job_best_effort(&job_id, |snapshot| {
-                snapshot.state = PullJobState::Canceled;
-                snapshot.control_requested = None;
-                snapshot.speed_bps = None;
-                snapshot.eta_s = None;
-                snapshot.error = Some("Pull job was canceled before download started.".to_string());
-            });
-            distribution.clear_active_job(&job_id);
-            return;
-        }
-        // A control request can settle between the spawn decision and this
-        // task acquiring its permit -- most notably the worker-less cancel
-        // of a restart-interrupted job, which writes the terminal state
-        // directly. Never start a download for a job that is already
-        // terminal.
-        if distribution
-            .snapshot(&job_id)
-            .is_some_and(|snapshot| snapshot.state.is_terminal())
-        {
-            distribution.clear_active_job(&job_id);
-            return;
-        }
-        let blocking_distribution = distribution.clone();
-        let blocking_job_id = job_id.clone();
+        let worker_distribution = distribution.clone();
+        let worker_job_id = job_id.clone();
         let blocking = task::spawn_blocking(move || {
             let _permit = permit;
+            if cancel_flag.load(Ordering::SeqCst) {
+                worker_distribution.update_job_best_effort(&worker_job_id, |snapshot| {
+                    snapshot.state = PullJobState::Canceled;
+                    snapshot.control_requested = None;
+                    snapshot.speed_bps = None;
+                    snapshot.eta_s = None;
+                    snapshot.error =
+                        Some("Pull job was canceled before download started.".to_string());
+                });
+                return;
+            }
+            // A control request can settle between the spawn decision and this
+            // task acquiring its permit -- most notably the worker-less cancel
+            // of a restart-interrupted job, which writes the terminal state
+            // directly. Never start a download for a job that is already
+            // terminal.
+            if worker_distribution
+                .snapshot(&worker_job_id)
+                .is_some_and(|snapshot| snapshot.state.is_terminal())
+            {
+                return;
+            }
             run_pull_job(
-                blocking_distribution,
-                blocking_job_id,
+                worker_distribution,
+                worker_job_id,
                 home,
                 resolved,
                 source_path,
@@ -760,14 +762,34 @@ pub(crate) fn spawn_pull_job_registered(
             );
         });
         if let Err(error) = blocking.await {
-            fail_queued_pull_job(
-                &distribution,
-                &job_id,
-                &format!("Pull worker task failed: {error}"),
-            );
+            finish_failed_pull_task(
+                distribution,
+                job_id,
+                format!("Pull worker task failed: {error}"),
+            )
+            .await;
+        } else {
+            distribution.clear_active_job(&job_id);
         }
-        distribution.clear_active_job(&job_id);
     });
+}
+
+async fn finish_failed_pull_task(
+    distribution: DistributionContext,
+    job_id: String,
+    message: String,
+) {
+    let worker = distribution.clone();
+    let id = job_id.clone();
+    if let Err(error) = blocking_request(move || {
+        fail_queued_pull_job(&worker, &id, &message);
+        Ok::<_, ApiError>(())
+    })
+    .await
+    {
+        eprintln!("openasr-server: could not mark failed pull job: {error}");
+    }
+    distribution.clear_active_job(&job_id);
 }
 
 pub(crate) fn pull_limiter_for_home(home: &Path) -> Arc<Semaphore> {

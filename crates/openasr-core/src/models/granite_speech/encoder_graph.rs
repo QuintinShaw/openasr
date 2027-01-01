@@ -35,10 +35,6 @@
 //! post-chunking (each VAD segment stays well under the trained context), not
 //! by feeding hours of raw audio through a single decode call.
 
-#![allow(dead_code)]
-
-use std::collections::HashMap;
-
 use crate::ggml_runtime::{
     GgmlCpuGraphBackend, GgmlCpuGraphBuilder, GgmlCpuGraphConfig, GgmlCpuGraphError,
     GgmlCpuGraphRunner, GgmlCpuTensor, GgmlLoadedTensor, GgmlLoadedWeightContext, GgmlStaticTensor,
@@ -55,12 +51,6 @@ pub(crate) enum GraniteSpeechEncoderError {
     Shape { reason: String },
     #[error("granite-speech encoder missing weight tensor '{name}'")]
     MissingWeight { name: String },
-    #[error("granite-speech encoder weight '{name}' has {actual} values, expected {expected}")]
-    WeightLen {
-        name: String,
-        expected: usize,
-        actual: usize,
-    },
     #[error("granite-speech encoder weight '{name}' could not be read: {reason}")]
     WeightRead { name: String, reason: String },
     #[error("granite-speech encoder GGML backend failed at {stage}: {source}")]
@@ -98,26 +88,6 @@ pub(crate) struct GraniteSpeechEncoderConfig {
 }
 
 impl GraniteSpeechEncoderConfig {
-    /// `ibm-granite/granite-speech-4.1-2b` (identical `encoder_config` to its
-    /// `granite-4.0-1b-speech` predecessor).
-    pub(crate) fn granite_speech_4_1_2b() -> Self {
-        Self {
-            input_dim: 160,
-            hidden_dim: 1024,
-            num_layers: 16,
-            num_heads: 8,
-            dim_head: 128,
-            feedforward_mult: 4,
-            conv_kernel_size: 15,
-            conv_expansion_factor: 2,
-            context_size: 200,
-            max_pos_emb: 512,
-            output_dim: 348,
-            layer_norm_eps: 1.0e-5,
-            batch_norm_eps: 1.0e-5,
-        }
-    }
-
     fn inner_attn_dim(&self) -> usize {
         self.num_heads * self.dim_head
     }
@@ -273,18 +243,10 @@ impl GraniteSpeechEncoderRuntime {
         config: &GraniteSpeechEncoderConfig,
         features: &[f32],
         frames_in: usize,
-        capture_mid_tap: bool,
     ) -> Result<GraniteSpeechEncoderOutput, GraniteSpeechEncoderError> {
         let weights =
             build_loaded_encoder_weights(&self.loaded, &self.bn_arena, &self.bn_affines, config)?;
-        run_encoder_graph(
-            &mut self.runner,
-            config,
-            &weights,
-            features,
-            frames_in,
-            capture_mid_tap,
-        )
+        run_encoder_graph(&mut self.runner, config, &weights, features, frames_in)
     }
 
     pub(crate) fn release_transient_compute_memory(
@@ -293,22 +255,6 @@ impl GraniteSpeechEncoderRuntime {
         self.runner
             .release_transient_scheduler_working_set()
             .map_err(ggml_err("release_transient_scheduler_working_set"))
-    }
-}
-
-/// Weight source for the encoder graph: dequantized f32 tensors keyed by their
-/// HF safetensors name (`encoder.layers.{i}.attn.to_q.weight`, ...). The dev
-/// parity harness implements this directly over a `HashMap` loaded from the
-/// original `.safetensors`; the `.oasr` runtime path (a future pass) will
-/// implement it over the mmap'd GGUF tensor index instead, same as every other
-/// family's `*WeightProvider`.
-pub(crate) trait GraniteSpeechEncoderWeightProvider {
-    fn tensor(&self, name: &str) -> Option<&[f32]>;
-}
-
-impl GraniteSpeechEncoderWeightProvider for HashMap<String, Vec<f32>> {
-    fn tensor(&self, name: &str) -> Option<&[f32]> {
-        self.get(name).map(Vec::as_slice)
     }
 }
 
@@ -359,121 +305,6 @@ struct EncoderWeights<'a> {
     ctc_out_mid_b: GgmlCpuTensor<'a>,
 }
 
-struct WeightBuilder<'p> {
-    provider: &'p dyn GraniteSpeechEncoderWeightProvider,
-    uploads: Vec<(GgmlStaticTensor, &'p [f32], &'static str)>,
-    /// Host-computed values with no single provider tensor backing them (the
-    /// folded BN scale/bias); owned so the upload phase can borrow them.
-    owned_uploads: Vec<(GgmlStaticTensor, Vec<f32>, &'static str)>,
-}
-
-impl<'p> WeightBuilder<'p> {
-    fn new(provider: &'p dyn GraniteSpeechEncoderWeightProvider) -> Self {
-        Self {
-            provider,
-            uploads: Vec::new(),
-            owned_uploads: Vec::new(),
-        }
-    }
-
-    fn fetch(&self, name: &str, expected: usize) -> Result<&'p [f32], GraniteSpeechEncoderError> {
-        let data =
-            self.provider
-                .tensor(name)
-                .ok_or_else(|| GraniteSpeechEncoderError::MissingWeight {
-                    name: name.to_string(),
-                })?;
-        if data.len() != expected {
-            return Err(GraniteSpeechEncoderError::WeightLen {
-                name: name.to_string(),
-                expected,
-                actual: data.len(),
-            });
-        }
-        Ok(data)
-    }
-
-    fn w1<'a>(
-        &mut self,
-        arena: &GgmlStaticTensorArena,
-        name: &str,
-        len: usize,
-    ) -> Result<GgmlCpuTensor<'a>, GraniteSpeechEncoderError> {
-        let data = self.fetch(name, len)?;
-        let handle = arena
-            .new_tensor_1d_f32(len, "granite_speech_weight")
-            .map_err(ggml_err("weight_alloc_1d"))?;
-        self.uploads.push((handle, data, "granite_speech_weight"));
-        Ok(arena.graph_tensor(handle))
-    }
-
-    /// A 2-D `.weight` matmul operand bound as ggml `[ne0=in, ne1=out]` for
-    /// `mul_mat(w, x)` (same convention as every other family: PyTorch's
-    /// row-major `[out, in]` flat layout is byte-identical to ggml's
-    /// `ne=[in, out]`, so no transpose is needed on load).
-    fn w2<'a>(
-        &mut self,
-        arena: &GgmlStaticTensorArena,
-        name: &str,
-        ne0: usize,
-        ne1: usize,
-    ) -> Result<GgmlCpuTensor<'a>, GraniteSpeechEncoderError> {
-        let data = self.fetch(name, ne0 * ne1)?;
-        let handle = arena
-            .new_tensor_2d_f32(ne0, ne1, "granite_speech_weight")
-            .map_err(ggml_err("weight_alloc_2d"))?;
-        self.uploads.push((handle, data, "granite_speech_weight"));
-        Ok(arena.graph_tensor(handle))
-    }
-
-    /// Depthwise conv kernel: PyTorch `Conv1d(groups=channels)` weight shape
-    /// `[channels, 1, kernel]` (row-major, kernel innermost) is byte-identical
-    /// to ggml `ne=[kernel, 1, 1, channels]`.
-    fn w_dw_kernel<'a>(
-        &mut self,
-        arena: &GgmlStaticTensorArena,
-        name: &str,
-        kernel: usize,
-        channels: usize,
-    ) -> Result<GgmlCpuTensor<'a>, GraniteSpeechEncoderError> {
-        let data = self.fetch(name, kernel * channels)?;
-        let handle = arena
-            .new_tensor_4d_f32(kernel, 1, 1, channels, "granite_speech_weight")
-            .map_err(ggml_err("weight_alloc_dw"))?;
-        self.uploads.push((handle, data, "granite_speech_weight"));
-        Ok(arena.graph_tensor(handle))
-    }
-
-    fn owned_1d<'a>(
-        &mut self,
-        arena: &GgmlStaticTensorArena,
-        len: usize,
-        values: Vec<f32>,
-    ) -> Result<GgmlCpuTensor<'a>, GraniteSpeechEncoderError> {
-        debug_assert_eq!(values.len(), len);
-        let handle = arena
-            .new_tensor_1d_f32(len, "granite_speech_weight")
-            .map_err(ggml_err("weight_alloc_1d_owned"))?;
-        self.owned_uploads
-            .push((handle, values, "granite_speech_weight"));
-        Ok(arena.graph_tensor(handle))
-    }
-
-    fn upload(&self, arena: &mut GgmlStaticTensorArena) -> Result<(), GraniteSpeechEncoderError> {
-        for (handle, data, name) in &self.uploads {
-            arena
-                .set_f32_slice(*handle, data, name)
-                .map_err(ggml_err("upload_weight"))?;
-        }
-        for (handle, data, name) in &self.owned_uploads {
-            arena
-                .set_f32_slice(*handle, data, name)
-                .map_err(ggml_err("upload_weight_owned"))?;
-        }
-        Ok(())
-    }
-}
-
 /// Fold `BatchNorm1d(x) = (x - mean) / sqrt(var + eps) * gamma + beta` into a
 /// single per-channel affine `x * scale + bias`, computed once on the host so
 /// the graph applies it as a `mul` + `add` (no batchnorm op needed).
@@ -493,71 +324,6 @@ fn fold_batch_norm(
         bias[i] = beta[i] - running_mean[i] * s;
     }
     (scale, bias)
-}
-
-fn build_layer_weights<'a, 'p>(
-    arena: &GgmlStaticTensorArena,
-    builder: &mut WeightBuilder<'p>,
-    config: &GraniteSpeechEncoderConfig,
-    index: usize,
-) -> Result<ConformerLayerWeights<'a>, GraniteSpeechEncoderError> {
-    let d = config.hidden_dim;
-    let inner = config.inner_attn_dim();
-    let ffn = d * config.feedforward_mult;
-    let conv_inner = config.conv_inner_dim();
-    let kernel = config.conv_kernel_size;
-    let n_pos = 2 * config.max_pos_emb + 1;
-    let p = |suffix: &str| format!("encoder.layers.{index}.{suffix}");
-
-    let bn_gamma = builder.fetch(&p("conv.batch_norm.weight"), conv_inner)?;
-    let bn_beta = builder.fetch(&p("conv.batch_norm.bias"), conv_inner)?;
-    let bn_mean = builder.fetch(&p("conv.batch_norm.running_mean"), conv_inner)?;
-    let bn_var = builder.fetch(&p("conv.batch_norm.running_var"), conv_inner)?;
-    let (bn_scale, bn_bias) =
-        fold_batch_norm(bn_gamma, bn_beta, bn_mean, bn_var, config.batch_norm_eps);
-
-    Ok(ConformerLayerWeights {
-        ff1_norm_w: builder.w1(arena, &p("ff1.pre_norm.weight"), d)?,
-        ff1_norm_b: builder.w1(arena, &p("ff1.pre_norm.bias"), d)?,
-        ff1_up_w: builder.w2(arena, &p("ff1.up_proj.weight"), d, ffn)?,
-        ff1_up_b: builder.w1(arena, &p("ff1.up_proj.bias"), ffn)?,
-        ff1_down_w: builder.w2(arena, &p("ff1.down_proj.weight"), ffn, d)?,
-        ff1_down_b: builder.w1(arena, &p("ff1.down_proj.bias"), d)?,
-        attn_norm_w: builder.w1(arena, &p("attn.pre_norm.weight"), d)?,
-        attn_norm_b: builder.w1(arena, &p("attn.pre_norm.bias"), d)?,
-        attn_to_q_w: builder.w2(arena, &p("attn.to_q.weight"), d, inner)?,
-        attn_to_kv_w: builder.w2(arena, &p("attn.to_kv.weight"), d, 2 * inner)?,
-        attn_to_out_w: builder.w2(arena, &p("attn.to_out.weight"), inner, d)?,
-        attn_to_out_b: builder.w1(arena, &p("attn.to_out.bias"), d)?,
-        attn_rel_pos_emb_w: builder.w2(
-            arena,
-            &p("attn.rel_pos_emb.weight"),
-            config.dim_head,
-            n_pos,
-        )?,
-        conv_norm_w: builder.w1(arena, &p("conv.norm.weight"), d)?,
-        conv_norm_b: builder.w1(arena, &p("conv.norm.bias"), d)?,
-        conv_up_w: builder.w2(arena, &p("conv.up_conv.weight"), d, 2 * conv_inner)?,
-        conv_up_b: builder.w1(arena, &p("conv.up_conv.bias"), 2 * conv_inner)?,
-        conv_dw_w: builder.w_dw_kernel(
-            arena,
-            &p("conv.depth_conv.conv.weight"),
-            kernel,
-            conv_inner,
-        )?,
-        conv_bn_scale: builder.owned_1d(arena, conv_inner, bn_scale)?,
-        conv_bn_bias: builder.owned_1d(arena, conv_inner, bn_bias)?,
-        conv_down_w: builder.w2(arena, &p("conv.down_conv.weight"), conv_inner, d)?,
-        conv_down_b: builder.w1(arena, &p("conv.down_conv.bias"), d)?,
-        ff2_norm_w: builder.w1(arena, &p("ff2.pre_norm.weight"), d)?,
-        ff2_norm_b: builder.w1(arena, &p("ff2.pre_norm.bias"), d)?,
-        ff2_up_w: builder.w2(arena, &p("ff2.up_proj.weight"), d, ffn)?,
-        ff2_up_b: builder.w1(arena, &p("ff2.up_proj.bias"), ffn)?,
-        ff2_down_w: builder.w2(arena, &p("ff2.down_proj.weight"), ffn, d)?,
-        ff2_down_b: builder.w1(arena, &p("ff2.down_proj.bias"), d)?,
-        post_norm_w: builder.w1(arena, &p("post_norm.weight"), d)?,
-        post_norm_b: builder.w1(arena, &p("post_norm.bias"), d)?,
-    })
 }
 
 fn loaded_tensor<'a>(
@@ -850,7 +616,7 @@ fn block_attention<'a>(
 /// convs are algebraically identical to a per-frame linear layer over the
 /// channel axis, so they are implemented as `mul_mat`, not `conv_1d`; only the
 /// genuinely temporal depthwise conv uses `depthwise_conv_2d` (2D op with the
-/// unused spatial axis fixed at 1), same idiom as the `dolphin`/`wav2vec2`
+/// unused spatial axis fixed at 1), same idiom as the `dolphin`
 /// conv modules elsewhere in this crate.
 fn conv_module<'a>(
     graph: &GgmlCpuGraphBuilder<'a>,
@@ -986,82 +752,7 @@ fn last_block_mask(context_size: usize, remainder: usize) -> Vec<f32> {
 
 pub(crate) struct GraniteSpeechEncoderOutput {
     pub frames: usize,
-    pub dim: usize,
-    /// Hidden state immediately after layer `num_layers/2` completes, BEFORE
-    /// the self-conditioning CTC tap is added back in (present only when
-    /// `capture_taps` is true). Useful for parity bisection: if this matches
-    /// but `encoder_out` does not, the bug is in the CTC tap, not the blocks.
-    pub mid_block_out: Vec<f32>,
     pub encoder_out: Vec<f32>,
-}
-
-/// Build and run the full 16-layer Conformer CTC encoder graph on the CPU
-/// backend. `features` is the front-end's `[frames, input_dim]` row-major
-/// mel/frame-stacked input (`input_dim=160` = 80 log-mel bins x2 stacking);
-/// this function does not itself compute mel features (see the module doc's
-/// parity-harness note: numeric validation starts from precomputed features,
-/// same convention as `dolphin`'s parity harness).
-pub(crate) fn encode(
-    config: &GraniteSpeechEncoderConfig,
-    provider: &dyn GraniteSpeechEncoderWeightProvider,
-    features: &[f32],
-    frames_in: usize,
-    backend: GgmlCpuGraphBackend,
-    capture_mid_tap: bool,
-) -> Result<GraniteSpeechEncoderOutput, GraniteSpeechEncoderError> {
-    let input_dim = config.input_dim;
-    let graph_config = encoder_graph_config(backend);
-    let mut runner = GgmlCpuGraphRunner::new(graph_config).map_err(ggml_err("runner_init"))?;
-    let tensor_count = 64 + 96 * config.num_layers;
-    let arena_bytes = GgmlCpuGraphConfig::metadata_context_bytes(tensor_count);
-    let arena = runner
-        .start_static_tensor_arena(arena_bytes)
-        .map_err(ggml_err("static_tensor_arena"))?;
-    let mut builder = WeightBuilder::new(provider);
-    let input_linear_w = builder.w2(
-        &arena,
-        "encoder.input_linear.weight",
-        input_dim,
-        config.hidden_dim,
-    )?;
-    let input_linear_b = builder.w1(&arena, "encoder.input_linear.bias", config.hidden_dim)?;
-    let mut layers = Vec::with_capacity(config.num_layers);
-    for index in 0..config.num_layers {
-        layers.push(build_layer_weights(&arena, &mut builder, config, index)?);
-    }
-    let ctc_out_w = builder.w2(
-        &arena,
-        "encoder.out.weight",
-        config.hidden_dim,
-        config.output_dim,
-    )?;
-    let ctc_out_b = builder.w1(&arena, "encoder.out.bias", config.output_dim)?;
-    let ctc_out_mid_w = builder.w2(
-        &arena,
-        "encoder.out_mid.weight",
-        config.output_dim,
-        config.hidden_dim,
-    )?;
-    let ctc_out_mid_b = builder.w1(&arena, "encoder.out_mid.bias", config.hidden_dim)?;
-    let mut arena = arena;
-    builder.upload(&mut arena)?;
-    let weights = EncoderWeights {
-        input_linear_w,
-        input_linear_b,
-        layers,
-        ctc_out_w,
-        ctc_out_b,
-        ctc_out_mid_w,
-        ctc_out_mid_b,
-    };
-    run_encoder_graph(
-        &mut runner,
-        config,
-        &weights,
-        features,
-        frames_in,
-        capture_mid_tap,
-    )
 }
 
 fn run_encoder_graph<'a>(
@@ -1070,7 +761,6 @@ fn run_encoder_graph<'a>(
     weights: &EncoderWeights<'a>,
     features: &[f32],
     frames_in: usize,
-    capture_mid_tap: bool,
 ) -> Result<GraniteSpeechEncoderOutput, GraniteSpeechEncoderError> {
     let input_dim = config.input_dim;
     if features.len() != frames_in * input_dim {
@@ -1173,16 +863,12 @@ fn run_encoder_graph<'a>(
     let ctc_out_mid_w = graph
         .reshape_2d(weights.ctc_out_mid_w, config.output_dim, config.hidden_dim)
         .map_err(ggml_err("ctc_out_mid_weight_reshape"))?;
-    let mut mid_tap: Option<GgmlCpuTensor> = None;
     for (index, layer) in weights.layers.iter().enumerate() {
         hidden = conformer_block(
             &mut graph, hidden, attn_dists, attn_mask, zero_pad, layer, config, frames_in,
             padded_len, num_blocks,
         )?;
         if index + 1 == mid_tap_layer {
-            if capture_mid_tap {
-                mid_tap = Some(hidden);
-            }
             let mid = linear(
                 &graph,
                 weights.ctc_out_w,
@@ -1202,43 +888,27 @@ fn run_encoder_graph<'a>(
         }
     }
     let encoder_out = hidden;
-
-    let mut taps = Vec::with_capacity(2);
-    if let Some(mid) = mid_tap {
-        taps.push(mid);
-    }
-    taps.push(encoder_out);
-    for tap in &taps {
-        graph.set_output(*tap).map_err(ggml_err("set_output"))?;
-    }
+    graph
+        .set_output(encoder_out)
+        .map_err(ggml_err("set_output"))?;
     graph
         .set_input(input)
         .map_err(ggml_err("mark_input(features)"))?;
     graph
-        .prepare_outputs_for_upload(&taps)
+        .prepare_outputs_for_upload(&[encoder_out])
         .map_err(ggml_err("prepare_outputs"))?;
     graph
         .set_f32_slice(input, features, "granite_speech_features")
         .map_err(ggml_err("upload_features"))?;
 
     let expected = frames_in * config.hidden_dim;
-    let output_specs: Vec<(GgmlCpuTensor, usize)> =
-        taps.iter().map(|tap| (*tap, expected)).collect();
     let mut outputs = graph
-        .compute_outputs_f32(&output_specs)
+        .compute_outputs_f32(&[(encoder_out, expected)])
         .map_err(ggml_err("compute"))?;
-
     let encoder_out = outputs.pop().expect("encoder_out tap");
-    let mid_block_out = if capture_mid_tap {
-        outputs.pop().expect("mid tap")
-    } else {
-        Vec::new()
-    };
 
     Ok(GraniteSpeechEncoderOutput {
         frames: frames_in,
-        dim: config.hidden_dim,
-        mid_block_out,
         encoder_out,
     })
 }

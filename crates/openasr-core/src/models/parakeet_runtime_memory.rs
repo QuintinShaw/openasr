@@ -1,4 +1,4 @@
-//! Count-only and post-build SystemMemory topology shared by Parakeet CTC/TDT.
+//! Count-only and post-build SystemMemory topology for FastConformer.
 //!
 //! FastConformer loading deliberately materializes only one layer's bound
 //! projections at a time, drops those f32 payloads, and retains the small

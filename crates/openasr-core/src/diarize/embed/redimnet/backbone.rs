@@ -749,27 +749,13 @@ pub(crate) fn run_stem<'a>(
     )?)
 }
 
-/// Full backbone forward: `spec -> stem -> stage0..5 -> fin_wght1d -> head ->
-/// fin_to2d -> flatten -> ASTP -> BN -> linear -> L2-normalize`. Returns every
-/// tap named in `HANDOFF.md`/`B6_STRUCTURE_SPEC.md` so parity tests can pin
-/// each stage independently; production callers only need `embedding`.
-pub(crate) struct RedimNetForwardTaps<'a> {
-    pub outputs_1d: Vec<GgmlCpuTensor<'a>>, // [stem, stage0..5] (8 with fin appended below)
-    pub fin_wght1d: GgmlCpuTensor<'a>,
-    pub backbone_2d: GgmlCpuTensor<'a>,
-    pub pre_pool_flat: GgmlCpuTensor<'a>,
-    pub post_pool: GgmlCpuTensor<'a>,
-    pub post_bn: GgmlCpuTensor<'a>,
-    pub embedding: GgmlCpuTensor<'a>,
-    pub t_full: usize,
-}
-
-pub(crate) fn forward<'a>(
+/// Build the backbone and return its final embedding tensor.
+fn forward<'a>(
     graph: &mut crate::ggml_runtime::GgmlCpuGraphBuilder<'a>,
     spec: GgmlCpuTensor<'a>,
     t_raw: usize,
     w: &RedimNetBackboneWeights<'a>,
-) -> Result<RedimNetForwardTaps<'a>, RedimNetBackboneError> {
+) -> Result<GgmlCpuTensor<'a>, RedimNetBackboneError> {
     let t_full = (t_raw / config::TIME_STRIDE) * config::TIME_STRIDE;
     if t_full == 0 {
         return Err(shape_err("input too short for TIME_STRIDE truncation"));
@@ -834,16 +820,7 @@ pub(crate) fn forward<'a>(
     let embedding = ops::linear_ct(graph, w.linear_w, w.linear_b, post_bn)?;
 
     let _ = cf;
-    Ok(RedimNetForwardTaps {
-        outputs_1d,
-        fin_wght1d: fin,
-        backbone_2d: head_out,
-        pre_pool_flat,
-        post_pool,
-        post_bn,
-        embedding,
-        t_full,
-    })
+    Ok(embedding)
 }
 
 // The topology is shape-stable: changing the input frame count changes tensor
@@ -858,9 +835,7 @@ const REDIMNET_GRAPH_NODE_CAPACITY: usize = 1usize << 14;
 const REDIMNET_STATIC_TENSOR_COUNT: usize = 605;
 const REDIMNET_STATIC_TENSOR_CAPACITY: usize = 1usize << 10;
 
-/// A ready-to-use graph runner config for the backbone. Production tuning
-/// (thread count, backend selection) lands with the `SpeakerEmbedder` impl --
-/// see `HANDOFF.md`.
+/// Configure the backbone runner for the resolved backend and thread budget.
 fn runner_config_with_threads(
     n_threads: Option<usize>,
     backend: GgmlCpuGraphBackend,
@@ -889,7 +864,7 @@ pub(crate) fn arena_context_bytes() -> usize {
 /// before its native tensor context and backend buffer.
 struct RedimNetResidentWeights {
     weights: RedimNetBackboneWeights<'static>,
-    arena: GgmlStaticTensorArena,
+    _arena: GgmlStaticTensorArena,
 }
 
 /// One thread-confined resident runtime. `resident` drops before `runner`, so
@@ -916,8 +891,6 @@ impl RedimNetResidentRuntime {
         backend: GgmlCpuGraphBackend,
         placement: crate::device::execution_policy::ExecutionPlacement,
     ) -> Result<Self, RedimNetBackboneError> {
-        #[cfg(test)]
-        REDIMNET_RUNTIME_BUILDS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let runner =
             GgmlCpuGraphRunner::new(runner_config_with_threads(n_threads, backend, placement))?;
         let arena = runner.start_static_tensor_arena(arena_context_bytes())?;
@@ -947,7 +920,7 @@ impl RedimNetResidentRuntime {
             graph: None,
             resident: RedimNetResidentWeights {
                 weights: loaded,
-                arena,
+                _arena: arena,
             },
             runner,
             n_threads,
@@ -981,14 +954,14 @@ impl RedimNetResidentRuntime {
                 .start_persistent_graph_session(graph_context_bytes())?;
             let graph = session.builder();
             let input = graph.new_tensor_2d_f32(frames, config::F, "redimnet_spec_input")?;
-            let taps = forward(graph, input, frames, &self.resident.weights)?;
+            let embedding = forward(graph, input, frames, &self.resident.weights)?;
             graph.set_input(input)?;
-            graph.set_output(taps.embedding)?;
-            graph.prepare_outputs_for_upload(&[taps.embedding])?;
+            graph.set_output(embedding)?;
+            graph.prepare_outputs_for_upload(&[embedding])?;
             self.graph = Some(RedimNetPersistentGraph {
                 session,
                 input,
-                output: taps.embedding,
+                output: embedding,
                 frames,
             });
         }
@@ -999,15 +972,6 @@ impl RedimNetResidentRuntime {
     }
 }
 
-#[cfg(test)]
-static REDIMNET_RUNTIME_BUILDS: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
-
-#[cfg(test)]
-pub(crate) fn resident_runtime_build_count() -> usize {
-    REDIMNET_RUNTIME_BUILDS.load(std::sync::atomic::Ordering::SeqCst)
-}
-
 /// Parsed weights are shared across instances, while each worker reuses a
 /// content-keyed ggml runner, one uploaded f32 arena, and the prepared graph
 /// for the current frame geometry. A shape change or poisoned compute rebuilds
@@ -1015,7 +979,6 @@ pub(crate) fn resident_runtime_build_count() -> usize {
 /// remain outside the hot path.
 pub(crate) struct RedimNet2Model {
     weights: Arc<Weights>,
-    pack_content_id: String,
 }
 
 impl RedimNet2Model {
@@ -1030,12 +993,7 @@ impl RedimNet2Model {
     ) -> Result<Self, RedimNetBackboneError> {
         Ok(Self {
             weights: Arc::new(Weights::from_preflight(preflight)?),
-            pack_content_id: preflight.runtime_source.content_id().to_string(),
         })
-    }
-
-    pub(crate) fn pack_content_id(&self) -> &str {
-        &self.pack_content_id
     }
 
     pub(crate) fn persistent_host_commitment_bytes(&self) -> Result<u64, RedimNetBackboneError> {
@@ -1051,10 +1009,6 @@ impl RedimNet2Model {
             .map_err(RedimNetBackboneError::from)
     }
 
-    pub(crate) fn embedding_dim(&self) -> usize {
-        config::EMBED_DIM
-    }
-
     pub(crate) fn shared_weights(&self) -> Arc<Weights> {
         Arc::clone(&self.weights)
     }
@@ -1063,7 +1017,6 @@ impl RedimNet2Model {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::{Path, PathBuf};
 
     fn one_tensor_weights(name: &str, shape: &[usize], values: &[f32]) -> Weights {
         let shape_json = serde_json::to_string(shape).expect("serialize shape");
@@ -1246,298 +1199,6 @@ mod tests {
                     "to1d[t={tt},cf={cf} (c={cc},f={ff})]: got {actual}, want {expected}"
                 );
             }
-        }
-    }
-
-    fn spike_root() -> PathBuf {
-        match crate::testing::external_test_fixture_path(
-            "OPENASR_REDIMNET_SPIKE_ROOT",
-            "ReDimNet parity fixture directory",
-        ) {
-            Ok(path) => path,
-            Err(skip) => {
-                eprintln!("skipping: {skip}");
-                PathBuf::new()
-            }
-        }
-    }
-
-    fn f32_pack_path() -> PathBuf {
-        spike_root().join("redimnet2-b6-f32.oasr")
-    }
-
-    fn stage_dump_dir() -> PathBuf {
-        spike_root().join("stage_dump_b6_jfk")
-    }
-
-    fn embeddings_dir() -> PathBuf {
-        spike_root().join("embeddings_b6")
-    }
-
-    /// Plain C-order f32 `.npy` loader (no fortran-order handling -- none of
-    /// the backbone golden dumps are fortran-order, unlike the frontend's mel
-    /// matrix). Returns `(shape, flat row-major data)`.
-    fn load_npy_f32(path: &Path) -> (Vec<usize>, Vec<f32>) {
-        let bytes = std::fs::read(path).unwrap_or_else(|e| panic!("read {path:?}: {e}"));
-        assert_eq!(&bytes[..6], b"\x93NUMPY", "npy magic");
-        let major = bytes[6];
-        let header_len = if major == 1 {
-            u16::from_le_bytes(bytes[8..10].try_into().unwrap()) as usize
-        } else {
-            u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize
-        };
-        let header_start = if major == 1 { 10 } else { 12 };
-        let header = std::str::from_utf8(&bytes[header_start..header_start + header_len]).unwrap();
-        assert!(header.contains("'<f4'"), "expected <f4 npy, got {header}");
-        assert!(
-            !header.contains("'fortran_order': True"),
-            "unexpected fortran-order npy: {path:?}"
-        );
-        let shape_start = header.find("'shape':").expect("shape key");
-        let paren = header[shape_start..].find('(').unwrap() + shape_start;
-        let close = header[paren..].find(')').unwrap() + paren;
-        let shape: Vec<usize> = header[paren + 1..close]
-            .split(',')
-            .filter_map(|s| s.trim().parse::<usize>().ok())
-            .collect();
-        let data_start = header_start + header_len;
-        let values: Vec<f32> = bytes[data_start..]
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-            .collect();
-        (shape, values)
-    }
-
-    /// `(max abs, mean abs)` diff -- cross-implementation fp32 parity is not
-    /// bit-exact (different reduction order), so gate a wide max and a tight
-    /// mean, matching the frontend/firered-aed convention.
-    fn diff(actual: &[f32], expected: &[f32]) -> (f32, f32) {
-        assert_eq!(actual.len(), expected.len(), "length mismatch");
-        let mut max = 0.0f32;
-        let mut sum = 0.0f64;
-        for (a, e) in actual.iter().zip(expected.iter()) {
-            let d = (a - e).abs();
-            max = max.max(d);
-            sum += d as f64;
-        }
-        (max, (sum / actual.len().max(1) as f64) as f32)
-    }
-
-    fn cosine(a: &[f32], b: &[f32]) -> f32 {
-        let dot: f64 = a.iter().zip(b).map(|(x, y)| *x as f64 * *y as f64).sum();
-        let na: f64 = a.iter().map(|x| (*x as f64).powi(2)).sum::<f64>().sqrt();
-        let nb: f64 = b.iter().map(|x| (*x as f64).powi(2)).sum::<f64>().sqrt();
-        (dot / (na * nb)) as f32
-    }
-
-    /// Builds a runner + arena + loaded weights against the f32 pack fixture,
-    /// runs the full forward for `sample`'s dumped `00_spec_output.npy`, and
-    /// returns every tap alongside the golden values needed to check it.
-    /// `#[ignore]`d callers gate individual taps; see `full_pipeline_...` for
-    /// the end-to-end run.
-    fn run_forward(sample: &str) -> (Vec<Vec<f32>>, Vec<(&'static str, usize)>) {
-        let weights = Weights::from_oasr(&f32_pack_path()).expect("load f32 pack");
-        let mut runner = GgmlCpuGraphRunner::new(runner_config_with_threads(
-            None,
-            GgmlCpuGraphBackend::Cpu,
-            crate::device::execution_policy::ExecutionPlacement::CpuOnly,
-        ))
-        .expect("runner");
-        let arena = runner
-            .start_static_tensor_arena(arena_context_bytes())
-            .expect("arena");
-        let mut builder = WBuilder::new(&weights);
-        let w = load_weights(&mut builder, &arena).expect("load_weights");
-        let mut arena = arena;
-        builder.upload(&mut arena).expect("upload weights");
-
-        // `frontend_dump/{sample}_04_cmn_output.npy` is the front end's final
-        // output (log-mel + CMN), i.e. exactly the backbone's `spec` input --
-        // the same tensor `stage_dump_b6_jfk/00_spec_output.npy` holds for
-        // jfk specifically. Using the frontend dump (present for all three
-        // fixture samples) lets every sample run through the same path,
-        // rather than only jfk having a `00_spec_output.npy`.
-        let (spec_shape, spec_data) = load_npy_f32(
-            &spike_root()
-                .join("frontend_dump")
-                .join(format!("{sample}_04_cmn_output.npy")),
-        );
-        let (f_dim, t_raw) = (spec_shape[0], spec_shape[1]);
-        assert_eq!(f_dim, config::F, "spec front-end mel bins");
-
-        let mut graph = runner.start_graph();
-        let spec = graph
-            .new_tensor_2d_f32(t_raw, f_dim, "redimnet_spec_input")
-            .expect("spec tensor");
-        let taps = forward(&mut graph, spec, t_raw, &w).expect("forward");
-
-        let cf = config::AGG_CHANNELS;
-        let t_full = taps.t_full;
-        let final_f = config::F / config::FREQ_STRIDE;
-        let mut all_taps: Vec<GgmlCpuTensor> = taps.outputs_1d.clone();
-        all_taps.push(taps.fin_wght1d);
-        all_taps.push(taps.backbone_2d);
-        all_taps.push(taps.pre_pool_flat);
-        all_taps.push(taps.post_pool);
-        all_taps.push(taps.post_bn);
-        all_taps.push(taps.embedding);
-
-        graph
-            .set_input(spec)
-            .and_then(|_| {
-                for t in &all_taps {
-                    graph.set_output(*t)?;
-                }
-                Ok(())
-            })
-            .expect("mark input/outputs");
-        graph
-            .prepare_outputs_for_upload(&all_taps)
-            .expect("prepare_outputs");
-        graph
-            .set_f32_slice(spec, &spec_data, "redimnet_spec_input")
-            .expect("upload spec");
-
-        let mut specs: Vec<(GgmlCpuTensor, usize)> =
-            taps.outputs_1d.iter().map(|t| (*t, t_full * cf)).collect();
-        specs.push((taps.fin_wght1d, t_full * cf));
-        specs.push((taps.backbone_2d, t_full * config::OUT_CHANNELS * final_f));
-        specs.push((taps.pre_pool_flat, t_full * config::PRE_POOL_CHANNELS));
-        specs.push((taps.post_pool, config::POOL_OUT_DIM));
-        specs.push((taps.post_bn, config::POOL_OUT_DIM));
-        specs.push((taps.embedding, config::EMBED_DIM));
-
-        let names: Vec<(&'static str, usize)> = vec![
-            ("01_outputs_1d(stem)", t_full * cf),
-            ("02_outputs_1d(stage0)", t_full * cf),
-            ("03_outputs_1d(stage1)", t_full * cf),
-            ("04_outputs_1d(stage2)", t_full * cf),
-            ("05_outputs_1d(stage3)", t_full * cf),
-            ("06_outputs_1d(stage4)", t_full * cf),
-            ("07_outputs_1d(stage5)", t_full * cf),
-            ("08_outputs_1d(fin_wght1d)", t_full * cf),
-            (
-                "99_backbone_2d_output",
-                t_full * config::OUT_CHANNELS * final_f,
-            ),
-            ("a0_pre_pool_flattened", t_full * config::PRE_POOL_CHANNELS),
-            ("a1_post_pool", config::POOL_OUT_DIM),
-            ("a2_post_bn", config::POOL_OUT_DIM),
-            ("a3_final_embedding", config::EMBED_DIM),
-        ];
-
-        let results = graph.compute_outputs_f32(&specs).expect("compute");
-        (results, names)
-    }
-
-    /// Stem parity: pins `01_outputs_1d` (`Conv2d -> LayerNorm -> to1d ->
-    /// GroupNorm`). Tolerance: wide max / tight mean (cumulative f32,
-    /// cross-implementation, per the frontend/firered-aed convention).
-    #[test]
-    #[ignore = "requires local redimnet2-spike assets under tmp/ (not committed)"]
-    fn stem_parity_jfk() {
-        if !f32_pack_path().exists() {
-            eprintln!("skip: {:?} not present", f32_pack_path());
-            return;
-        }
-        let (results, names) = run_forward("jfk");
-        let (_, expected) = load_npy_f32(&stage_dump_dir().join("01_outputs_1d.npy"));
-        let (max, mean) = diff(&results[0], &expected);
-        println!("stem {}: max {max:.3e} mean {mean:.3e}", names[0].0);
-        assert!(max < 1e-1, "stem max diff too large: {max:.3e}");
-        assert!(mean < 1e-3, "stem mean diff too large: {mean:.3e}");
-    }
-
-    /// Stage parity: pins `02..07_outputs_1d` (stage0..5), each depending on
-    /// every previously-verified stage via `weigth1d` aggregation, so a bug in
-    /// an earlier stage surfaces here as a failure at that stage's index, not
-    /// beyond.
-    #[test]
-    #[ignore = "requires local redimnet2-spike assets under tmp/ (not committed)"]
-    fn stage_parity_jfk() {
-        if !f32_pack_path().exists() {
-            eprintln!("skip: {:?} not present", f32_pack_path());
-            return;
-        }
-        let (results, _names) = run_forward("jfk");
-        for (i, stage_file) in [
-            "02_outputs_1d",
-            "03_outputs_1d",
-            "04_outputs_1d",
-            "05_outputs_1d",
-            "06_outputs_1d",
-            "07_outputs_1d",
-        ]
-        .iter()
-        .enumerate()
-        {
-            let (_, expected) = load_npy_f32(&stage_dump_dir().join(format!("{stage_file}.npy")));
-            let (max, mean) = diff(&results[1 + i], &expected);
-            println!("stage{i} ({stage_file}): max {max:.3e} mean {mean:.3e}");
-            assert!(max < 2e-1, "stage{i} max diff too large: {max:.3e}");
-            assert!(mean < 5e-3, "stage{i} mean diff too large: {mean:.3e}");
-        }
-    }
-
-    /// `fin_wght1d` (7-way softmax aggregation) + `head`/`fin_to2d` (`99_
-    /// backbone_2d_output`, `a0_pre_pool_flattened`).
-    #[test]
-    #[ignore = "requires local redimnet2-spike assets under tmp/ (not committed)"]
-    fn fin_and_head_parity_jfk() {
-        if !f32_pack_path().exists() {
-            eprintln!("skip: {:?} not present", f32_pack_path());
-            return;
-        }
-        let (results, _names) = run_forward("jfk");
-        let (_, fin_expected) = load_npy_f32(&stage_dump_dir().join("08_outputs_1d.npy"));
-        let (max, mean) = diff(&results[7], &fin_expected);
-        println!("fin_wght1d: max {max:.3e} mean {mean:.3e}");
-        assert!(max < 2e-1 && mean < 5e-3, "fin_wght1d diverged");
-
-        let (_, backbone2d_expected) =
-            load_npy_f32(&stage_dump_dir().join("99_backbone_2d_output.npy"));
-        let (max, mean) = diff(&results[8], &backbone2d_expected);
-        println!("backbone_2d: max {max:.3e} mean {mean:.3e}");
-        assert!(max < 2e-1 && mean < 5e-3, "backbone_2d diverged");
-
-        let (_, flat_expected) = load_npy_f32(&stage_dump_dir().join("a0_pre_pool_flattened.npy"));
-        let (max, mean) = diff(&results[9], &flat_expected);
-        println!("pre_pool_flat: max {max:.3e} mean {mean:.3e}");
-
-        assert!(max < 2e-1 && mean < 5e-3, "pre_pool_flat diverged");
-    }
-
-    /// ASTP pool -> BN -> linear (`a1`/`a2`/`a3`), then the end-to-end cosine
-    /// gate against the golden embeddings for all three fixture samples.
-    #[test]
-    #[ignore = "requires local redimnet2-spike assets under tmp/ (not committed)"]
-    fn full_pipeline_cosine_gate() {
-        if !f32_pack_path().exists() {
-            eprintln!("skip: {:?} not present", f32_pack_path());
-            return;
-        }
-        let (results, _names) = run_forward("jfk");
-        let (_, pool_expected) = load_npy_f32(&stage_dump_dir().join("a1_post_pool.npy"));
-        let (max, mean) = diff(&results[10], &pool_expected);
-        println!("post_pool: max {max:.3e} mean {mean:.3e}");
-        assert!(max < 2e-1 && mean < 5e-3, "post_pool diverged");
-
-        let (_, bn_expected) = load_npy_f32(&stage_dump_dir().join("a2_post_bn.npy"));
-        let (max, mean) = diff(&results[11], &bn_expected);
-        println!("post_bn: max {max:.3e} mean {mean:.3e}");
-        assert!(max < 2e-1 && mean < 5e-3, "post_bn diverged");
-
-        let (_, emb_expected) = load_npy_f32(&stage_dump_dir().join("a3_final_embedding.npy"));
-        let (max, mean) = diff(&results[12], &emb_expected);
-        println!("embedding: max {max:.3e} mean {mean:.3e}");
-        assert!(max < 2e-1 && mean < 5e-3, "embedding diverged");
-
-        for sample in ["jfk", "zh_sample", "en_zh_mixed"] {
-            let (results, _names) = run_forward(sample);
-            let (_, golden) = load_npy_f32(&embeddings_dir().join(format!("{sample}.npy")));
-            let cos = cosine(&results[12], &golden);
-            println!("{sample}: cosine vs golden embedding = {cos:.6}");
-            assert!(cos > 0.9999, "{sample} cosine too low: {cos}");
         }
     }
 }

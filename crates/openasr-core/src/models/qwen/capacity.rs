@@ -95,32 +95,36 @@ fn plan_qwen3_decoder_state_with_components(
             reason: "dummy audio span was absent from the tokenized prompt".to_string(),
         }
     })?;
-    let mut base_options = input.request_options.clone();
-    base_options.prompt = None;
-    base_options.prompt_token_ids = None;
-    let base_prompt =
-        super::decode_prompt::build_qwen3_decode_prompt(metadata, tokenizer, 1, &base_options)
-            .map_err(
-                |error| GgmlAsrDecoderStatePlanningError::PromptTokenCountUnavailable {
+    // Qwen reuses exactly the request context for every slice/snapshot. Only
+    // Rumble can grow its prompt with previous slices under this architecture.
+    let stable_fixed_prompt_tokens = if metadata.audio_start_token_id == super::rumble::AUDIO_START
+    {
+        let mut base_options = input.request_options.clone();
+        base_options.prompt = None;
+        base_options.prompt_token_ids = None;
+        let base_prompt =
+            super::decode_prompt::build_qwen3_decode_prompt(metadata, tokenizer, 1, &base_options)
+                .map_err(
+                    |error| GgmlAsrDecoderStatePlanningError::PromptTokenCountUnavailable {
+                        family,
+                        reason: error.to_string(),
+                    },
+                )?;
+        base_prompt
+            .token_ids
+            .len()
+            .checked_sub(1)
+            .and_then(|base| base.checked_add(input.envelope.max_prompt_tokens()))
+            .map(|positions| positions.max(logical_fixed_prompt_tokens))
+            .ok_or_else(
+                || GgmlAsrDecoderStatePlanningError::PromptTokenCountUnavailable {
                     family,
-                    reason: error.to_string(),
+                    reason: "stable prompt position budget is invalid".to_string(),
                 },
-            )?;
-    let base_fixed_prompt_tokens = base_prompt.token_ids.len().checked_sub(1).ok_or_else(|| {
-        GgmlAsrDecoderStatePlanningError::PromptTokenCountUnavailable {
-            family,
-            reason: "base prompt dummy audio span was absent".to_string(),
-        }
-    })?;
-    let stable_fixed_prompt_tokens = base_fixed_prompt_tokens
-        .checked_add(input.envelope.max_prompt_tokens())
-        .map(|positions| positions.max(logical_fixed_prompt_tokens))
-        .ok_or_else(
-            || GgmlAsrDecoderStatePlanningError::PromptTokenCountUnavailable {
-                family,
-                reason: "stable prompt position budget overflowed".to_string(),
-            },
-        )?;
+            )?
+    } else {
+        logical_fixed_prompt_tokens
+    };
     let spec = crate::nn::causal_lm::resolve_qwen_family_production_kv_cache_policy(
         input.backend,
         metadata.llm_head_dim,

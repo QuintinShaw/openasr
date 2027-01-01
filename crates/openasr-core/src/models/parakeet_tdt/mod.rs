@@ -1,16 +1,4 @@
-//! parakeet-tdt (NVIDIA Parakeet TDT, FastConformer + Token-and-Duration
-//! Transducer) — the multilingual transducer sibling of `parakeet_ctc`.
-//!
-//! The encoder is the SAME FastConformer stack parakeet-ctc already runs
-//! (dw-striding subsampling prelude + shared `nn::encoder::conformer_block`,
-//! same `enc.blk.{i}.*` / `enc.sub.*` tensor conventions), with two data-level
-//! differences: the v3 checkpoint ships NO projection/conv biases
-//! (`attention_bias`/`convolution_bias` false — the loader synthesizes zero
-//! biases so the shared block applies unchanged) and `scale_input` is false.
-//! The genuinely-new pieces are the encoder output projection (`enc.proj`, the
-//! joint's encoder branch), the 2-layer LSTM prediction network, the joint
-//! head with its fused `[vocab+blank | durations]` output, and the TDT greedy
-//! decode loop (duration-driven frame skipping).
+//! Parakeet TDT combines a shared FastConformer encoder with a token-and-duration transducer.
 
 pub mod package_import;
 pub use package_import::{

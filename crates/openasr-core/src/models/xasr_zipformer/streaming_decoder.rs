@@ -2,14 +2,13 @@ use crate::models::frame_sync_streaming_driver::IncrementalAudioDecoder;
 use crate::models::ggml_asr_executor::{GgmlAsrExecutionError, GgmlAsrStreamingSessionRequest};
 use crate::models::graph_runtime_config::install_request_inference_threads_override;
 
+use super::executor::XasrRuntimeSession;
 use super::frontend::{
     XASR_FINAL_FLUSH_TAIL_PAD_SAMPLES, XASR_N_MELS, XasrFbankFeatures, XasrFbankFrontend,
     clean_frame_count_for_samples, earliest_sample_needed_for_frame,
     samples_needed_for_clean_frame_count, total_frame_count_for_samples,
 };
-use super::runtime::{
-    HopDecodeOutcome, XasrChunkedDecodeState, XasrRuntimeActor, XasrZipformerPreparedRuntime,
-};
+use super::runtime::{HopDecodeOutcome, XasrChunkedDecodeState, XasrZipformerPreparedRuntime};
 use super::tokenizer::XasrStreamingDetokenizer;
 
 const XASR_STREAMING_BASELINE_LEFT_CONTEXT_TOKENS: usize = 16;
@@ -18,7 +17,7 @@ pub(crate) struct XasrIncrementalDecoder {
     executor_id: &'static str,
     adapter_id: &'static str,
     request: GgmlAsrStreamingSessionRequest,
-    runtime: XasrRuntimeActor,
+    runtime: XasrRuntimeSession,
     decode_state: Option<XasrChunkedDecodeState>,
     audio: Vec<f32>,
     /// Samples drained from the front of `audio`; all sample/frame indices
@@ -44,7 +43,7 @@ impl XasrIncrementalDecoder {
         request: &GgmlAsrStreamingSessionRequest,
         executor_id: &'static str,
         adapter_id: &'static str,
-        runtime: XasrRuntimeActor,
+        runtime: XasrRuntimeSession,
     ) -> Result<Self, GgmlAsrExecutionError> {
         let _execution_scope =
             crate::models::native_execution_services::install_native_execution_services(
@@ -55,7 +54,7 @@ impl XasrIncrementalDecoder {
                 request.execution_lane.clone(),
             );
         let decode_state = runtime
-            .call_mut(|runtime| runtime.new_decode_state())
+            .run_encoder(|runtime, _| Ok(runtime.new_decode_state()))
             .map_err(|error| {
                 GgmlAsrExecutionError::executor_failed(executor_id, adapter_id, error.to_string())
             })?;
@@ -129,9 +128,9 @@ impl XasrIncrementalDecoder {
                 n_mels: XASR_N_MELS,
             },
         );
-        let response = self.runtime.call_mut(move |runtime| {
+        let response = self.runtime.run_encoder(move |runtime, _| {
             let result = operation(runtime, &mut state, &features);
-            (state, features, result)
+            Ok((state, features, result))
         });
         let (state, features, result) = response.map_err(|error| self.failed(error.to_string()))?;
         self.decode_state = Some(state);
@@ -148,7 +147,13 @@ impl XasrIncrementalDecoder {
         // decode loop itself never cancels mid-hop.
         self.call_decode(move |runtime, state, features| {
             runtime
-                .decode_available_chunks(state, features, final_flush, &|| false, None)
+                .decode_available_chunks(
+                    state,
+                    features,
+                    final_flush,
+                    &crate::ggml_runtime::thread_job_cancel_requested,
+                    None,
+                )
                 .map_err(|e| e.to_string())
         })
     }
@@ -159,7 +164,12 @@ impl XasrIncrementalDecoder {
     ) -> Result<HopDecodeOutcome, GgmlAsrExecutionError> {
         self.call_decode(move |runtime, state, features| {
             runtime
-                .decode_next_chunk(state, features, final_flush, &|| false)
+                .decode_next_chunk(
+                    state,
+                    features,
+                    final_flush,
+                    &crate::ggml_runtime::thread_job_cancel_requested,
+                )
                 .map_err(|e| e.to_string())
         })
     }
@@ -248,11 +258,11 @@ impl XasrIncrementalDecoder {
         let token_ids = emitted[self.decoded_tokens..].to_vec();
         let stable_len = self.detokenizer.text().len();
         let mut detokenizer = std::mem::take(&mut self.detokenizer);
-        let response = self.runtime.call_mut(move |runtime| {
+        let response = self.runtime.run_encoder(move |runtime, _| {
             let result = token_ids
                 .iter()
                 .try_for_each(|&id| detokenizer.push_token(runtime.tokenizer(), id));
-            (detokenizer, result)
+            Ok((detokenizer, result))
         });
         let (detokenizer, result) = response.map_err(|error| self.failed(error.to_string()))?;
         self.detokenizer = detokenizer;
@@ -279,19 +289,6 @@ impl XasrIncrementalDecoder {
                 .map_or(0, XasrChunkedDecodeState::emitted_history_len)
         );
     }
-
-    /// Adaptive early-exit predicate for the final-flush pad loop in
-    /// [`IncrementalAudioDecoder::finish`]: true once the model has settled on
-    /// the end of the utterance. The `#[cfg(test)]` escape hatch forces the loop
-    /// to run every pad hop so a golden test can byte-compare "early exit"
-    /// against "pad the full 0.8 s" on the same decoder.
-    fn finish_endpoint_reached(&self, new_tokens_this_hop: usize) -> bool {
-        #[cfg(test)]
-        if FORCE_FULL_FLUSH.with(std::cell::Cell::get) {
-            return false;
-        }
-        xasr_finish_endpoint_reached(new_tokens_this_hop, self.detokenizer.text())
-    }
 }
 
 /// The tail text already ends a sentence: its last visible character is one of
@@ -315,14 +312,6 @@ fn xasr_tail_is_sentence_terminal(tail_text: &str) -> bool {
 /// off a word the model is still emitting.
 fn xasr_finish_endpoint_reached(new_tokens_this_hop: usize, tail_text: &str) -> bool {
     new_tokens_this_hop == 0 && xasr_tail_is_sentence_terminal(tail_text)
-}
-
-#[cfg(test)]
-thread_local! {
-    /// Test-only override: when set, [`XasrIncrementalDecoder::finish_endpoint_reached`]
-    /// never fires, so `finish` pads the full 0.8 s and decodes every hop --
-    /// the byte-for-byte baseline the early-exit golden compares against.
-    static FORCE_FULL_FLUSH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 impl IncrementalAudioDecoder for XasrIncrementalDecoder {
@@ -395,7 +384,7 @@ impl IncrementalAudioDecoder for XasrIncrementalDecoder {
                 break;
             }
             delta.push_str(&self.text_delta()?);
-            if self.finish_endpoint_reached(outcome.new_tokens) {
+            if xasr_finish_endpoint_reached(outcome.new_tokens, self.detokenizer.text()) {
                 break;
             }
         }
@@ -421,7 +410,7 @@ impl IncrementalAudioDecoder for XasrIncrementalDecoder {
         self.decoded_tokens = 0;
         self.decode_state = self
             .runtime
-            .call_mut(|runtime| runtime.new_decode_state())
+            .run_encoder(|runtime, _| Ok(runtime.new_decode_state()))
             .ok();
     }
 
@@ -464,9 +453,8 @@ impl IncrementalAudioDecoder for XasrIncrementalDecoder {
         );
         let target_frames = self
             .runtime
-            .call_mut(|runtime| runtime.first_chunk_input_frames())
-            .map_err(|error| self.failed(error.to_string()))?
-            .map_err(|error| self.failed(error))?;
+            .run_encoder(|runtime, _| Ok(runtime.first_chunk_input_frames()?))
+            .map_err(|error| self.failed(error.to_string()))?;
         let silence = vec![0.0f32; samples_needed_for_clean_frame_count(target_frames)];
         self.accept_samples(&silence)?;
         self.reset();
@@ -481,6 +469,23 @@ mod tests {
         build_runtime_tensor_reader_from_preflight, load_runtime_source_metadata_and_tensor_index,
     };
     use crate::models::xasr_zipformer::executor::transcribe_xasr_zipformer_pcm;
+
+    fn checkout_test_stream(
+        executor: &super::super::executor::XasrZipformerGgmlExecutor,
+        request: &GgmlAsrStreamingSessionRequest,
+    ) -> Result<XasrRuntimeSession, super::super::executor::XasrError> {
+        let _services = crate::models::native_execution_services::install_native_execution_services(
+            &request.execution_services,
+        );
+        let _lane = crate::models::native_execution_services::install_resolved_execution_lane(
+            request.execution_lane.clone(),
+        );
+        let _cohort =
+            crate::models::native_execution_services::install_activation_reservation_context(Some(
+                crate::models::native_execution_services::ActivationReservationContext::mint(),
+            ));
+        executor.checkout_stream(request)
+    }
 
     #[test]
     fn endpoint_requires_both_terminal_punctuation_and_a_silent_hop() {
@@ -634,14 +639,13 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "host-local: requires the X-ASR q8_0 pack under tmp/xasr-test/out"]
+    #[ignore = "host-local: requires an X-ASR q8_0 pack via OPENASR_XASR_PACK"]
     fn xasr_incremental_streaming_matches_batch_on_real_speech() {
-        let pack = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../tmp/xasr-test/out/xasr-zh-en-onnx-q8_0.oasr");
-        if !pack.exists() {
-            eprintln!("skipping: xasr q8_0 pack absent at {}", pack.display());
-            return;
-        }
+        let pack = crate::testing::external_test_fixture_path(
+            "OPENASR_XASR_PACK",
+            "X-ASR q8_0 runtime pack",
+        )
+        .expect("set OPENASR_XASR_PACK");
         let wav = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../fixtures/jfk.wav")
             .canonicalize()
@@ -696,18 +700,12 @@ mod tests {
                 .with_partial_results(true)
                 .into(),
         };
-        let runtime_pool = super::super::runtime::new_runtime_actor_pool();
+        let executor = super::super::executor::XasrZipformerGgmlExecutor::default();
         let mut decoder = XasrIncrementalDecoder::new(
             &request,
             crate::arch::XASR_ZIPFORMER_STREAMING_EXECUTOR_COMPONENT_ID,
             crate::XASR_ZIPFORMER_GGML_ADAPTER_ID,
-            super::super::runtime::checkout_prepared_runtime(
-                &runtime_pool,
-                &preflight,
-                resolved_runtime.backend(),
-                &request.execution_lane,
-            )
-            .expect("streaming runtime"),
+            checkout_test_stream(&executor, &request).expect("streaming runtime"),
         )
         .expect("streaming decoder");
         let mut streaming = String::new();
@@ -748,84 +746,6 @@ mod tests {
         );
     }
 
-    #[test]
-    #[ignore = "host-local: requires the X-ASR q8_0 pack under tmp/xasr-test/out"]
-    fn early_exit_finish_matches_full_pad_finish_byte_for_byte() {
-        let pack = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../tmp/xasr-test/out/xasr-zh-en-onnx-q8_0.oasr");
-        if !pack.exists() {
-            eprintln!("skipping: xasr q8_0 pack absent at {}", pack.display());
-            return;
-        }
-        let preflight =
-            load_runtime_source_metadata_and_tensor_index(&pack).expect("runtime preflight");
-        let resolved_runtime = crate::ggml_runtime::ResolvedFamilyRuntimeInput::resolve(
-            Some(crate::ggml_runtime::RequestBackendPreference::CpuOnly),
-            crate::arch::family_auto_gpu_policy_for_model_architecture(
-                crate::XASR_ZIPFORMER_GGML_ARCHITECTURE_ID,
-            ),
-        );
-        let mut request = xasr_streaming_request();
-        request.verified_pack =
-            crate::models::runtime_preflight::verified_pack_from_preflight_for_test(
-                preflight.clone(),
-                crate::XASR_ZIPFORMER_GGML_ARCHITECTURE_ID,
-            );
-        request.resolved_runtime = resolved_runtime;
-        let runtime_pool = super::super::runtime::new_runtime_actor_pool();
-
-        // Streams `wav` in small chunks then flushes, returning the final-flush
-        // delta. With `force_full` the endpoint heuristic is disabled, so
-        // finish pads the full 0.8 s and decodes every hop -- the baseline the
-        // early-exit path must reproduce byte-for-byte.
-        let finish_delta = |wav: &str, force_full: bool| -> String {
-            let samples = crate::api::audio_io::load_wav_16khz_mono_f32_v0(
-                std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                    .join("../../fixtures")
-                    .join(wav)
-                    .canonicalize()
-                    .expect("fixture wav path must exist"),
-                "xasr early-exit parity test",
-                "xasr early-exit parity test",
-            )
-            .expect("sample wav should load");
-            let runtime = super::super::runtime::checkout_prepared_runtime(
-                &runtime_pool,
-                &preflight,
-                resolved_runtime.backend(),
-                &request.execution_lane,
-            )
-            .expect("streaming runtime");
-            let mut decoder = XasrIncrementalDecoder::new(
-                &request,
-                crate::arch::XASR_ZIPFORMER_STREAMING_EXECUTOR_COMPONENT_ID,
-                crate::XASR_ZIPFORMER_GGML_ADAPTER_ID,
-                runtime,
-            )
-            .expect("streaming decoder");
-            for chunk in samples.chunks(320) {
-                decoder.accept_samples(chunk).expect("stream chunk");
-            }
-            FORCE_FULL_FLUSH.with(|f| f.set(force_full));
-            let delta = decoder.finish().expect("stream finish");
-            FORCE_FULL_FLUSH.with(|f| f.set(false));
-            delta
-        };
-
-        // en, zh-en mixed, and a short zh clip: representative of the punctuation
-        // the adaptive early exit keys off. Any divergence means the heuristic
-        // dropped or added a token relative to padding the full 0.8 s.
-        for wav in ["jfk.wav", "en_zh_mixed.wav", "zh_sample.wav"] {
-            let early = finish_delta(wav, false);
-            let full = finish_delta(wav, true);
-            eprintln!("xasr early-exit vs full-pad {wav}: early_finish={early:?}");
-            assert_eq!(
-                early, full,
-                "early-exit finish must byte-match full-pad finish for {wav}"
-            );
-        }
-    }
-
     fn xasr_streaming_request() -> GgmlAsrStreamingSessionRequest {
         let runtime_source_preflight =
             crate::models::runtime_preflight::leaked_tiny_runtime_source_preflight();
@@ -859,14 +779,13 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "host-local: requires the X-ASR q8_0 pack under tmp/xasr-test/out"]
+    #[ignore = "host-local: requires an X-ASR q8_0 pack via OPENASR_XASR_PACK"]
     fn warm_up_initializes_the_encoder_runner_and_resets_decoder_state() {
-        let pack = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../tmp/xasr-test/out/xasr-zh-en-onnx-q8_0.oasr");
-        if !pack.exists() {
-            eprintln!("skipping: xasr q8_0 pack absent at {}", pack.display());
-            return;
-        }
+        let pack = crate::testing::external_test_fixture_path(
+            "OPENASR_XASR_PACK",
+            "X-ASR q8_0 runtime pack",
+        )
+        .expect("set OPENASR_XASR_PACK");
         let preflight =
             load_runtime_source_metadata_and_tensor_index(&pack).expect("runtime preflight");
         let mut request = xasr_streaming_request();
@@ -875,14 +794,8 @@ mod tests {
                 preflight.clone(),
                 crate::XASR_ZIPFORMER_GGML_ARCHITECTURE_ID,
             );
-        let runtime_pool = super::super::runtime::new_runtime_actor_pool();
-        let runtime = super::super::runtime::checkout_prepared_runtime(
-            &runtime_pool,
-            &preflight,
-            request.resolved_runtime.backend(),
-            &request.execution_lane,
-        )
-        .expect("streaming runtime");
+        let executor = super::super::executor::XasrZipformerGgmlExecutor::default();
+        let runtime = checkout_test_stream(&executor, &request).expect("streaming runtime");
         let mut decoder = XasrIncrementalDecoder::new(
             &request,
             crate::arch::XASR_ZIPFORMER_STREAMING_EXECUTOR_COMPONENT_ID,
@@ -894,7 +807,7 @@ mod tests {
         assert!(
             !decoder
                 .runtime
-                .call_mut(|runtime| runtime.encoder_runner_is_initialized())
+                .run_encoder(|runtime, _| Ok(runtime.encoder_runner_is_initialized()))
                 .expect("inspect cold runner"),
             "runner must be cold before warm_up"
         );
@@ -911,7 +824,7 @@ mod tests {
         assert!(
             decoder
                 .runtime
-                .call_mut(|runtime| runtime.encoder_runner_is_initialized())
+                .run_encoder(|runtime, _| Ok(runtime.encoder_runner_is_initialized()))
                 .expect("inspect warm runner"),
             "warm_up must force the encoder_graph_runner_init lazy init"
         );
@@ -944,14 +857,13 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "host-local: requires the X-ASR q8_0 pack under tmp/xasr-test/out"]
+    #[ignore = "host-local: requires an X-ASR q8_0 pack via OPENASR_XASR_PACK"]
     fn warm_up_does_not_change_subsequent_transcription_of_real_speech() {
-        let pack = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../tmp/xasr-test/out/xasr-zh-en-onnx-q8_0.oasr");
-        if !pack.exists() {
-            eprintln!("skipping: xasr q8_0 pack absent at {}", pack.display());
-            return;
-        }
+        let pack = crate::testing::external_test_fixture_path(
+            "OPENASR_XASR_PACK",
+            "X-ASR q8_0 runtime pack",
+        )
+        .expect("set OPENASR_XASR_PACK");
         let wav = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../fixtures/jfk.wav")
             .canonicalize()
@@ -971,16 +883,10 @@ mod tests {
                 preflight.clone(),
                 crate::XASR_ZIPFORMER_GGML_ARCHITECTURE_ID,
             );
-        let runtime_pool = super::super::runtime::new_runtime_actor_pool();
+        let executor = super::super::executor::XasrZipformerGgmlExecutor::default();
 
         let transcribe = |warm_up: bool| -> String {
-            let runtime = super::super::runtime::checkout_prepared_runtime(
-                &runtime_pool,
-                &preflight,
-                request.resolved_runtime.backend(),
-                &request.execution_lane,
-            )
-            .expect("streaming runtime");
+            let runtime = checkout_test_stream(&executor, &request).expect("streaming runtime");
             let mut decoder = XasrIncrementalDecoder::new(
                 &request,
                 crate::arch::XASR_ZIPFORMER_STREAMING_EXECUTOR_COMPONENT_ID,

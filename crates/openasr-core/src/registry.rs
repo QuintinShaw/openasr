@@ -351,8 +351,7 @@ pub enum CatalogModelKind {
     /// introducing a new model kind). `#[serde(other)]` routes any
     /// unrecognized wire string here instead of failing the whole catalog
     /// parse; a model in this state is dropped from the loaded catalog by
-    /// [`filter_forward_compatible_catalog`] (hidden, not rejected) with a
-    /// one-line diagnostic -- see `RELEASING.md#catalog-compatibility`.
+    /// [`filter_forward_compatible_catalog`] (hidden, not rejected); see `docs/RELEASING.md#catalog-compatibility`.
     #[serde(other)]
     Unknown,
 }
@@ -404,7 +403,7 @@ pub enum CatalogLanguageMode {
     /// A `language_mode` value this build does not recognize. Purely
     /// descriptive metadata (never gates pull/dispatch), so an unrecognized
     /// value is tolerated in place rather than failing the catalog parse --
-    /// see `RELEASING.md#catalog-compatibility`.
+    /// see `docs/RELEASING.md#catalog-compatibility`.
     #[serde(other)]
     Unknown,
 }
@@ -497,6 +496,37 @@ pub fn model_install_license_decision(
             ModelInstallLicenseDecision::ExplicitAcceptanceRequired
         }
         LicenseClass::Unknown => ModelInstallLicenseDecision::Unsupported,
+    }
+}
+
+/// Format a refusal for the shared install policy. With no override the
+/// retry instruction uses the HTTP and C API acceptance syntax.
+pub fn model_install_license_refusal(
+    resolved: &ResolvedCatalogPull,
+    accepted: bool,
+    retry_instruction: Option<&str>,
+) -> Option<String> {
+    match model_install_license_decision(&resolved.license_class, accepted) {
+        ModelInstallLicenseDecision::Allowed => None,
+        ModelInstallLicenseDecision::Unsupported => Some(format!(
+            "Model '{}' has an unsupported license class and cannot be installed by this OpenASR version.",
+            resolved.model_id
+        )),
+        ModelInstallLicenseDecision::ExplicitAcceptanceRequired => {
+            let reason = if resolved.license_class == LicenseClass::Noncommercial {
+                format!(
+                    "Model '{}' is licensed for non-commercial use only ({}).\nReview {}",
+                    resolved.model_id, resolved.license, resolved.license_url
+                )
+            } else {
+                format!(
+                    "Model '{}' requires vendor license acceptance before installation.\nOpen vendor site: {}",
+                    resolved.model_id, resolved.license_url
+                )
+            };
+            let instruction = retry_instruction.unwrap_or("Then retry with accept_license=true.");
+            Some(format!("{reason}\n{instruction}"))
+        }
     }
 }
 
@@ -1583,7 +1613,7 @@ pub fn load_model_catalog_with_transport(
                 // even though the signature verified: fall through to the
                 // same cache/embedded degrade chain as a transport/signature
                 // failure, rather than hard-failing the whole load. See
-                // RELEASING.md#catalog-compatibility --
+                // docs/RELEASING.md#catalog-compatibility --
                 // this is the fix for the incident where a signature-valid
                 // but structurally-wrong cached payload bricked the daemon
                 // with no fallback attempted.
@@ -1674,7 +1704,7 @@ pub(crate) fn load_model_catalog_from_verified_cache(
 /// internal, full `model-registry/catalog.json` (which intentionally carries
 /// staged entries for repo-checkout dev preview, see
 /// [`preview_local_catalog_file_with_identity`]) that ended up in the
-/// runtime's `$OPENASR_HOME/catalog.json` cache (see `RELEASING.md#catalog-compatibility`). Refusing to use it
+/// runtime's `$OPENASR_HOME/catalog.json` cache (see `docs/RELEASING.md#catalog-compatibility`). Refusing to use it
 /// here routes the caller into the normal cache/embedded fallback chain
 /// rather than serving unreleased models under the production identity.
 ///
@@ -1828,7 +1858,7 @@ fn read_and_verify_local_catalog_file(
     ) {
         Ok(catalog_security::BootEpochOutcome::Current) => None,
         Ok(catalog_security::BootEpochOutcome::BelowFloor { floor }) => Some(format!(
-            "local catalog '{source_label}' epoch {} is below the epoch floor {floor} recorded on this machine; loading it anyway as a degraded boot candidate rather than refusing to start (see RELEASING.md#catalog-compatibility)",
+            "local catalog '{source_label}' epoch {} is below the epoch floor {floor} recorded on this machine; loading it anyway as a degraded boot candidate rather than refusing to start (see docs/RELEASING.md#catalog-compatibility)",
             verified.catalog_epoch
         )),
         Err(error) => {
@@ -1931,7 +1961,7 @@ pub fn load_local_catalog_file_with_identity(
 ///   into the same cache a REAL installed OpenASR binary reads as its offline
 ///   fallback would contaminate it with unreleased-model data -- this is the
 ///   exact mechanism that produced a stale/incompatible cached catalog on a
-///   contributor's machine (see `RELEASING.md#catalog-compatibility`). A plain
+///   contributor's machine (see `docs/RELEASING.md#catalog-compatibility`). A plain
 ///   `cargo run -p openasr-cli -- doctor` from a checkout gains nothing from
 ///   caching this file (it is re-read fresh from the repo tree every run), so
 ///   there is no functional tradeoff in never writing it.
@@ -2105,7 +2135,7 @@ pub fn resolve_runtime_catalog(
 /// `schema_version`, or a structurally invalid entry that survives filtering
 /// (bad hex digest, URL not pinned to `hf_repo`/`hf_revision`, ...) --
 /// `validate_model_catalog` below is unchanged for those. See
-/// `RELEASING.md#catalog-compatibility` for the full contract and
+/// `docs/RELEASING.md#catalog-compatibility` for the full contract and
 /// `registry::load_model_catalog` for how a caller that gets `Err` here
 /// degrades to a cached/embedded catalog instead of failing to start.
 pub fn parse_model_catalog(contents: &str, source: &str) -> Result<ModelCatalog, CatalogError> {
@@ -2114,12 +2144,7 @@ pub fn parse_model_catalog(contents: &str, source: &str) -> Result<ModelCatalog,
             catalog_source: source.to_string(),
             source_error,
         })?;
-    for note in filter_forward_compatible_catalog(&mut catalog) {
-        // Library consumers may have no stderr or a launcher-owned pipe whose
-        // reader has closed. A compatibility note must not turn an otherwise
-        // valid catalog load into a panic, including during GUI startup.
-        let _ = writeln!(std::io::stderr().lock(), "openasr: {note}");
-    }
+    filter_forward_compatible_catalog(&mut catalog);
     validate_model_catalog(&catalog, source)?;
     Ok(catalog)
 }
@@ -2133,85 +2158,25 @@ pub fn parse_model_catalog(contents: &str, source: &str) -> Result<ModelCatalog,
 /// can gate what a client is allowed to show/download/stage, so "hide" (not
 /// "show with a guessed value") is the only safe degrade.
 ///
-/// Returns human-readable notes for the caller to log. ABI schema mismatches
-/// are counted in one summary per load, rather than one line per historical pack;
-/// never panics. Deliberately does NOT touch `languages` -- a plain
-/// `Vec<String>`, any code (including one this build has no curated label
-/// for) is always tolerated and displayed as-is, no filtering needed. See
-/// `RELEASING.md#catalog-compatibility`.
-fn filter_forward_compatible_catalog(catalog: &mut ModelCatalog) -> Vec<String> {
-    let mut notes = Vec::new();
-    let mut incompatible_abi_counts = BTreeMap::<u32, usize>::new();
+/// Never filter languages: unknown recognition codes are displayed as-is.
+fn filter_forward_compatible_catalog(catalog: &mut ModelCatalog) {
     catalog.models.retain(|model| {
-        if model.kind == CatalogModelKind::Unknown {
-            notes.push(format!(
-                "catalog: hiding model '{}': unrecognized kind (needs a newer OpenASR build)",
-                model.id
-            ));
-            return false;
-        }
-        if model.license_class == LicenseClass::Unknown {
-            notes.push(format!(
-                "catalog: hiding model '{}': unrecognized license_class (needs a newer OpenASR build)",
-                model.id
-            ));
-            return false;
-        }
-        if let Some(capability) = &model.capability
-            && capability.role == CatalogCapabilityRole::Unknown
-        {
-            notes.push(format!(
-                "catalog: hiding model '{}': unrecognized capability role (needs a newer OpenASR build)",
-                model.id
-            ));
-            return false;
-        }
-        true
+        model.kind != CatalogModelKind::Unknown
+            && model.license_class != LicenseClass::Unknown
+            && model
+                .capability
+                .as_ref()
+                .is_none_or(|capability| capability.role != CatalogCapabilityRole::Unknown)
     });
     catalog.backends.retain(|backend| {
-        if backend.vendor == CatalogBackendVendor::Unknown {
-            notes.push(format!(
-                "catalog: hiding backend '{}': unrecognized vendor (needs a newer OpenASR build)",
-                backend.id
-            ));
-            return false;
-        }
-        if backend.activation.state == CatalogBackendActivationState::Unknown {
-            notes.push(format!(
-                "catalog: hiding backend '{}': unrecognized activation state (needs a newer OpenASR build)",
-                backend.id
-            ));
-            return false;
-        }
-        if backend.host_abi.schema_version != BACKEND_HOST_ABI_SCHEMA_VERSION {
-            *incompatible_abi_counts.entry(backend.host_abi.schema_version).or_default() += 1;
-            return false;
-        }
-        if backend
-            .files
-            .iter()
-            .any(|file| file.role == CatalogBackendFileRole::Unknown)
-        {
-            notes.push(format!(
-                "catalog: hiding backend '{}': unrecognized file role (needs a newer OpenASR build)",
-                backend.id
-            ));
-            return false;
-        }
-        true
+        backend.vendor != CatalogBackendVendor::Unknown
+            && backend.activation.state != CatalogBackendActivationState::Unknown
+            && backend.host_abi.schema_version == BACKEND_HOST_ABI_SCHEMA_VERSION
+            && backend
+                .files
+                .iter()
+                .all(|file| file.role != CatalogBackendFileRole::Unknown)
     });
-    if !incompatible_abi_counts.is_empty() {
-        let count: usize = incompatible_abi_counts.values().sum();
-        let schemas = incompatible_abi_counts
-            .iter()
-            .map(|(schema, count)| format!("{schema}: {count}"))
-            .collect::<Vec<_>>()
-            .join(", ");
-        notes.push(format!(
-            "catalog: hiding {count} backend packs with unsupported host ABI schemas ({schemas}); this build supports {BACKEND_HOST_ABI_SCHEMA_VERSION}"
-        ));
-    }
-    notes
 }
 
 pub fn resolve_catalog_pull(
@@ -2946,7 +2911,7 @@ fn read_and_verify_catalog_manifest(
 /// embedded snapshot, recording [`catalog_security::record_catalog_degraded`]
 /// (with a clear stderr line) on whichever tier actually succeeds, so the
 /// daemon still starts instead of bricking on a bad primary source -- see
-/// `RELEASING.md#catalog-compatibility`.
+/// `docs/RELEASING.md#catalog-compatibility`.
 fn load_cached_signed_catalog(
     source: &str,
     home: &Path,
@@ -3039,7 +3004,7 @@ pub fn load_embedded_signed_catalog(home: &Path) -> Result<ModelCatalog, Catalog
         Ok(catalog_security::BootEpochOutcome::Current) => {}
         Ok(catalog_security::BootEpochOutcome::BelowFloor { floor }) => {
             let reason = format!(
-                "embedded catalog epoch {} is below the epoch floor {floor} recorded on this machine; using it anyway as a degraded boot candidate rather than refusing to start (see RELEASING.md#catalog-compatibility)",
+                "embedded catalog epoch {} is below the epoch floor {floor} recorded on this machine; using it anyway as a degraded boot candidate rather than refusing to start (see docs/RELEASING.md#catalog-compatibility)",
                 verified.catalog_epoch
             );
             let _ = writeln!(std::io::stderr().lock(), "openasr: warning: {reason}");
@@ -3053,18 +3018,6 @@ pub fn load_embedded_signed_catalog(home: &Path) -> Result<ModelCatalog, Catalog
         }
     }
     parse_model_catalog(EMBEDDED_CATALOG_JSON, "<embedded catalog>")
-}
-
-/// Qualification by shipped artifact must not touch the home catalog or its
-/// epoch floor. An invalid embedded snapshot cannot authorize an optimization.
-pub(crate) fn embedded_model_quants(id: &str) -> Option<Vec<CatalogQuant>> {
-    embedded_catalog_fingerprint().ok()?;
-    parse_model_catalog(EMBEDDED_CATALOG_JSON, "<embedded catalog>")
-        .ok()?
-        .models
-        .into_iter()
-        .find(|model| model.id == id)
-        .map(|model| model.quants)
 }
 
 /// The embedded bundled catalog's signature-verified `(catalog_sha256,

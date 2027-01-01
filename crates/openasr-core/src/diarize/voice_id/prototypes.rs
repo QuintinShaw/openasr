@@ -4,7 +4,7 @@
 //! quality-weighted clustering inside one EmbeddingSpace, medoid (real sample)
 //! selection, and a per-person active cap.
 
-use super::domain::{PersonPrototype, PrototypeMember, SampleEmbedding, SampleQuality};
+use super::domain::{PersonPrototype, PrototypeMember, SampleQuality};
 use super::ids::{PersonId, PrototypeId, SampleId};
 use super::space::{EmbeddingSpace, MATCHER_POLICY_VERSION};
 use crate::diarize::contract::SpeakerEmbedding;
@@ -82,28 +82,6 @@ pub fn build_person_prototypes(
     prototypes.sort_by(|a, b| b.0.total_cmp(&a.0));
     prototypes.truncate(MAX_PROTOTYPES_PER_PERSON);
     prototypes.into_iter().map(|(_, p)| p).collect()
-}
-
-/// Build [`PrototypeSample`] values from stored embeddings + quality rows.
-#[allow(dead_code)] // used by future service rebuild helpers and external callers
-pub fn prototype_samples_from_embeddings(
-    embeddings: &[SampleEmbedding],
-    qualities: &[(SampleId, SampleQuality)],
-) -> Vec<PrototypeSample> {
-    embeddings
-        .iter()
-        .filter_map(|embedding| {
-            let quality = qualities
-                .iter()
-                .find(|(id, _)| id == &embedding.sample_id)
-                .map(|(_, q)| q.clone())?;
-            Some(PrototypeSample {
-                sample_id: embedding.sample_id.clone(),
-                embedding: embedding.embedding.clone(),
-                quality,
-            })
-        })
-        .collect()
 }
 
 fn cluster_samples<'a>(

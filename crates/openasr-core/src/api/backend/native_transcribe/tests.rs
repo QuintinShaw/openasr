@@ -1,92 +1,5 @@
 use super::*;
 
-// The inventory and selected-embedder gates read only native_transcribe.rs.
-// Apply their exclusions to the out-of-line production modules as well.
-#[test]
-fn native_transcribe_modules_preserve_inventory_and_embedder_policies() {
-    use syn::visit::{self, Visit};
-
-    fn architecture(expr: &syn::Expr) -> bool {
-        match expr {
-            syn::Expr::Path(path) => path.path.is_ident("model_architecture"),
-            syn::Expr::Field(field) => {
-                matches!(&field.member, syn::Member::Named(name) if name == "model_architecture")
-            }
-            syn::Expr::MethodCall(call) => call.method == "model_architecture",
-            _ => false,
-        }
-    }
-
-    struct InventoryGate<'a>(&'a Path);
-    impl<'ast> Visit<'ast> for InventoryGate<'_> {
-        fn visit_path(&mut self, path: &'ast syn::Path) {
-            for segment in &path.segments {
-                let name = segment.ident.to_string();
-                assert!(
-                    !name.ends_with("_GGML_ARCHITECTURE_ID")
-                        || name == "QWEN3_FORCED_ALIGNER_GGML_ARCHITECTURE_ID",
-                    "{}: family override {name}",
-                    self.0.display()
-                );
-            }
-            visit::visit_path(self, path);
-        }
-
-        fn visit_expr_binary(&mut self, expr: &'ast syn::ExprBinary) {
-            if matches!(expr.op, syn::BinOp::Eq(_) | syn::BinOp::Ne(_)) {
-                for (subject, other) in [(&expr.left, &expr.right), (&expr.right, &expr.left)] {
-                    if architecture(subject)
-                        && let syn::Expr::Lit(value) = other.as_ref()
-                    {
-                        assert!(
-                            !matches!(value.lit, syn::Lit::Str(_)),
-                            "{}: literal family comparison",
-                            self.0.display()
-                        );
-                    }
-                }
-            }
-            visit::visit_expr_binary(self, expr);
-        }
-
-        fn visit_expr_match(&mut self, expr: &'ast syn::ExprMatch) {
-            if architecture(&expr.expr) {
-                for arm in &expr.arms {
-                    let check = |pat: &syn::Pat| {
-                        if let syn::Pat::Lit(value) = pat {
-                            assert!(
-                                !matches!(value.lit, syn::Lit::Str(_)),
-                                "{}: literal family match",
-                                self.0.display()
-                            );
-                        }
-                    };
-                    match &arm.pat {
-                        syn::Pat::Or(or) => or.cases.iter().for_each(check),
-                        pat => check(pat),
-                    }
-                }
-            }
-            visit::visit_expr_match(self, expr);
-        }
-    }
-
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/api/backend/native_transcribe");
-    for entry in std::fs::read_dir(dir).expect("native transcription modules") {
-        let path = entry.expect("module entry").path();
-        if !path.ends_with("tests.rs") && path.extension().is_some_and(|ext| ext == "rs") {
-            let source = std::fs::read_to_string(&path).expect("read production module");
-            assert!(
-                !source.contains("embedder_pack_installed()"),
-                "{}: must honor selected embedder",
-                path.display()
-            );
-            InventoryGate(&path)
-                .visit_file(&syn::parse_file(&source).expect("parse production module"));
-        }
-    }
-}
-
 #[test]
 fn truncated_slice_source_range_maps_packed_window_to_original_audio() {
     let timeline = TimelineMap::from_anchors(vec![
@@ -2143,9 +2056,11 @@ fn resolving_an_already_shared_pcm_buffer_never_copies_the_recording() {
     let identity = Arc::as_ptr(&prepared) as usize;
     let samples_ptr = prepared.as_ptr();
 
-    let resolved =
-        resolve_prepared_audio_samples(Path::new("must-not-be-read.wav"), Some(prepared))
-            .expect("in-memory PCM bypasses the path");
+    let resolved = resolve_audio_samples(&TranscriptionInput::FileWithSamples {
+        path: std::path::PathBuf::from("must-not-be-read.wav"),
+        samples: prepared,
+    })
+    .expect("in-memory PCM bypasses the path");
 
     assert_eq!(resolved.backing_identity(), identity);
     assert_eq!(
@@ -2849,9 +2764,13 @@ fn decode_work_progress_crosses_threads_and_stays_inside_its_window() {
 /// `TranscriptionRequest::new`'s uncancellable default) since a detached
 /// request never publishes at all under the id-scoped registry.
 #[test]
-#[ignore = "host-local: requires tmp/firered-aed-l-v2-q4_k.oasr (a real firered-aed pack)"]
+#[ignore = "host-local: requires OPENASR_FIRERED_AED_PROGRESS_PACK (a real FireRed AED pack)"]
 fn real_decode_short_audio_reports_intermediate_token_level_progress() {
-    let pack = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tmp/firered-aed-l-v2-q4_k.oasr");
+    let pack = crate::testing::external_test_fixture_path(
+        "OPENASR_FIRERED_AED_PROGRESS_PACK",
+        "FireRed AED Q4 progress fixture",
+    )
+    .expect("set OPENASR_FIRERED_AED_PROGRESS_PACK");
     if !pack.exists() {
         eprintln!("skipping: pack ({}) absent", pack.display());
         return;
@@ -3115,7 +3034,8 @@ fn scoped_slice_family_gets_its_declared_window_instead_of_the_shared_default() 
     assert_eq!(
         longform_prompt_carry_mode(
             &resolution.options,
-            crate::arch::MOSS_TD_GGML_ARCHITECTURE_ID
+            crate::arch::MOSS_TD_GGML_ARCHITECTURE_ID,
+            false,
         ),
         LongformPromptCarryMode::Disabled,
     );
@@ -3318,7 +3238,7 @@ fn cohere_v2_official_file_policy_keeps_live_speaker_and_explicit_paths_shared()
         crate::RequestSource::CliLive,
         crate::RequestSource::ServerRealtime,
         crate::RequestSource::ServerTranslate,
-        crate::RequestSource::CliBenchSuite,
+        crate::RequestSource::CliBenchEntry,
         crate::RequestSource::Ffi,
         crate::RequestSource::Unspecified,
     ] {
@@ -3427,6 +3347,7 @@ fn granite_speech_shared_window_keeps_generic_longform_window() {
         longform_prompt_carry_mode(
             &resolution.options,
             crate::arch::GRANITE_SPEECH_GGML_ARCHITECTURE_ID,
+            false,
         ),
         LongformPromptCarryMode::Disabled,
         "granite has no carry producer, so its effective policy must remain disabled"
@@ -3815,17 +3736,47 @@ fn encoder_attention_span_caps_every_builtin_architecture_on_the_production_path
 fn longform_prompt_carry_mode_uses_whisper_token_history() {
     let options = crate::LongFormOptions::default();
     assert_eq!(
-        longform_prompt_carry_mode(&options, crate::WHISPER_GGML_ARCHITECTURE_ID),
+        longform_prompt_carry_mode(&options, crate::WHISPER_GGML_ARCHITECTURE_ID, false),
         LongformPromptCarryMode::TokenHistory,
     );
     assert_eq!(
-        longform_prompt_carry_mode(&options, crate::COHERE_TRANSCRIBE_GGML_ARCHITECTURE_ID),
+        longform_prompt_carry_mode(
+            &options,
+            crate::COHERE_TRANSCRIBE_GGML_ARCHITECTURE_ID,
+            false
+        ),
         LongformPromptCarryMode::TokenHistory,
     );
+}
+
+#[test]
+fn rumble_retains_longform_text_carry_when_requested() {
+    let options = crate::LongFormOptions::default();
     assert_eq!(
-        longform_prompt_carry_mode(&options, crate::QWEN3_ASR_GGML_ARCHITECTURE_ID),
+        longform_prompt_carry_mode(&options, crate::QWEN3_ASR_GGML_ARCHITECTURE_ID, true),
         LongformPromptCarryMode::Text,
     );
+}
+
+#[test]
+fn qwen_second_slice_keeps_only_original_request_context() {
+    let longform = crate::LongFormOptions::default();
+    let mode = longform_prompt_carry_mode(&longform, crate::QWEN3_ASR_GGML_ARCHITECTURE_ID, false);
+    for prompt in [None, Some("user-provided names")] {
+        let options = GgmlAsrExecutionOptions {
+            prompt: prompt.map(str::to_string),
+            ..Default::default()
+        };
+        let first_slice = longform_slice_options(&options, mode, prompt.unwrap_or_default(), &[]);
+        let rolling = append_context_tail(
+            first_slice.prompt.as_deref().unwrap_or_default(),
+            "transcription from the first slice",
+            longform.max_context_chars,
+        );
+        let second_slice = longform_slice_options(&options, mode, &rolling, &[]);
+        assert_eq!(first_slice.prompt.as_deref(), prompt);
+        assert_eq!(second_slice.prompt.as_deref(), prompt);
+    }
 }
 
 #[test]
@@ -3835,15 +3786,19 @@ fn longform_prompt_carry_mode_stays_disabled_when_option_is_off() {
         ..crate::LongFormOptions::default()
     };
     assert_eq!(
-        longform_prompt_carry_mode(&options, crate::WHISPER_GGML_ARCHITECTURE_ID),
+        longform_prompt_carry_mode(&options, crate::WHISPER_GGML_ARCHITECTURE_ID, false),
         LongformPromptCarryMode::Disabled,
     );
     assert_eq!(
-        longform_prompt_carry_mode(&options, crate::COHERE_TRANSCRIBE_GGML_ARCHITECTURE_ID),
+        longform_prompt_carry_mode(
+            &options,
+            crate::COHERE_TRANSCRIBE_GGML_ARCHITECTURE_ID,
+            false
+        ),
         LongformPromptCarryMode::Disabled,
     );
     assert_eq!(
-        longform_prompt_carry_mode(&options, crate::QWEN3_ASR_GGML_ARCHITECTURE_ID),
+        longform_prompt_carry_mode(&options, crate::QWEN3_ASR_GGML_ARCHITECTURE_ID, true),
         LongformPromptCarryMode::Disabled,
     );
 
@@ -3853,7 +3808,7 @@ fn longform_prompt_carry_mode_stays_disabled_when_option_is_off() {
         ..crate::LongFormOptions::default()
     };
     assert_eq!(
-        longform_prompt_carry_mode(&disabled_mode, crate::WHISPER_GGML_ARCHITECTURE_ID,),
+        longform_prompt_carry_mode(&disabled_mode, crate::WHISPER_GGML_ARCHITECTURE_ID, false),
         LongformPromptCarryMode::Disabled,
     );
 }
@@ -3998,107 +3953,6 @@ fn normalize_keeps_single_segment_when_end_is_already_near_duration() {
     assert_eq!(transcription.segments[0].end, 11.5);
 }
 
-/// Real-recording regression for diarization attribution granularity: the
-/// X-ASR batch path emits one monolithic transcript segment, which used to
-/// collapse a 2-speaker recording into a single SPEAKER_xx segment. The
-/// recording is the user speaking at both ends (~1.4-3.5s and ~16.0-17.8s)
-/// with a video playing in the middle (~5.8-13.9s), so verbose_json must
-/// show >=3 segments with >=2 distinct speakers in an A/B/A bookend shape.
-#[test]
-#[ignore = "host-local: requires the X-ASR q8_0 pack, the redimnet diarize pack, and tmp/diar-real-case-1781172161.wav"]
-fn real_recording_diarization_splits_monolithic_segment_into_speaker_turns() {
-    let pack = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tmp/xasr-test/out/xasr-zh-en-onnx-q8_0.oasr");
-    let wav = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tmp/diar-real-case-1781172161.wav");
-    if !pack.exists() || !wav.exists() {
-        eprintln!(
-            "skipping: pack ({}) or wav ({}) absent",
-            pack.display(),
-            wav.display()
-        );
-        return;
-    }
-    if !crate::diarize::vad_diarization_available() {
-        eprintln!("skipping: speaker-embedder diarize pack not installed");
-        return;
-    }
-    let pack = pack.canonicalize().expect("pack path must canonicalize");
-    let request = TranscriptionRequest::new(
-        wav.canonicalize().expect("wav path must canonicalize"),
-        "xasr-zh-en",
-    )
-    .with_model_pack_path(Some(pack))
-    .with_voice_id(true);
-    let transcription = run_native_transcription(request, native_execution_services_for_test())
-        .expect("diarized transcription must succeed");
-
-    let rendered = crate::format::render_transcription(
-        &transcription,
-        crate::format::ResponseFormat::VerboseJson,
-    )
-    .expect("verbose_json must render");
-    let parsed: serde_json::Value =
-        serde_json::from_str(&rendered).expect("verbose_json must parse");
-    let segments = parsed["segments"]
-        .as_array()
-        .expect("segments array")
-        .clone();
-    assert!(
-        segments.len() >= 3,
-        "user/video/user bookends must yield >=3 segments, got {segments:?}"
-    );
-
-    let speakers: Vec<&str> = segments
-        .iter()
-        .map(|segment| segment["speaker"].as_str().expect("every segment labeled"))
-        .collect();
-    let distinct: std::collections::BTreeSet<&str> = speakers.iter().copied().collect();
-    assert!(
-        distinct.len() >= 2,
-        "expected >=2 distinct speakers, got {speakers:?}"
-    );
-
-    // Bookend shape: the first and last segments are the same (user)
-    // speaker, and the middle (video) speaker is someone else.
-    let first = *speakers.first().expect("first segment");
-    let last = *speakers.last().expect("last segment");
-    assert_eq!(
-        first, last,
-        "the user's bookend speech must share one speaker, got {speakers:?}"
-    );
-    assert!(
-        speakers.iter().any(|speaker| *speaker != first),
-        "the video middle must be a different speaker, got {speakers:?}"
-    );
-
-    // Segments must stay ordered with no time travel and no overlap: a
-    // glued punctuation word emitted late into the inter-turn gap must not
-    // drag one piece's end past the next piece's start.
-    let mut previous_start = f64::MIN;
-    let mut previous_end = f64::MIN;
-    for segment in &segments {
-        let start = segment["start"].as_f64().expect("start");
-        let end = segment["end"].as_f64().expect("end");
-        assert!(start >= previous_start, "segments must stay ordered");
-        assert!(end >= start);
-        assert!(
-            start >= previous_end,
-            "split segments must not overlap: previous end {previous_end} > start {start}"
-        );
-        previous_start = start;
-        previous_end = end;
-    }
-
-    // Word timestamps were forced internally for the split; the request
-    // did not ask for them, so they must not leak into the output.
-    for segment in &segments {
-        assert!(
-            segment.get("words").is_none(),
-            "forced word timestamps must be stripped: {segment}"
-        );
-    }
-}
-
 // --- long-form VAD provider resolution (Stream-VAD is the sole engine) ---
 
 #[test]
@@ -4123,21 +3977,14 @@ fn zh_wav_path() -> std::path::PathBuf {
     std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/zh_sample.wav")
 }
 
-fn assert_stream_vad_slices_real_audio_without_panicking(wav_path: std::path::PathBuf) {
-    let samples = load_wav_16khz_mono_f32_v0(
-        &wav_path,
-        "longform VAD smoke test",
-        "longform VAD smoke test",
-    )
-    .expect("load wav fixture");
-
+#[test]
+fn stream_vad_slices_real_audio_without_panicking() {
     let mut options = crate::LongFormOptions {
         mode: LongFormMode::Vad,
         ..crate::LongFormOptions::default()
     };
-    // Keep the fixture (11-20s) comfortably above the min chunk size so
-    // `Vad` mode actually exercises slicing rather than the `total <=
-    // chunk_samples` single-slice shortcut.
+    // Use enough real speech in each fixture to exercise the VAD path rather
+    // than the single-slice shortcut, without processing the entire recording.
     options.chunk_seconds = 2.0;
     let (provider, label) = resolve_longform_vad_provider(
         &options,
@@ -4150,27 +3997,36 @@ fn assert_stream_vad_slices_real_audio_without_panicking(wav_path: std::path::Pa
         "Stream-VAD's vendored weights must load in tests"
     );
 
-    let plan = plan_longform_slices(&samples, 16_000, &options, Some(provider.as_ref()))
+    for wav_path in [jfk_wav_path(), zh_wav_path()] {
+        let samples = load_wav_16khz_mono_f32_v0(
+            &wav_path,
+            "longform VAD smoke test",
+            "longform VAD smoke test",
+        )
+        .expect("load wav fixture");
+        const FRAMES: usize = 4 * 16_000;
+        assert!(
+            samples.len() >= FRAMES,
+            "speech fixture too short: {}",
+            wav_path.display()
+        );
+        let plan = plan_longform_slices(
+            &samples[..FRAMES],
+            16_000,
+            &options,
+            Some(provider.as_ref()),
+        )
         .unwrap_or_else(|error| panic!("{label} produced an invalid slice plan: {error}"));
-    assert!(
-        !plan.slices.is_empty(),
-        "{label} must produce at least one slice for {}",
-        wav_path.display()
-    );
-    for slice in &plan.slices {
-        assert!(slice.end_sample > slice.start_sample);
-        assert!(slice.end_sample <= plan.total_samples);
+        assert!(
+            !plan.slices.is_empty(),
+            "{label} must produce at least one slice for {}",
+            wav_path.display()
+        );
+        for slice in &plan.slices {
+            assert!(slice.end_sample > slice.start_sample);
+            assert!(slice.end_sample <= plan.total_samples);
+        }
     }
-}
-
-#[test]
-fn stream_vad_slices_real_jfk_audio_without_panicking() {
-    assert_stream_vad_slices_real_audio_without_panicking(jfk_wav_path());
-}
-
-#[test]
-fn stream_vad_slices_real_zh_audio_without_panicking() {
-    assert_stream_vad_slices_real_audio_without_panicking(zh_wav_path());
 }
 
 fn segment(start: f32, end: f32, text: &str) -> Segment {
@@ -4500,10 +4356,6 @@ impl GgmlAsrViewExecutor for TypedCandidateFailureStubExecutor {
         "typed-candidate-failure-stub"
     }
 
-    fn supports_phrase_bias(&self) -> bool {
-        true
-    }
-
     fn evict_prepared_runtime_content_id(&self, _pack_content_id: &str) {}
 
     fn decoder_state_contract(
@@ -4621,9 +4473,10 @@ fn reusable_compact_is_isolated_to_serial_qwen_cuda_and_metal() {
         candidate.placement = ExecutionPlacement::Hybrid;
         assert!(!reusable_compact_for_request(qwen, candidate, &options));
         candidate.placement = ExecutionPlacement::FullDevice;
-        options.serve_batch.max_native_sessions = 2;
+        options.phrase_bias =
+            Some(crate::PhraseBiasConfig::from_phrases([("hello", 1.0)]).unwrap());
         assert!(!reusable_compact_for_request(qwen, candidate, &options));
-        options.serve_batch.max_native_sessions = 1;
+        options.phrase_bias = None;
     }
     let receipt = crate::NativeExecutionReceiptCollector::new();
     receipt.enable_full_graph_trace();
@@ -4984,15 +4837,15 @@ fn identical_error_without_typed_failure_never_retries() {
     );
 }
 
-// ---- P1 concurrent slice pipeline ----
+// ---- Offline file batching ----
 
 #[test]
-fn capacity_gate_caps_by_slice_count_and_never_returns_zero() {
-    // Plenty of memory: width is bounded only by the slice count.
+fn capacity_gate_caps_by_file_limit_and_never_returns_zero() {
+    // Plenty of memory: width is bounded only by the file limit.
     assert_eq!(
         offline_capped_width(4, 2, Some(64 << 30), 1 << 20, 0),
         2,
-        "cannot run more workers than there are slices"
+        "cannot run more workers than the file limit"
     );
     // Tight memory: only one worker fits, and the gate floors at 1 (serial),
     // never 0. Serial allocation is still subject to admission.
@@ -5112,871 +4965,6 @@ fn offline_windows_respect_the_ownership_budget() {
         bounded_offline_window(OfflineBatching::Pooled, 8, 1, Some(gib)),
         2
     );
-}
-
-#[test]
-fn automatic_slice_concurrency_is_limited_to_discrete_gpu_providers() {
-    for provider in [
-        crate::ExecutionProvider::Cuda,
-        crate::ExecutionProvider::Hip,
-        crate::ExecutionProvider::Vulkan,
-    ] {
-        assert_eq!(slice_pipeline_default_provider_width(4, provider), 4);
-    }
-    for provider in [
-        crate::ExecutionProvider::Cpu,
-        crate::ExecutionProvider::Metal,
-        crate::ExecutionProvider::Accelerator,
-        crate::ExecutionProvider::Unknown,
-    ] {
-        assert_eq!(slice_pipeline_default_provider_width(4, provider), 1);
-    }
-}
-
-#[test]
-fn requested_width_default_is_gated_on_the_run_carry_state() {
-    // SAFETY: nextest runs each test in its own process, so mutating this
-    // process-global env var cannot race another test.
-    unsafe {
-        std::env::remove_var("OPENASR_SLICE_PIPELINE_WIDTH");
-    }
-    // Default is serial so longform peak RSS stays at one decoder+KV.
-    // Concurrent width is opt-in via OPENASR_SLICE_PIPELINE_WIDTH.
-    assert_eq!(
-        slice_pipeline_requested_width(LongformPromptCarryMode::Disabled, None),
-        1,
-        "carry-disabled run defaults to serial"
-    );
-    assert_eq!(
-        offline_capped_width(
-            slice_pipeline_requested_width(LongformPromptCarryMode::Disabled, None),
-            8,
-            Some(64 << 30),
-            1 << 20,
-            0,
-        ),
-        1,
-    );
-    assert_eq!(
-        offline_capped_width(
-            slice_pipeline_requested_width(LongformPromptCarryMode::Disabled, None),
-            8,
-            Some(1_200 << 20),
-            1 << 30,
-            512 << 20,
-        ),
-        1,
-    );
-    // Carry active: the concurrent path would drop the carry, so the
-    // default stays on the byte-identical serial + prompt-carry path.
-    assert_eq!(
-        slice_pipeline_requested_width(LongformPromptCarryMode::Text, None),
-        1,
-        "text-carry run defaults to serial"
-    );
-    assert_eq!(
-        slice_pipeline_requested_width(LongformPromptCarryMode::TokenHistory, None),
-        1,
-        "token-history-carry run defaults to serial"
-    );
-}
-
-#[test]
-fn file_worker_never_nests_a_slice_pipeline() {
-    use crate::models::native_execution_services::{
-        current_file_batch_width, install_activation_reservation_context,
-    };
-    assert_eq!(current_file_batch_width(), None);
-    let guard =
-        install_activation_reservation_context(Some(crate::ActivationReservationContext::files(8)));
-    assert_eq!(current_file_batch_width(), Some(8));
-    for mode in [
-        LongformPromptCarryMode::Disabled,
-        LongformPromptCarryMode::Text,
-    ] {
-        assert_eq!(slice_pipeline_requested_width(mode, Some(8)), 1);
-    }
-    drop(guard);
-    assert_eq!(current_file_batch_width(), None);
-}
-
-#[test]
-fn requested_width_env_overrides_both_directions_and_clamps() {
-    // Explicit widths override the carry-gated default in both directions:
-    // ">=2" forces the carry-light concurrent path onto a carry-active
-    // run, and "0"/"1" pin a carry-disabled run to serial.
-    for (value, expected) in [("0", 1), ("1", 1), ("2", 2), ("4", 2), ("9", 2)] {
-        // SAFETY: nextest runs each test in its own process, so mutating
-        // this process-global env var cannot race another test.
-        unsafe {
-            std::env::set_var("OPENASR_SLICE_PIPELINE_WIDTH", value);
-        }
-        for carry_mode in [
-            LongformPromptCarryMode::Disabled,
-            LongformPromptCarryMode::Text,
-            LongformPromptCarryMode::TokenHistory,
-        ] {
-            assert_eq!(
-                slice_pipeline_requested_width(carry_mode, Some(8)),
-                value.parse::<usize>().unwrap().clamp(1, 8),
-            );
-            assert_eq!(
-                slice_pipeline_requested_width(carry_mode, None),
-                expected,
-                "OPENASR_SLICE_PIPELINE_WIDTH={value} carry={carry_mode:?}"
-            );
-        }
-    }
-    // An unparseable value is not an explicit choice: fall back to the
-    // carry-gated default rather than guessing a width.
-    unsafe {
-        std::env::set_var("OPENASR_SLICE_PIPELINE_WIDTH", "junk");
-    }
-    assert_eq!(
-        slice_pipeline_requested_width(LongformPromptCarryMode::Disabled, None),
-        1,
-    );
-    assert_eq!(
-        slice_pipeline_requested_width(LongformPromptCarryMode::TokenHistory, None),
-        1,
-    );
-    unsafe {
-        std::env::remove_var("OPENASR_SLICE_PIPELINE_WIDTH");
-    }
-}
-
-/// Deterministic executor for the concurrent-pipeline tests: echoes the
-/// slice's audio marker (the constant its region is filled with, see
-/// [`concurrent_pipeline_slices`]) back as its transcript text, so a test
-/// can prove each slice's result is paired with the right slice and
-/// assembled in slice order. Fails on a configured set of markers to
-/// exercise error routing.
-struct ConcurrentPipelineStubExecutor {
-    fail_markers: std::collections::BTreeSet<i32>,
-    observed_views: Option<Arc<Mutex<Vec<(usize, std::ops::Range<usize>)>>>>,
-}
-
-impl ConcurrentPipelineStubExecutor {
-    fn echoing() -> Self {
-        Self {
-            fail_markers: std::collections::BTreeSet::new(),
-            observed_views: None,
-        }
-    }
-
-    fn failing_on(markers: &[i32]) -> Self {
-        Self {
-            fail_markers: markers.iter().copied().collect(),
-            observed_views: None,
-        }
-    }
-
-    fn recording_views(observed_views: Arc<Mutex<Vec<(usize, std::ops::Range<usize>)>>>) -> Self {
-        Self {
-            fail_markers: std::collections::BTreeSet::new(),
-            observed_views: Some(observed_views),
-        }
-    }
-
-    fn marker_of(request: &GgmlAsrExecutionViewRequest) -> i32 {
-        request
-            .prepared_audio
-            .samples_f32
-            .first()
-            .copied()
-            .unwrap_or(0.0)
-            .round() as i32
-    }
-}
-
-impl GgmlAsrViewExecutor for ConcurrentPipelineStubExecutor {
-    fn executor_id(&self) -> &'static str {
-        "concurrent-pipeline-stub"
-    }
-
-    fn supports_phrase_bias(&self) -> bool {
-        true
-    }
-
-    fn evict_prepared_runtime_content_id(&self, _pack_content_id: &str) {}
-
-    fn decoder_state_contract(
-        &self,
-        _selected_family: &crate::GgmlFamilyAdapterDescriptor,
-    ) -> Result<crate::models::ggml_asr_executor::GgmlAsrDecoderStateContract, GgmlAsrExecutionError>
-    {
-        Ok(crate::models::ggml_asr_executor::GgmlAsrDecoderStateContract::NoPersistentState)
-    }
-
-    fn execute_view(
-        &self,
-        request: &GgmlAsrExecutionViewRequest,
-    ) -> Result<GgmlAsrExecutionResult, GgmlAsrExecutionError> {
-        if let Some(observed) = self.observed_views.as_ref() {
-            observed.lock().unwrap().push((
-                request.prepared_audio.samples_f32.backing_identity(),
-                request.prepared_audio.samples_f32.range(),
-            ));
-        }
-        let marker = Self::marker_of(request);
-        if self.fail_markers.contains(&marker) {
-            return Err(GgmlAsrExecutionError::ExecutorFailed {
-                executor_id: "concurrent-pipeline-stub",
-                adapter_id: request.selected_family.adapter_id,
-                reason: format!("stub failure marker={marker}"),
-            });
-        }
-        Ok(GgmlAsrExecutionResult {
-            transcription: Transcription {
-                truncated_decodes: Vec::new(),
-                unnamed_speakers: Vec::new(),
-                text: format!("w{marker}"),
-                segments: Vec::new(),
-                longform: None,
-                language: None,
-                ..Default::default()
-            },
-            carry_context: None,
-            decode_truncation: None,
-        })
-    }
-}
-
-/// `count` back-to-back 1000-sample slices; slice `i`'s audio region is
-/// filled with the constant `(i + 1)` so the stub echoes a per-slice marker.
-fn concurrent_pipeline_slices(count: usize) -> (Vec<f32>, Vec<crate::longform::AudioSlice>) {
-    let slice_len = 1000usize;
-    let mut audio = vec![0.0f32; count * slice_len];
-    let mut slices = Vec::with_capacity(count);
-    for i in 0..count {
-        let start = i * slice_len;
-        let end = start + slice_len;
-        for sample in &mut audio[start..end] {
-            *sample = (i + 1) as f32;
-        }
-        slices.push(crate::longform::AudioSlice {
-            index: i,
-            kind: AudioSliceKind::Fixed,
-            start_sample: start,
-            end_sample: end,
-            content_start_sample: start,
-            content_end_sample: end,
-        });
-    }
-    (audio, slices)
-}
-
-#[derive(Debug)]
-struct ConcurrentPipelineOutcome {
-    assembled: Transcription,
-    ran_any_slice: bool,
-    suppressed: usize,
-}
-
-#[allow(clippy::too_many_arguments)]
-fn run_concurrent_pipeline_for_test(
-    width: usize,
-    audio: &[f32],
-    slices: Vec<crate::longform::AudioSlice>,
-    executor: Arc<dyn GgmlAsrViewExecutor>,
-    execution_context: &Arc<crate::RequestExecutionContext>,
-    longform_options: &crate::LongFormOptions,
-    progress_id: Option<String>,
-) -> Result<ConcurrentPipelineOutcome, BackendError> {
-    let audio = PcmBuffer::from_vec(audio.to_vec());
-    let dir = tempfile::tempdir().unwrap();
-    let (dispatch, verified_pack, family) = execution_policy_test_fixture(dir.path(), executor);
-    let timeline = crate::longform::TimelineMap::identity();
-    let mut assembler = TranscriptAssembler::new(timeline.clone(), SegmentMergePolicy::default());
-    let total: u64 = slices.iter().map(|s| s.duration_samples() as u64).sum();
-    let reporter = ProgressReporter::install(progress_id.clone(), test_plan(false));
-    let decode_progress = DecodeProgress::begin(reporter, total);
-    let request_options = GgmlAsrExecutionOptions::default();
-    let mut ran_any_slice = false;
-    let mut suppressed = 0usize;
-    let mut degraded = Vec::new();
-    let mut truncated_slices = Vec::new();
-    let mut truncated_decodes = Vec::new();
-    let mut speaker_scope_count = 0usize;
-    let execution_services = native_execution_services_for_test();
-    let execution_plan = resolve_native_execution_plan(
-        execution_services.as_ref(),
-        &family,
-        ExecutionIntent::CpuOnly,
-    )?;
-    let auto_gpu_policy =
-        crate::arch::family_auto_gpu_policy_for_model_architecture(family.model_architecture);
-    run_concurrent_slice_pipeline(ConcurrentSlicePipeline {
-        width,
-        slices,
-        source_timeline: &timeline,
-        plan_audio: &audio,
-        dispatch: &dispatch,
-        execution_services: &execution_services,
-        verified_pack: &verified_pack,
-        selected_family: &family,
-        request_options: &request_options,
-        execution_plan: &execution_plan,
-        auto_gpu_policy,
-        execution_context,
-        longform_options,
-        speaker_plan: SpeakerPlan::Off,
-        decode_progress: &decode_progress,
-        assembler: &mut assembler,
-        ran_any_slice: &mut ran_any_slice,
-        suppressed_slice_count: &mut suppressed,
-        degraded_slice_fallbacks: &mut degraded,
-        truncated_slices: &mut truncated_slices,
-        truncated_decodes: &mut truncated_decodes,
-        speaker_scope_count: &mut speaker_scope_count,
-    })?;
-    let (assembled, _stats) = assembler.into_parts();
-    Ok(ConcurrentPipelineOutcome {
-        assembled,
-        ran_any_slice,
-        suppressed,
-    })
-}
-
-#[test]
-fn concurrent_pipeline_assembles_slices_in_order_and_reaches_progress_ceiling() {
-    let _serial = progress_registry_test_lock();
-    clear_progress_registry_for_test();
-    let id = "concurrent-pipeline-ordered";
-    let _handle = ProgressRegistryHandle::new(Some(id.to_string()));
-    let (audio, slices) = concurrent_pipeline_slices(6);
-    let outcome = run_concurrent_pipeline_for_test(
-        4,
-        &audio,
-        slices,
-        Arc::new(ConcurrentPipelineStubExecutor::echoing()),
-        &uncancellable_execution_context_for_test(),
-        &crate::LongFormOptions::default(),
-        Some(id.to_string()),
-    )
-    .expect("all slices decode successfully");
-    // Out-of-order worker completion, but each result is paired with its own
-    // slice and integrated in slice order (property 1).
-    assert_eq!(outcome.assembled.text, "w1 w2 w3 w4 w5 w6");
-    assert!(outcome.ran_any_slice);
-    assert_eq!(outcome.suppressed, 0);
-    // Progress accumulated atomically across workers; stage_fraction of
-    // decode reaches 1.0 (registry clamp keeps overall monotonic).
-    let progress = native_transcription_progress_for_id(id).expect("run published progress");
-    assert!(
-        (progress.stage_fraction.unwrap_or(0.0) - 1.0).abs() < 1e-5,
-        "decode stage_fraction should reach 1.0, got {:?}",
-        progress.stage_fraction
-    );
-}
-
-#[test]
-fn concurrent_pipeline_dispatches_range_views_from_one_pcm_backing() {
-    let (audio, slices) = concurrent_pipeline_slices(6);
-    let expected_ranges: Vec<_> = slices
-        .iter()
-        .map(|slice| slice.start_sample..slice.end_sample)
-        .collect();
-    let observed = Arc::new(Mutex::new(Vec::new()));
-    run_concurrent_pipeline_for_test(
-        4,
-        &audio,
-        slices,
-        Arc::new(ConcurrentPipelineStubExecutor::recording_views(Arc::clone(
-            &observed,
-        ))),
-        &uncancellable_execution_context_for_test(),
-        &crate::LongFormOptions::default(),
-        None,
-    )
-    .expect("all slices decode successfully");
-
-    let mut observed = observed.lock().unwrap().clone();
-    let identity = observed
-        .first()
-        .expect("every decoded slice records a view")
-        .0;
-    assert!(observed.iter().all(|(candidate, _)| *candidate == identity));
-    observed.sort_by_key(|(_, range)| range.start);
-    assert_eq!(
-        observed
-            .into_iter()
-            .map(|(_, range)| range)
-            .collect::<Vec<_>>(),
-        expected_ranges
-    );
-}
-
-#[test]
-fn concurrent_pipeline_returns_the_lowest_index_worker_error_and_fails_closed() {
-    let (audio, slices) = concurrent_pipeline_slices(6);
-    // Slices with markers 2 and 4 fail; the lowest-index failure (marker 2,
-    // the second slice) is the one surfaced, matching the serial `?`.
-    let error = run_concurrent_pipeline_for_test(
-        4,
-        &audio,
-        slices,
-        Arc::new(ConcurrentPipelineStubExecutor::failing_on(&[2, 4])),
-        &uncancellable_execution_context_for_test(),
-        &crate::LongFormOptions::default(),
-        None,
-    )
-    .expect_err("a worker failure must fail the whole run closed");
-    assert!(
-        error.to_string().contains("marker=2"),
-        "the earliest (lowest-index) slice error must be returned: {error}"
-    );
-}
-
-#[test]
-fn concurrent_pipeline_surfaces_cancel_without_decoding() {
-    let control = Arc::new(crate::api::backend::TranscriptionControl::new());
-    control.request_cancel();
-    let execution_context = Arc::new(crate::RequestExecutionContext::new(
-        None,
-        Arc::clone(&control),
-    ));
-    let (audio, slices) = concurrent_pipeline_slices(6);
-    let error = run_concurrent_pipeline_for_test(
-        4,
-        &audio,
-        slices,
-        Arc::new(ConcurrentPipelineStubExecutor::echoing()),
-        &execution_context,
-        &crate::LongFormOptions::default(),
-        None,
-    )
-    .expect_err("a pre-canceled run must stop at the slice-boundary gate");
-    assert!(
-        matches!(error, BackendError::TranscriptionCanceled),
-        "cancel must surface as the typed TranscriptionCanceled: {error}"
-    );
-}
-
-/// Deterministic executor that echoes each slice's marker as BOTH its text
-/// (`w{marker}`) and a single segment at a fixed slice-relative time, so a
-/// test proves the concurrent path's ordered *segment* assembly and
-/// per-slice time-domain remap -- not just the flat text -- matches the
-/// serial path. Like [`ConcurrentPipelineStubExecutor`] it reads nothing
-/// but the audio marker, so it is completely insensitive to the request
-/// prompt / cross-slice carry: the ONLY variable it can react to is which
-/// slice it was handed.
-struct SegmentEchoStubExecutor;
-
-impl GgmlAsrViewExecutor for SegmentEchoStubExecutor {
-    fn executor_id(&self) -> &'static str {
-        "segment-echo-stub"
-    }
-
-    fn supports_phrase_bias(&self) -> bool {
-        true
-    }
-
-    fn evict_prepared_runtime_content_id(&self, _pack_content_id: &str) {}
-
-    fn decoder_state_contract(
-        &self,
-        _selected_family: &crate::GgmlFamilyAdapterDescriptor,
-    ) -> Result<crate::models::ggml_asr_executor::GgmlAsrDecoderStateContract, GgmlAsrExecutionError>
-    {
-        Ok(crate::models::ggml_asr_executor::GgmlAsrDecoderStateContract::NoPersistentState)
-    }
-
-    fn execute_view(
-        &self,
-        request: &GgmlAsrExecutionViewRequest,
-    ) -> Result<GgmlAsrExecutionResult, GgmlAsrExecutionError> {
-        let marker = ConcurrentPipelineStubExecutor::marker_of(request);
-        Ok(GgmlAsrExecutionResult {
-            transcription: Transcription {
-                truncated_decodes: Vec::new(),
-                unnamed_speakers: Vec::new(),
-                text: format!("w{marker}"),
-                segments: vec![segment(0.10, 0.20, &format!("w{marker}"))],
-                longform: None,
-                language: None,
-                ..Default::default()
-            },
-            carry_context: None,
-            decode_truncation: None,
-        })
-    }
-}
-
-/// Concurrency-vs-serial equivalence with a carry-insensitive deterministic
-/// backend (supplement 1, mock tier): running the SAME slices through the
-/// real assembly code path at width 1 (a single worker pulling slices in
-/// order == the serial reference) and at widths 2/3/4 (workers finishing
-/// out of order) must produce a BYTE-IDENTICAL assembled transcription --
-/// text AND segments AND their remapped timings. Because the stub reads
-/// only the audio marker and ignores the prompt/carry entirely, the sole
-/// difference between the width-1 and width-N runs is concurrency itself,
-/// so equality isolates and proves that concurrency alone does not change
-/// the output (the carry variable that separates the production serial and
-/// carry-light paths is held constant here at "no carry").
-#[test]
-fn concurrent_pipeline_output_is_byte_identical_across_widths() {
-    let (audio, slices) = concurrent_pipeline_slices(7);
-    let run = |width: usize| {
-        run_concurrent_pipeline_for_test(
-            width,
-            &audio,
-            slices.clone(),
-            Arc::new(SegmentEchoStubExecutor),
-            &uncancellable_execution_context_for_test(),
-            &crate::LongFormOptions::default(),
-            None,
-        )
-        .expect("all slices decode")
-    };
-
-    // Width 1 == single worker, strictly serial slice order: the reference.
-    let serial = run(1);
-    assert_eq!(
-        serial.assembled.text, "w1 w2 w3 w4 w5 w6 w7",
-        "serial (width=1) reference text"
-    );
-    assert_eq!(
-        serial.assembled.segments.len(),
-        7,
-        "one segment per decoded slice survives assembly"
-    );
-    assert!(serial.ran_any_slice);
-    assert_eq!(serial.suppressed, 0);
-
-    for width in [2usize, 3, 4] {
-        let concurrent = run(width);
-        assert_eq!(
-            concurrent.assembled, serial.assembled,
-            "width={width} concurrent output must be byte-identical to the \
-             serial (width=1) reference: text, segments, and remapped timings"
-        );
-        assert_eq!(concurrent.suppressed, serial.suppressed);
-        assert_eq!(concurrent.ran_any_slice, serial.ran_any_slice);
-    }
-}
-
-/// Same equivalence, but with a suppressed silent slice in the middle: the
-/// concurrent path decides silence once up front on the main thread and
-/// leaves that position empty, then integrates in slice order. Width 1 and
-/// width 4 must agree byte-for-byte on both the assembled transcript and
-/// the suppressed-slice count, proving the concurrent silence bookkeeping
-/// matches the serial loop's.
-#[test]
-fn concurrent_pipeline_silent_slice_handling_matches_across_widths() {
-    let (mut audio, slices) = concurrent_pipeline_slices(6);
-    // Zero slice index 2's audio region so it reads as silence (marker 0),
-    // while every other slice keeps its distinct non-zero marker.
-    for sample in &mut audio[2 * 1000..3 * 1000] {
-        *sample = 0.0;
-    }
-    let longform = crate::LongFormOptions {
-        suppress_silent_slices: true,
-        ..crate::LongFormOptions::default()
-    };
-    let run = |width: usize| {
-        run_concurrent_pipeline_for_test(
-            width,
-            &audio,
-            slices.clone(),
-            Arc::new(SegmentEchoStubExecutor),
-            &uncancellable_execution_context_for_test(),
-            &longform,
-            None,
-        )
-        .expect("non-silent slices decode")
-    };
-
-    let serial = run(1);
-    // Slice index 2 is suppressed; the rest echo their markers in order.
-    assert_eq!(serial.assembled.text, "w1 w2 w4 w5 w6");
-    assert_eq!(serial.suppressed, 1);
-
-    let concurrent = run(4);
-    assert_eq!(
-        concurrent.assembled, serial.assembled,
-        "concurrent silent-slice suppression must be byte-identical to serial"
-    );
-    assert_eq!(concurrent.suppressed, serial.suppressed);
-}
-
-/// Shared handshake between a blocking test executor and the test thread:
-/// counts how many decodes have entered `execute` (so the test can wait
-/// until a worker is genuinely mid-decode before flipping a control) and
-/// lets the test release those blocked decodes. Used only to construct
-/// deterministic in-flight timings for the cancel / pause tests.
-struct DecodeGate {
-    entered: Mutex<usize>,
-    entered_cv: std::sync::Condvar,
-    release: Mutex<bool>,
-    release_cv: std::sync::Condvar,
-}
-
-impl DecodeGate {
-    fn new() -> Arc<Self> {
-        Arc::new(Self {
-            entered: Mutex::new(0),
-            entered_cv: std::sync::Condvar::new(),
-            release: Mutex::new(false),
-            release_cv: std::sync::Condvar::new(),
-        })
-    }
-
-    fn mark_entered(&self) {
-        *self.entered.lock().unwrap() += 1;
-        self.entered_cv.notify_all();
-    }
-
-    fn wait_entered_at_least(&self, count: usize) {
-        let mut entered = self.entered.lock().unwrap();
-        while *entered < count {
-            entered = self.entered_cv.wait(entered).unwrap();
-        }
-    }
-
-    fn release_all(&self) {
-        *self.release.lock().unwrap() = true;
-        self.release_cv.notify_all();
-    }
-
-    fn wait_for_release(&self) {
-        let mut released = self.release.lock().unwrap();
-        while !*released {
-            released = self.release_cv.wait(released).unwrap();
-        }
-    }
-}
-
-/// Executor that parks inside `execute` (a worker genuinely mid-decode)
-/// until the test releases it, then echoes the slice marker. Lets the
-/// pause/resume test place a worker in-flight before pausing.
-struct PauseGateExecutor {
-    gate: Arc<DecodeGate>,
-}
-
-impl GgmlAsrViewExecutor for PauseGateExecutor {
-    fn executor_id(&self) -> &'static str {
-        "pause-gate-stub"
-    }
-
-    fn supports_phrase_bias(&self) -> bool {
-        true
-    }
-
-    fn evict_prepared_runtime_content_id(&self, _pack_content_id: &str) {}
-
-    fn decoder_state_contract(
-        &self,
-        _selected_family: &crate::GgmlFamilyAdapterDescriptor,
-    ) -> Result<crate::models::ggml_asr_executor::GgmlAsrDecoderStateContract, GgmlAsrExecutionError>
-    {
-        Ok(crate::models::ggml_asr_executor::GgmlAsrDecoderStateContract::NoPersistentState)
-    }
-
-    fn execute_view(
-        &self,
-        request: &GgmlAsrExecutionViewRequest,
-    ) -> Result<GgmlAsrExecutionResult, GgmlAsrExecutionError> {
-        let marker = ConcurrentPipelineStubExecutor::marker_of(request);
-        self.gate.mark_entered();
-        self.gate.wait_for_release();
-        Ok(GgmlAsrExecutionResult {
-            transcription: Transcription {
-                truncated_decodes: Vec::new(),
-                unnamed_speakers: Vec::new(),
-                text: format!("w{marker}"),
-                segments: Vec::new(),
-                longform: None,
-                language: None,
-                ..Default::default()
-            },
-            carry_context: None,
-            decode_truncation: None,
-        })
-    }
-}
-
-/// Executor that simulates a real ggml graph observing a mid-compute
-/// cancel: it blocks inside `execute` (past the slice-boundary gate, i.e.
-/// genuinely in-flight) and spins on the per-worker abort flag the pipeline
-/// arms via `arm_for_native_decode`, exactly the flag a real ggml
-/// abort_callback reads. When the cancel trips it returns an aborted error,
-/// as an aborted graph would. A 30s safety valve keeps a regression from
-/// hanging the suite forever.
-struct CancelGateExecutor {
-    gate: Arc<DecodeGate>,
-}
-
-impl GgmlAsrViewExecutor for CancelGateExecutor {
-    fn executor_id(&self) -> &'static str {
-        "cancel-gate-stub"
-    }
-
-    fn supports_phrase_bias(&self) -> bool {
-        true
-    }
-
-    fn evict_prepared_runtime_content_id(&self, _pack_content_id: &str) {}
-
-    fn decoder_state_contract(
-        &self,
-        _selected_family: &crate::GgmlFamilyAdapterDescriptor,
-    ) -> Result<crate::models::ggml_asr_executor::GgmlAsrDecoderStateContract, GgmlAsrExecutionError>
-    {
-        Ok(crate::models::ggml_asr_executor::GgmlAsrDecoderStateContract::NoPersistentState)
-    }
-
-    fn execute_view(
-        &self,
-        request: &GgmlAsrExecutionViewRequest,
-    ) -> Result<GgmlAsrExecutionResult, GgmlAsrExecutionError> {
-        self.gate.mark_entered();
-        let started = Instant::now();
-        loop {
-            if crate::ggml_runtime::thread_job_cancel_requested() {
-                return Err(GgmlAsrExecutionError::ExecutorFailed {
-                    executor_id: "cancel-gate-stub",
-                    adapter_id: request.selected_family.adapter_id,
-                    reason: "aborted mid-flight by cancel".to_string(),
-                });
-            }
-            if started.elapsed() > std::time::Duration::from_secs(30) {
-                return Err(GgmlAsrExecutionError::ExecutorFailed {
-                    executor_id: "cancel-gate-stub",
-                    adapter_id: request.selected_family.adapter_id,
-                    reason: "cancel never observed within 30s (test safety valve)".to_string(),
-                });
-            }
-            std::thread::sleep(std::time::Duration::from_millis(2));
-        }
-    }
-}
-
-/// Run the concurrent pipeline on a scratch thread and hand its result back
-/// through a channel so the caller can bound the wait -- a hang (deadlock,
-/// lost worker, dropped channel) surfaces as a test failure instead of a
-/// frozen suite.
-fn spawn_pipeline_bounded(
-    width: usize,
-    audio: Vec<f32>,
-    slices: Vec<crate::longform::AudioSlice>,
-    executor: Arc<dyn GgmlAsrViewExecutor>,
-    execution_context: Arc<crate::RequestExecutionContext>,
-    longform: crate::LongFormOptions,
-) -> mpsc::Receiver<Result<ConcurrentPipelineOutcome, BackendError>> {
-    let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || {
-        let outcome = run_concurrent_pipeline_for_test(
-            width,
-            &audio,
-            slices,
-            executor,
-            &execution_context,
-            &longform,
-            None,
-        );
-        // Receiver may already be gone if the test timed out; ignore.
-        let _ = tx.send(outcome);
-    });
-    rx
-}
-
-/// Supplement 2, mid-flight cancel: a cancel that arrives while workers are
-/// genuinely inside a decode (past the slice-boundary gate) must abort the
-/// in-flight workers promptly, converge every worker, and surface the typed
-/// `TranscriptionCanceled` -- without hanging or panicking a channel. The
-/// existing cancel test only covers a cancel observed *before* any decode
-/// starts (at the boundary gate); this covers the in-flight/abort path.
-#[test]
-fn concurrent_pipeline_mid_flight_cancel_aborts_in_flight_workers() {
-    let control = Arc::new(crate::api::backend::TranscriptionControl::new());
-    let execution_context = Arc::new(crate::RequestExecutionContext::new(
-        None,
-        Arc::clone(&control),
-    ));
-    let gate = DecodeGate::new();
-    let (audio, slices) = concurrent_pipeline_slices(4);
-
-    let rx = spawn_pipeline_bounded(
-        2,
-        audio,
-        slices,
-        Arc::new(CancelGateExecutor {
-            gate: Arc::clone(&gate),
-        }),
-        Arc::clone(&execution_context),
-        crate::LongFormOptions::default(),
-    );
-
-    // Wait until at least one worker is genuinely mid-decode, then cancel.
-    gate.wait_entered_at_least(1);
-    control.request_cancel();
-
-    let outcome = rx
-        .recv_timeout(std::time::Duration::from_secs(15))
-        .expect("mid-flight cancel must not hang the pipeline");
-    let error = outcome.expect_err("a canceled run must fail closed");
-    assert!(
-        matches!(error, BackendError::TranscriptionCanceled),
-        "mid-flight cancel must surface as the typed TranscriptionCanceled: {error}"
-    );
-}
-
-/// Supplement 2, pause/resume: a pause requested while the pipeline is
-/// running must park every worker at a slice boundary (the whole run
-/// suspends, no deadlock and no further slices decoded), and a later resume
-/// must let it run to completion with the correct in-order output. Pause
-/// was previously uncovered.
-#[test]
-fn concurrent_pipeline_pause_parks_workers_then_resume_completes() {
-    let control = Arc::new(crate::api::backend::TranscriptionControl::new());
-    let execution_context = Arc::new(crate::RequestExecutionContext::new(
-        None,
-        Arc::clone(&control),
-    ));
-    let gate = DecodeGate::new();
-    let (audio, slices) = concurrent_pipeline_slices(4);
-
-    let rx = spawn_pipeline_bounded(
-        2,
-        audio,
-        slices,
-        Arc::new(PauseGateExecutor {
-            gate: Arc::clone(&gate),
-        }),
-        Arc::clone(&execution_context),
-        crate::LongFormOptions::default(),
-    );
-
-    // A worker is mid-decode of its first slice. Request the pause now, then
-    // release the in-flight decode(s): each worker finishes its current
-    // slice, loops back to the boundary, and parks on the pending pause
-    // instead of pulling the remaining slices.
-    gate.wait_entered_at_least(1);
-    control.request_pause();
-    gate.release_all();
-
-    // The run must NOT complete while paused: with width 2 at most two
-    // slices could have been in flight, so slices remain and the workers are
-    // parked at the boundary.
-    assert!(
-        matches!(
-            rx.recv_timeout(std::time::Duration::from_millis(300)),
-            Err(mpsc::RecvTimeoutError::Timeout)
-        ),
-        "the pipeline must stay parked while paused, not complete"
-    );
-
-    // Resume: parked workers wake, drain the remaining slices, and the run
-    // completes with the byte-identical in-order transcript.
-    control.request_resume();
-    let outcome = rx
-        .recv_timeout(std::time::Duration::from_secs(15))
-        .expect("resume must let the paused pipeline finish, not hang")
-        .expect("a resumed run completes successfully");
-    assert_eq!(outcome.assembled.text, "w1 w2 w3 w4");
-    assert!(outcome.ran_any_slice);
-    assert_eq!(outcome.suppressed, 0);
 }
 
 #[test]

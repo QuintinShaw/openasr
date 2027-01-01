@@ -171,7 +171,7 @@ pub(super) fn transcribe_many(
         longform,
         diarize: options.diarize,
         anonymous_diarize: options.anonymous_diarize,
-        voice_id_embedder: preferences.voice_id_embedder,
+        voice_id_embedder: preferences.voice_id_embedder.clone(),
         voice_id_segmenter: preferences.voice_id_segmenter,
         speakers: options.speakers,
         rumble: options.rumble,
@@ -396,7 +396,7 @@ fn batch_item_transcription_request(
         )
         .with_voice_id(context.diarize)
         .with_anonymous_diarize(context.anonymous_diarize)
-        .with_voice_id_embedder(context.voice_id_embedder)
+        .with_voice_id_embedder(context.voice_id_embedder.clone())
         .with_voice_id_segmenter(context.voice_id_segmenter)
         .with_diarize_speakers(context.speakers)
         // Match single-file `transcribe`: SRT/VTT export requests a precise
@@ -515,8 +515,8 @@ fn benchmark_transcription_request(
 ) -> TranscriptionRequest {
     TranscriptionRequest::new(prepared.path(), prepared_run.model_source.model_id.clone())
         // `transcribe --benchmark` is a mode of the interactive `transcribe`
-        // command, not the separate `bench-suite` CI/perf gate (which logs
-        // `RequestSource::CliBenchSuite` instead) -- see that variant's doc
+        // command, not the separate `bench-entry` CI/perf gate (which logs
+        // `RequestSource::CliBenchEntry` instead) -- see that variant's doc
         // comment for the distinction.
         .with_source(openasr_core::RequestSource::CliTranscribe)
         .with_model_pack_path(prepared_run.model_source.model_pack_path.clone())
@@ -664,10 +664,9 @@ pub(super) fn native_catalog_or_embedded(
 
 /// With no explicit reference, resolving the persisted default against installed
 /// packs is delegated to `openasr_core::default_selection`, the single authority
-/// also used by the server. The V2 record wins over compatibility projections;
-/// only a missing V2 file falls back to legacy state. The no-persisted-default-at-
-/// all fallback to `DEFAULT_MODEL_ID` stays here, since that bare-invocation
-/// convention is CLI-specific, not part of "the default".
+/// also used by the server. The fallback to `DEFAULT_MODEL_ID` when no default is
+/// persisted stays here, since that bare-invocation convention is CLI-specific,
+/// not part of "the default".
 fn resolve_installed_native_pack_opt(
     model: Option<&str>,
     // Kept for signature parity with `resolve_installed_native_pack`, whose error
@@ -947,7 +946,7 @@ pub(super) async fn serve(
     security: ServeSecurityOptions,
     parent_shutdown: Option<parent_watchdog::ParentShutdown>,
 ) -> Result<()> {
-    let startup = openasr_server::ServerStartup::prepare()?;
+    let startup = tokio::task::spawn_blocking(openasr_server::ServerStartup::prepare).await??;
     let home = startup.home().to_path_buf();
     // Read the config document once: `config` and `idle_unload` (used below
     // for `idle_unload_after`) both live on it, so reading it a second time
@@ -995,20 +994,7 @@ pub(super) async fn serve(
         // durable V2 record already names. A loose file would leave
         // `active=None` while the listener reports ready.
         //
-        // Desktop always passes `--model-pack` when resolve() finds a pack via
-        // legacy `default.json`. Server boot also migrates that two-file state,
-        // but this gate currently runs first — a pre-V2 home then exits before
-        // bind and the UI stays daemon-offline. Migrate first; the gate still
-        // rejects a missing/mismatched V2 and any loose file.
         if model_pack.is_some() {
-            if openasr_core::default_selection::read_active_model_selection_v2(&home)
-                .context("Could not read durable V2 default-selection")?
-                .is_none()
-            {
-                openasr_core::default_selection::migrate_legacy_to_v2(&home).context(
-                    "Could not migrate legacy default-selection before native serve --model-pack",
-                )?;
-            }
             let _ = require_installed_durable_pack_for_serve(&home, model_pack_path)?;
         }
     } else if backend == BackendKind::Native && no_model {
@@ -1459,7 +1445,7 @@ pub(super) fn is_retired_backend_id(value: &str) -> bool {
 pub(super) fn ensure_diarization_supported(
     backend: BackendKind,
     path: Option<&Path>,
-    request: openasr_core::RecordingRequirements,
+    request: &openasr_core::RecordingRequirements,
     anonymous: bool,
 ) -> Result<()> {
     use openasr_core::CatalogCapabilityRole::{SpeakerEmbedder, SpeakerSegmenter};
@@ -1916,10 +1902,6 @@ pub(super) fn parse_response_format(value: &str) -> Result<ResponseFormat, Strin
     ResponseFormat::from_str(value)
 }
 
-pub(super) fn parse_benchmark_format(value: &str) -> Result<BenchmarkFormat, String> {
-    BenchmarkFormat::from_str(value)
-}
-
 pub(super) fn parse_backend_kind(value: &str) -> Result<BackendKind, String> {
     BackendKind::from_str(value)
 }
@@ -2131,8 +2113,8 @@ mod tests {
     }
 
     // Regression guard for `transcribe --benchmark`: it must log
-    // `RequestSource::CliTranscribe`, not the separate `bench-suite` gate's
-    // `CliBenchSuite` -- the two must stay distinguishable in `daemon.log`.
+    // `RequestSource::CliTranscribe`, not the separate `bench-entry` gate's
+    // `CliBenchEntry` -- the two must stay distinguishable in `daemon.log`.
     #[test]
     fn benchmark_transcription_request_labels_source_as_cli_transcribe() {
         let prepared = sample_prepared_audio();
@@ -2438,6 +2420,12 @@ mod tests {
                 source: None,
             };
             std::fs::write(reference, serde_json::to_vec(&pack).unwrap()).unwrap();
+            openasr_core::default_selection::persist(
+                home,
+                &pack,
+                openasr_core::QuantPreference::Auto,
+            )
+            .unwrap();
 
             let resolved =
                 resolve_serve_model_source(None, BackendKind::Native, None, false, &config)
@@ -2713,7 +2701,7 @@ mod tests {
             diarize: true,
             ..Default::default()
         };
-        let error = ensure_diarization_supported(BackendKind::Mock, None, request, false)
+        let error = ensure_diarization_supported(BackendKind::Mock, None, &request, false)
             .expect_err("mock diarization should fail closed")
             .to_string();
         assert!(error.contains("speaker-embedder pack"));
@@ -2731,7 +2719,7 @@ mod tests {
         let error = ensure_diarization_supported(
             BackendKind::Native,
             Some(&base_runtime_path),
-            request,
+            &request,
             false,
         )
         .expect_err("a family with no speaker source of its own must fail closed")
@@ -2753,11 +2741,11 @@ mod tests {
         ensure_diarization_supported(
             BackendKind::Native,
             Some(&base_runtime_path),
-            request,
+            &request,
             false,
         )
         .expect("both external packs should pass the CLI gate for any native pack");
-        ensure_diarization_supported(BackendKind::Native, None, request, false)
+        ensure_diarization_supported(BackendKind::Native, None, &request, false)
             .expect("both external packs should pass the CLI gate without a pack path");
     }
 

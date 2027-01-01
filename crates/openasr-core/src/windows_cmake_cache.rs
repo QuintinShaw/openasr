@@ -488,7 +488,7 @@ mod tests {
 
         write(
             fixture.path(),
-            "docs/benchmark-notes.md",
+            "docs/MODEL_ONBOARDING.md",
             "not a native build input\n",
         );
 

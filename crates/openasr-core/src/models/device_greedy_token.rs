@@ -46,10 +46,9 @@ pub(crate) fn decode_logits_consumers_for_request(
     adapter_id: &str,
     phrase_bias_active: bool,
     word_timestamps: bool,
-    adapter_active: bool,
 ) -> GgmlDecodeLogitsConsumers {
-    let debug_logits = adapter_id == crate::arch::COHERE_TRANSCRIBE_GGML_ADAPTER_ID
-        && std::env::var_os("OPENASR_COHERE_DEBUG_TOKENS").is_some();
+    let debug_logits = crate::stage_timing::diagnostics().tokens
+        && crate::stage_timing::seq2seq_trace_file().is_some();
     let descriptor =
         crate::arch::OpenAsrArchitectureRegistry::with_builtins().find_by_adapter_id(adapter_id);
     let prompt_only = descriptor.is_some_and(|descriptor| {
@@ -70,7 +69,6 @@ pub(crate) fn decode_logits_consumers_for_request(
         suppression,
         debug_logits,
     )
-    .with_host_visible(adapter_active)
 }
 
 /// Convert one immutable policy candidate into the exact request preference
@@ -375,12 +373,8 @@ mod tests {
 
     #[test]
     fn shipped_combiner_wires_whisper_suppression_and_forces_full_logits() {
-        let whisper = decode_logits_consumers_for_request(
-            crate::arch::WHISPER_GGML_ADAPTER_ID,
-            false,
-            false,
-            false,
-        );
+        let whisper =
+            decode_logits_consumers_for_request(crate::arch::WHISPER_GGML_ADAPTER_ID, false, false);
         assert!(whisper.requires_complete_logits());
         assert_eq!(
             resolve_consumers(whisper).output_plan(),
@@ -389,7 +383,6 @@ mod tests {
 
         let qwen = decode_logits_consumers_for_request(
             crate::arch::QWEN3_ASR_GGML_ADAPTER_ID,
-            false,
             false,
             false,
         );
@@ -403,8 +396,8 @@ mod tests {
     #[test]
     fn moss_hotwords_do_not_require_complete_logits() {
         let adapter = crate::arch::MOSS_TD_GGML_ADAPTER_ID;
-        let with_hotwords = decode_logits_consumers_for_request(adapter, true, false, false);
-        let no_hotwords = decode_logits_consumers_for_request(adapter, false, false, false);
+        let with_hotwords = decode_logits_consumers_for_request(adapter, true, false);
+        let no_hotwords = decode_logits_consumers_for_request(adapter, false, false);
         assert_eq!(
             resolve_consumers(with_hotwords).output_plan(),
             resolve_consumers(no_hotwords).output_plan()
@@ -416,15 +409,9 @@ mod tests {
     fn shipped_combiner_forces_full_logits_for_each_request_consumer() {
         let adapter = crate::arch::QWEN3_ASR_GGML_ADAPTER_ID;
         for consumers in [
-            decode_logits_consumers_for_request(adapter, true, false, false),
-            decode_logits_consumers_for_request(adapter, false, true, false),
-            decode_logits_consumers_for_request(adapter, false, false, true),
-            decode_logits_consumers_for_request(
-                crate::arch::WHISPER_GGML_ADAPTER_ID,
-                false,
-                false,
-                false,
-            ),
+            decode_logits_consumers_for_request(adapter, true, false),
+            decode_logits_consumers_for_request(adapter, false, true),
+            decode_logits_consumers_for_request(crate::arch::WHISPER_GGML_ADAPTER_ID, false, false),
         ] {
             assert!(consumers.requires_complete_logits());
             assert_eq!(

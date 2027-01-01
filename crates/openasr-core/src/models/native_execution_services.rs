@@ -211,7 +211,6 @@ pub(crate) struct ExecutionObservationSink {
     observations: Arc<Mutex<Vec<ExecutionBackendObservation>>>,
 }
 
-#[allow(dead_code)] // Constructed by ignored host-local true-pack tests only.
 impl ExecutionObservationSink {
     pub(crate) fn new() -> Self {
         Self::default()
@@ -289,7 +288,6 @@ impl ExecutionObservationSink {
 /// Installs an observation sink around one native request. Callers must retain
 /// the returned guard for the complete request so candidate attempts and any
 /// worker contexts inherit the same sink.
-#[allow(dead_code)] // Installed by ignored host-local true-pack tests only.
 pub(crate) fn install_execution_observation_sink(
     sink: ExecutionObservationSink,
 ) -> ExecutionObservationSinkGuard {
@@ -297,7 +295,6 @@ pub(crate) fn install_execution_observation_sink(
     ExecutionObservationSinkGuard { previous }
 }
 
-#[allow(dead_code)] // Returned by the ignored host-local true-pack test seam.
 pub(crate) struct ExecutionObservationSinkGuard {
     previous: Option<ExecutionObservationSink>,
 }
@@ -487,7 +484,6 @@ pub(crate) struct ExecutionLaneMemorySample {
 }
 
 impl ExecutionLaneKey {
-    #[allow(dead_code)]
     pub(crate) fn receipt_projection(
         &self,
         collector: &RuntimeReceiptCollector,
@@ -695,14 +691,6 @@ impl NativeExecutionContext {
     /// Receipt collectors require one graph per attempt.
     pub(crate) fn permits_shared_slices(&self) -> bool {
         self.activation_reservation_cohort.is_some() && self.receipt.is_none()
-    }
-
-    pub(crate) fn can_share_graph(first: Option<&Self>, next: Option<&Self>) -> bool {
-        match (first, next) {
-            (None, None) => true,
-            (Some(first), Some(next)) => first.shares_execution_lane_with(next),
-            _ => false,
-        }
     }
 
     /// Stable execution-lane equality for a shared worker/engine key. The
@@ -1508,7 +1496,7 @@ fn execution_candidate_context_identity(
 /// Installs one transactional policy candidate around the complete family
 /// dispatch. The returned guard also propagates through
 /// [`current_native_execution_context`] into explicitly spawned native worker
-/// threads (serve-batch included).
+/// threads.
 pub(crate) fn install_execution_candidate_attempt(
     services: &NativeExecutionServices,
     candidate: &ExecutionCandidate,
@@ -1996,13 +1984,10 @@ struct PackMappingQuote {
 fn resolve_resident_topology_plan(
     descriptor: crate::arch::OpenAsrArchitectureDescriptor,
     pack: &VerifiedPack,
-    candidate: &ExecutionCandidate,
-    intent: &ExecutionIntent,
-    allow_unified_runtime: bool,
 ) -> Result<DefaultModelResidentTopologyPlan, String> {
     let session = crate::arch::runtime_footprint::ResidentSessionEnvelope::activation_prepare();
     let topology = descriptor
-        .build_resident_topology(pack, candidate, intent, &session, allow_unified_runtime)
+        .build_resident_topology(pack, &session)
         .map_err(|error| format!("candidate activation resident topology failed: {error:?}"))?;
     Ok(DefaultModelResidentTopologyPlan {
         architecture: topology.architecture(),
@@ -2019,7 +2004,6 @@ fn resolve_resident_topology_plan(
                     dependencies: spec.dependencies().to_vec(),
                     representations: spec.representations().to_vec(),
                     checkout: spec.checkout(),
-                    placement: verified.resolved_variant(),
                 }
             })
             .collect(),
@@ -2056,11 +2040,9 @@ fn resolve_default_model_activation_for_candidate(
         .ok_or_else(|| {
             format!("candidate activation has no architecture descriptor for {architecture_id}")
         })?;
-    let resident_topology =
-        resolve_resident_topology_plan(descriptor, pack, &candidate, &intent, true)?;
+    let resident_topology = resolve_resident_topology_plan(descriptor, pack)?;
     let logits_consumers = super::device_greedy_token::decode_logits_consumers_for_request(
         descriptor.identity.adapter_id,
-        false,
         false,
         false,
     );
@@ -2494,14 +2476,7 @@ pub(crate) fn quote_and_reserve_candidate_activation(
                         "candidate activation has no architecture descriptor for {architecture_id}"
                     )
                 })?;
-            let intent = ExecutionIntent::Exact(
-                crate::device::execution_route::ExactDeviceSelector::StableId {
-                    provider: Some(candidate.device.route.provider),
-                    stable_id: candidate.device.route.stable_id.clone(),
-                },
-            );
-            let topology =
-                resolve_resident_topology_plan(descriptor, pack, candidate, &intent, true)?;
+            let topology = resolve_resident_topology_plan(descriptor, pack)?;
             quote_candidate_activation_plan(pack, &topology)?
         }
         PackRoute::Aux { .. } => {
@@ -2671,10 +2646,6 @@ pub struct NativeExecutionServices {
         super::policy_resolved_aux_runtime::AuxiliaryPinnedRuntimeCacheKey,
         crate::diarize::embed::RedimNetResidentRuntime,
     >,
-    wespeaker_runtime_actors: session::SessionPool<
-        super::policy_resolved_aux_runtime::AuxiliaryPinnedRuntimeCacheKey,
-        crate::diarize::embed::WeSpeakerResidentRuntime,
-    >,
     firered_stream_vad_realtime_actors: session::SessionPool<
         super::policy_resolved_aux_runtime::AuxiliaryPinnedRuntimeCacheKey,
         crate::diarize::vad::FireRedRealtimeVadRuntime,
@@ -2769,14 +2740,6 @@ impl NativeExecutionServices {
             ),
             redimnet_runtime_actors: session::SessionPool::new(
                 "openasr-redimnet-owner",
-                session::SessionPoolLimits::new(
-                    crate::diarize::embed::EMBEDDER_MAX_BATCH_WORKERS,
-                    crate::host::host_available_memory_bytes().unwrap_or(u64::MAX),
-                    crate::diarize::embed::EMBEDDER_MAX_BATCH_WORKERS,
-                ),
-            ),
-            wespeaker_runtime_actors: session::SessionPool::new(
-                "openasr-wespeaker-owner",
                 session::SessionPoolLimits::new(
                     crate::diarize::embed::EMBEDDER_MAX_BATCH_WORKERS,
                     crate::host::host_available_memory_bytes().unwrap_or(u64::MAX),
@@ -2906,15 +2869,6 @@ impl NativeExecutionServices {
         &self.redimnet_runtime_actors
     }
 
-    pub(crate) fn wespeaker_runtime_actors(
-        &self,
-    ) -> &session::SessionPool<
-        super::policy_resolved_aux_runtime::AuxiliaryPinnedRuntimeCacheKey,
-        crate::diarize::embed::WeSpeakerResidentRuntime,
-    > {
-        &self.wespeaker_runtime_actors
-    }
-
     pub(crate) fn firered_stream_vad_realtime_actors(
         &self,
     ) -> &session::SessionPool<
@@ -2943,7 +2897,6 @@ impl NativeExecutionServices {
         self.diarizen_segmenter_actors.clear();
         self.pyannote_segmenter_actors.clear();
         self.redimnet_runtime_actors.clear();
-        self.wespeaker_runtime_actors.clear();
         self.firered_stream_vad_realtime_actors.clear();
         *self
             .firered_stream_vad_embedded
@@ -2970,8 +2923,6 @@ impl NativeExecutionServices {
         self.pyannote_segmenter_actors
             .evict_where(|key| key.has_content_id(pack_content_id));
         self.redimnet_runtime_actors
-            .evict_where(|key| key.has_content_id(pack_content_id));
-        self.wespeaker_runtime_actors
             .evict_where(|key| key.has_content_id(pack_content_id));
         self.loaded_weight_owners.evict_content_id(pack_content_id);
     }
@@ -4018,10 +3969,7 @@ mod tests {
         let (two, second) = capture(Some(2));
         assert_eq!(default, three);
         assert_eq!(three, two);
-        assert!(!NativeExecutionContext::can_share_graph(
-            Some(&first),
-            Some(&automatic)
-        ));
+        assert!(!first.shares_execution_lane_with(&automatic));
         assert!(NativeExecutionContext::shared_lane(&[first.clone(), second]).is_err());
         let shared = NativeExecutionContext::shared_lane(&[first, capture(Some(3)).1])
             .unwrap()
@@ -4448,14 +4396,7 @@ mod tests {
             let descriptor = crate::arch::OpenAsrArchitectureRegistry::with_builtins()
                 .find_by_model_architecture(architecture_id_from_pack(&pack).unwrap())
                 .unwrap();
-            let topology = resolve_resident_topology_plan(
-                descriptor,
-                &pack,
-                &candidate,
-                &ExecutionIntent::CpuOnly,
-                true,
-            )
-            .unwrap();
+            let topology = resolve_resident_topology_plan(descriptor, &pack).unwrap();
             let (_backends, _mapping, mapping) = quote_candidate_activation_plan(&pack, &topology)
                 .expect("activation footprint must be quotable");
             let peak = mapping.source.bytes();

@@ -197,9 +197,6 @@ fn dispatch_error_to_backend(
                 "{error}. Native ggml dispatch does not fall back to non-GGUF runtime paths."
             ),
         },
-        GgmlAsrExecutionError::ServeBatchUnavailable { reason, retryable } => {
-            BackendError::ServeBatchUnavailable { reason, retryable }
-        }
         GgmlAsrExecutionError::ExecutionRoute(error) => {
             BackendError::from_execution_route_error(error)
         }
@@ -254,16 +251,20 @@ fn capture_request_execution_facts(
     Ok(execution_lane)
 }
 
-// Only the serial Qwen graph has a qualified reusable scalar output. A batch
-// needs complete rows even when it happens to drain a single slot.
+// Compact output requires an architecture that qualified both reusable
+// graph layouts and a request without full-logit consumers.
 pub(super) fn reusable_compact_for_request(
     adapter_id: &str,
     candidate: &ExecutionCandidate,
     options: &GgmlAsrExecutionOptions,
 ) -> bool {
-    adapter_id == crate::QWEN3_ASR_GGML_ADAPTER_ID
+    crate::arch::OpenAsrArchitectureRegistry::with_builtins()
+        .find_by_adapter_id(adapter_id)
+        .is_some_and(|row| {
+            row.optimization_contract.decoder_reuse
+                == crate::arch::OpenAsrDecoderReuse::SerialCpuLlmAndReusableCompact
+        })
         && candidate.placement == ExecutionPlacement::FullDevice
-        && !options.serve_batch.enabled()
         && options.phrase_bias.is_none()
         && match candidate.device.route.provider {
             ExecutionProvider::Cuda => {
@@ -312,36 +313,42 @@ pub(super) fn run_dispatch_once(
         consumers,
         reusable_compact,
     );
-    // Resolve the model-specific CPU evidence before recording the plan, so
-    // receipts, checkout identity and KV ownership describe the same graph.
-    let resolved_runtime = if selected_family.adapter_id == crate::QWEN3_ASR_GGML_ADAPTER_ID
-        || selected_family.adapter_id == crate::arch::FUNASR_NANO_GGML_ADAPTER_ID
-    {
-        crate::models::qwen::qwen_serial_decoder_runtime(
-            resolved_runtime,
-            selected_family.adapter_id,
-            runtime_preflight.metadata.get_string("openasr.model.id"),
-            crate::adapter_pack::active_adapter_path(request_options.adapter_path.as_deref())
-                .is_some(),
-            request_options.serve_batch,
-            runtime_preflight
-                .tensor_index
-                .tensors()
-                .iter()
-                .map(|t| t.ggml_type),
-        )
-    } else {
-        crate::models::graph_runtime_config::serial_seq2seq_runtime(
-            resolved_runtime,
-            selected_family.adapter_id,
-            runtime_preflight.metadata.get_string("openasr.model.id"),
-            &request_options,
-            runtime_preflight
-                .tensor_index
-                .tensors()
-                .iter()
-                .map(|t| t.ggml_type),
-        )
+    // Qualify the actual CPU tensor layout before recording the plan: the
+    // receipt, session key and KV owner must describe the same graph.
+    let decoder_reuse = crate::arch::OpenAsrArchitectureRegistry::with_builtins()
+        .find_by_model_architecture(selected_family.model_architecture)
+        .map(|row| row.optimization_contract.decoder_reuse)
+        .unwrap_or_default();
+    let tensor_types = || {
+        runtime_preflight
+            .tensor_index
+            .tensors()
+            .iter()
+            .map(|t| t.ggml_type)
+    };
+    let resolved_runtime = match decoder_reuse {
+        crate::arch::OpenAsrDecoderReuse::SerialCpuLlm
+        | crate::arch::OpenAsrDecoderReuse::SerialCpuLlmAndReusableCompact => {
+            if resolved_runtime.backend() == crate::ggml_runtime::GgmlCpuGraphBackend::Cpu
+                && resolved_runtime.native_gqa_capability().is_validated()
+                && decoder_reuse.admits_cpu_resident_kv(tensor_types())
+            {
+                resolved_runtime.for_serial_cpu_resident_kv()
+            } else {
+                resolved_runtime
+            }
+        }
+        crate::arch::OpenAsrDecoderReuse::SerialCpuSeq2Seq => {
+            if resolved_runtime.backend() == crate::ggml_runtime::GgmlCpuGraphBackend::Cpu
+                && crate::models::graph_runtime_config::default_cpu_owners_enabled()
+                && decoder_reuse.admits_cpu_resident_kv(tensor_types())
+            {
+                resolved_runtime.for_serial_cpu_seq2seq()
+            } else {
+                resolved_runtime
+            }
+        }
+        crate::arch::OpenAsrDecoderReuse::ProviderDefault => resolved_runtime,
     };
     let execution_lane =
         crate::models::native_execution_services::ExecutionLaneKey::from_candidate(

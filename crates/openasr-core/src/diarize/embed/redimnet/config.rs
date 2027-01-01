@@ -39,17 +39,11 @@ pub(crate) const TCM_DWCONV_KERNELS: [usize; 4] = [7, 19, 31, 59];
 /// Per-stage structural parameters.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct StageConfig {
-    /// Frequency stride `sf` for this stage's strided down-conv.
-    pub sf: usize,
-    /// Time stride `st` for this stage's strided down-conv.
-    pub st: usize,
     /// Number of `ConvBlock2d` (basic ResNet) blocks.
     pub num_blocks: usize,
     /// Conv-expansion ratio for the 2D branch (`c*conv_exp` intermediate
     /// channels). May be < 1 for stages 4/5, which narrow the branch.
     pub conv_exp: f32,
-    /// `att_block_red`: `TimeContextBlock1d` hidden dim = `AGG_CHANNELS / red`.
-    pub att_block_red: usize,
     /// 2D channel count `c` *after* this stage's `c = sf*c` update (running).
     pub c_out_2d: usize,
     /// Frequency bins `f` after this stage (`f = f / sf`).
@@ -77,66 +71,48 @@ pub(crate) struct StageConfig {
 /// `stage5.head`/`head.weight (224,512,1,1)` -> final 2D channels 512.)
 pub(crate) const STAGES: [StageConfig; 6] = [
     StageConfig {
-        sf: 1,
-        st: 1,
         num_blocks: 3,
         conv_exp: 3.0,
-        att_block_red: 64,
         c_out_2d: 64,
         f_out: 72,
         block_channels: 192,
         tcm_hidden: 72,
     },
     StageConfig {
-        sf: 2,
-        st: 1,
         num_blocks: 4,
         conv_exp: 2.0,
-        att_block_red: 64,
         c_out_2d: 128,
         f_out: 36,
         block_channels: 256,
         tcm_hidden: 72,
     },
     StageConfig {
-        sf: 1,
-        st: 2,
         num_blocks: 5,
         conv_exp: 2.0,
-        att_block_red: 48,
         c_out_2d: 128,
         f_out: 36,
         block_channels: 256,
         tcm_hidden: 96,
     },
     StageConfig {
-        sf: 2,
-        st: 1,
         num_blocks: 5,
         conv_exp: 1.0,
-        att_block_red: 48,
         c_out_2d: 256,
         f_out: 18,
         block_channels: 256,
         tcm_hidden: 96,
     },
     StageConfig {
-        sf: 1,
-        st: 2,
         num_blocks: 4,
         conv_exp: 0.75,
-        att_block_red: 32,
         c_out_2d: 256,
         f_out: 18,
         block_channels: 192,
         tcm_hidden: 144,
     },
     StageConfig {
-        sf: 2,
-        st: 1,
         num_blocks: 3,
         conv_exp: 0.5,
-        att_block_red: 24,
         c_out_2d: 512,
         f_out: 9,
         block_channels: 256,
@@ -162,9 +138,11 @@ mod tests {
         let mut c = C;
         let mut f = F;
         for (i, s) in STAGES.iter().enumerate() {
-            c *= s.sf;
-            assert_eq!(f % s.sf, 0, "stage{i}: f {f} not divisible by sf {}", s.sf);
-            f /= s.sf;
+            let sf = [1, 2, 1, 2, 1, 2][i];
+            let reduction = [64, 64, 48, 48, 32, 24][i];
+            c *= sf;
+            assert_eq!(f % sf, 0, "stage{i}: f {f} not divisible by sf {}", sf);
+            f /= sf;
             assert_eq!(c, s.c_out_2d, "stage{i} c mismatch");
             assert_eq!(f, s.f_out, "stage{i} f mismatch");
             let block_ch = (s.c_out_2d as f32 * s.conv_exp).round() as usize;
@@ -173,7 +151,7 @@ mod tests {
                 "stage{i} block_channels mismatch"
             );
             assert_eq!(
-                AGG_CHANNELS / s.att_block_red,
+                AGG_CHANNELS / reduction,
                 s.tcm_hidden,
                 "stage{i} tcm_hidden"
             );

@@ -1,18 +1,10 @@
 //! Word- and character-error-rate metrics for the performance harness.
 //!
-//! Ported from `scripts/quant_eval_common.py` so the Rust regression gate and
-//! the offline Python quant pipeline agree on numbers. One documented
-//! divergence: the Python normalizer applies Unicode NFKC + category-based
-//! `L`/`N` filtering via `unicodedata`; std Rust has neither without a crate
-//! dependency, so we approximate with `char::to_lowercase` (casefold) and
-//! `char::is_alphanumeric` (Unicode L/N). For ASCII-range references (the
-//! LibriSpeech evalset) the two are identical; non-Latin scripts may differ
-//! slightly. Kept dependency-free on purpose.
+//! Normalization uses Rust's Unicode character properties and lowercasing,
+//! without an NFKC normalization pass.
 
 /// Normalize transcription text for comparison: casefold, replace every
 /// non-alphanumeric character with a space, and collapse runs of whitespace.
-///
-/// Mirrors `quant_eval_common.normalize_text` (minus NFKC; see module docs).
 pub fn normalize_text(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     for ch in value.chars() {
@@ -42,8 +34,6 @@ fn tokens(value: &str) -> Vec<String> {
 }
 
 /// Classic two-row dynamic-programming Levenshtein edit distance.
-///
-/// Mirrors `quant_eval_common.levenshtein_distance`.
 pub fn levenshtein<T: PartialEq>(left: &[T], right: &[T]) -> usize {
     if left == right {
         return 0;

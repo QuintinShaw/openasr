@@ -1339,70 +1339,6 @@ impl TinyGgufFixtureSpec {
         spec
     }
 
-    /// Contract-complete parakeet-ctc fixture: the fail-closed metadata plus the
-    /// full runtime tensor set (shared FastConformer encoder + CTC head), so the
-    /// pack passes the production `PackVerifier`. The tensor set comes from the
-    /// same enumeration the admission validator checks.
-    pub fn parakeet_ctc_oasr_v1_runtime_ready(model_id: impl Into<String>) -> Self {
-        let mut metadata = BTreeMap::new();
-        metadata.insert(OPENASR_MODEL_ID_KEY.to_string(), model_id.into());
-        metadata.insert(
-            OASR_METADATA_KEY_PACKAGE_VERSION.to_string(),
-            OASR_PACKAGE_VERSION_V1.to_string(),
-        );
-        metadata.insert(
-            OASR_METADATA_KEY_MODEL_FAMILY.to_string(),
-            "parakeet-ctc".to_string(),
-        );
-        metadata.insert(
-            OASR_METADATA_KEY_MODEL_ARCHITECTURE.to_string(),
-            crate::PARAKEET_CTC_GGML_ARCHITECTURE_ID.to_string(),
-        );
-        metadata.insert(
-            OASR_METADATA_KEY_AUDIO_FRONTEND.to_string(),
-            crate::PARAKEET_CTC_AUDIO_FRONTEND_ID.to_string(),
-        );
-        metadata.insert(
-            OASR_METADATA_KEY_DECODE_POLICY.to_string(),
-            crate::PARAKEET_CTC_DECODE_POLICY_ID.to_string(),
-        );
-        metadata.insert(
-            "openasr.tokenizer.id".to_string(),
-            crate::PARAKEET_CTC_TOKENIZER_ID.to_string(),
-        );
-        for (key, value) in [
-            (
-                "general.architecture",
-                crate::PARAKEET_CTC_GGML_ARCHITECTURE_ID,
-            ),
-            ("parakeet.n_layers", "1"),
-            ("parakeet.hidden_size", "16"),
-            ("parakeet.n_heads", "2"),
-            ("parakeet.head_dim", "8"),
-            ("parakeet.ffn_dim", "32"),
-            ("parakeet.conv_kernel", "9"),
-            ("parakeet.n_mels", "80"),
-            ("parakeet.subsampling_factor", "8"),
-            ("parakeet.subsampling_channels", "24"),
-            ("parakeet.vocab_size", "12"),
-            ("ctc.blank_token_id", "11"),
-        ] {
-            metadata.insert(key.to_string(), value.to_string());
-        }
-        let mut spec = Self::new(metadata);
-        let parsed =
-            crate::models::parakeet_ctc::runtime_contract::parse_parakeet_ctc_execution_metadata(
-                &spec.metadata,
-            )
-            .expect("parakeet-ctc fixture metadata must parse");
-        for (name, dims) in
-            crate::models::parakeet_ctc::runtime_contract::parakeet_ctc_runtime_tensors(&parsed)
-        {
-            spec = spec.with_tensor_shape(name, dims);
-        }
-        spec
-    }
-
     /// Contract-complete parakeet-tdt fixture: the fail-closed metadata plus the
     /// full runtime tensor set (bias-free FastConformer encoder + joint encoder
     /// projection + LSTM predictor + fused joint head), so the pack passes the
@@ -1743,256 +1679,6 @@ impl TinyGgufFixtureSpec {
     pub fn mimo_asr_oasr_v1_runtime_ready(model_id: impl Into<String>) -> Self {
         crate::models::mimo_asr::runtime_contract::mimo_asr_oasr_v1_runtime_ready()
             .with_metadata(OPENASR_MODEL_ID_KEY, model_id.into())
-    }
-
-    /// Metadata-complete tiny S2T fixture (one encoder + one decoder layer,
-    /// d_model 8, 2 heads, ffn 16, 32-token SPM BPE vocab, 80-mel frontend).
-    pub fn s2t_oasr_v1_metadata_ready_for_runtime_fail_closed(model_id: impl Into<String>) -> Self {
-        let mut metadata = BTreeMap::new();
-        metadata.insert(OPENASR_MODEL_ID_KEY.to_string(), model_id.into());
-        metadata.insert(
-            OASR_METADATA_KEY_PACKAGE_VERSION.to_string(),
-            OASR_PACKAGE_VERSION_V1.to_string(),
-        );
-        metadata.insert(
-            OASR_METADATA_KEY_MODEL_FAMILY.to_string(),
-            crate::arch::S2T_MODEL_FAMILY.to_string(),
-        );
-        metadata.insert(
-            OASR_METADATA_KEY_MODEL_ARCHITECTURE.to_string(),
-            crate::arch::S2T_GGML_ARCHITECTURE_ID.to_string(),
-        );
-        metadata.insert(
-            OASR_METADATA_KEY_AUDIO_FRONTEND.to_string(),
-            crate::arch::S2T_AUDIO_FRONTEND_ID.to_string(),
-        );
-        metadata.insert(
-            OASR_METADATA_KEY_DECODE_POLICY.to_string(),
-            crate::arch::S2T_DECODE_POLICY_ID.to_string(),
-        );
-        metadata.insert(
-            "openasr.tokenizer.id".to_string(),
-            crate::arch::S2T_TOKENIZER_ID.to_string(),
-        );
-        metadata.insert("tokenizer.ggml.model".to_string(), "llama".to_string());
-        for (key, value) in [
-            ("general.architecture", "s2t-transformer"),
-            ("s2t.encoder.n_layers", "1"),
-            ("s2t.decoder.n_layers", "1"),
-            ("s2t.d_model", "8"),
-            ("s2t.encoder.n_heads", "2"),
-            ("s2t.decoder.n_heads", "2"),
-            ("s2t.head_dim", "4"),
-            ("s2t.encoder.ffn_dim", "16"),
-            ("s2t.decoder.ffn_dim", "16"),
-            ("s2t.feature_dim", "80"),
-            ("s2t.conv_channels", "16"),
-            ("s2t.conv_kernel_size", "5"),
-            ("s2t.vocab_size", "32"),
-            ("s2t.bos_token_id", "0"),
-            ("s2t.pad_token_id", "1"),
-            ("s2t.decoder_start_token_id", "2"),
-            ("s2t.eos_token_id", "2"),
-            ("s2t.unk_token_id", "3"),
-            ("s2t.max_source_positions", "8"),
-            ("s2t.max_target_positions", "16"),
-            ("s2t.max_generated_tokens", "4"),
-            ("s2t.encoder_pe_rows", "10"),
-            ("s2t.decoder_pe_rows", "18"),
-            ("s2t.audio.sample_rate", "16000"),
-            ("s2t.audio.n_mels", "80"),
-            ("s2t.audio.frame_length_ms", "25"),
-            ("s2t.audio.frame_shift_ms", "10"),
-            ("s2t.audio.fft_size", "512"),
-        ] {
-            metadata.insert(key.to_string(), value.to_string());
-        }
-        let tokens = (0..32).map(|index| match index {
-            0 => "<s>".to_string(),
-            1 => "<pad>".to_string(),
-            2 => "</s>".to_string(),
-            3 => "<unk>".to_string(),
-            other => format!("▁w{other}"),
-        });
-        Self::new(metadata).with_string_array_metadata("tokenizer.ggml.tokens", tokens)
-    }
-
-    /// Contract-complete S2T runtime-ready fixture: metadata + every runtime
-    /// tensor shape derived from the same enumeration the admission validator
-    /// checks, so the production `PackVerifier` accepts it.
-    pub fn s2t_oasr_v1_runtime_ready(model_id: impl Into<String>) -> Self {
-        let mut spec = Self::s2t_oasr_v1_metadata_ready_for_runtime_fail_closed(model_id);
-        let metadata =
-            crate::models::s2t::runtime_contract::parse_s2t_execution_metadata(&spec.metadata)
-                .expect("s2t fixture metadata must parse");
-        for (name, dims) in crate::models::s2t::runtime_contract::s2t_runtime_tensors(&metadata) {
-            let is_weight = name.ends_with(".weight") && dims.len() >= 2;
-            spec = spec.with_tensor_shape(&name, dims);
-            if is_weight {
-                spec = spec.with_tensor_f16(name);
-            }
-        }
-        spec
-    }
-
-    /// Runtime-ready Canary fixture with a narrow FastConformer, a distinct
-    /// decoder width, the full mel frontend, and all nine-token prompt pieces.
-    pub fn canary_oasr_v1_runtime_ready(model_id: impl Into<String>) -> Self {
-        use crate::arch::{
-            CANARY_AUDIO_FRONTEND_ID, CANARY_DECODE_POLICY_ID, CANARY_GGML_ARCHITECTURE_ID,
-            CANARY_MODEL_FAMILY, CANARY_TOKENIZER_ID,
-        };
-        use crate::models::canary::runtime_contract::{
-            CANARY_N_MELS, CanaryExecutionMetadata, TOKENIZER_GGML_MODEL_VALUE_UNIGRAM,
-            canary_runtime_tensors, canary_tensor_type_allowed,
-        };
-
-        let shape = CanaryExecutionMetadata {
-            encoder_n_layers: 1,
-            encoder_d_model: 16,
-            encoder_n_heads: 2,
-            encoder_ffn_dim: 32,
-            conv_channels: 8,
-            conv_kernel_size: 9,
-            decoder_n_layers: 1,
-            d_model: 128,
-            decoder_n_heads: 1,
-            decoder_ffn_dim: 64,
-            vocab_size: 32,
-            bos_token_id: 4,
-            pad_token_id: 2,
-            eos_token_id: 3,
-            unk_token_id: 0,
-            max_source_positions: 32,
-            max_target_positions: 16,
-            max_generated_tokens: 4,
-            n_mels: CANARY_N_MELS,
-        };
-        let mut metadata = BTreeMap::from([(OPENASR_MODEL_ID_KEY.to_string(), model_id.into())]);
-        for (key, value) in [
-            (OASR_METADATA_KEY_PACKAGE_VERSION, OASR_PACKAGE_VERSION_V1),
-            (OASR_METADATA_KEY_MODEL_FAMILY, CANARY_MODEL_FAMILY),
-            (
-                OASR_METADATA_KEY_MODEL_ARCHITECTURE,
-                CANARY_GGML_ARCHITECTURE_ID,
-            ),
-            (OASR_METADATA_KEY_AUDIO_FRONTEND, CANARY_AUDIO_FRONTEND_ID),
-            (OASR_METADATA_KEY_DECODE_POLICY, CANARY_DECODE_POLICY_ID),
-            ("general.architecture", CANARY_GGML_ARCHITECTURE_ID),
-            ("openasr.tokenizer.id", CANARY_TOKENIZER_ID),
-            ("tokenizer.ggml.model", TOKENIZER_GGML_MODEL_VALUE_UNIGRAM),
-        ] {
-            metadata.insert(key.to_string(), value.to_string());
-        }
-        metadata.extend(
-            shape
-                .gguf_fields()
-                .map(|(key, value)| (key.to_string(), value.to_string())),
-        );
-        let controls = [
-            "<unk>",
-            "▁",
-            "<|pad|>",
-            "<|endoftext|>",
-            "<|startoftranscript|>",
-            "<|startofcontext|>",
-            "<|emo:undefined|>",
-            "<|en|>",
-            "<|de|>",
-            "<|es|>",
-            "<|fr|>",
-            "<|pnc|>",
-            "<|nopnc|>",
-            "<|noitn|>",
-            "<|notimestamp|>",
-            "<|nodiarize|>",
-        ];
-        let tokens = (0..shape.vocab_size).map(|index| {
-            controls
-                .get(index)
-                .map_or_else(|| format!("▁w{index}"), |piece| (*piece).to_string())
-        });
-        let mut spec =
-            Self::new(metadata).with_string_array_metadata("tokenizer.ggml.tokens", tokens);
-        for (name, dims) in canary_runtime_tensors(&shape) {
-            let f16 = canary_tensor_type_allowed(&name, &dims, GGML_TYPE_F16);
-            spec = spec.with_tensor_shape(&name, dims);
-            if f16 {
-                spec = spec.with_tensor_f16(name);
-            }
-        }
-        spec
-    }
-
-    /// Metadata-complete wav2vec2-ctc routing fixture with the same tiny
-    /// internally-consistent geometry the runtime tensor-contract tests use
-    /// (one transformer layer, hidden 16, vocab 4, blank 0, group-norm
-    /// feature extractor, single folded pos-conv).
-    pub fn wav2vec2_ctc_oasr_v1_metadata_ready_for_runtime_fail_closed(
-        model_id: impl Into<String>,
-    ) -> Self {
-        let mut metadata = BTreeMap::new();
-        metadata.insert(OPENASR_MODEL_ID_KEY.to_string(), model_id.into());
-        metadata.insert(
-            OASR_METADATA_KEY_PACKAGE_VERSION.to_string(),
-            OASR_PACKAGE_VERSION_V1.to_string(),
-        );
-        metadata.insert(
-            OASR_METADATA_KEY_MODEL_FAMILY.to_string(),
-            "wav2vec2-ctc".to_string(),
-        );
-        metadata.insert(
-            OASR_METADATA_KEY_MODEL_ARCHITECTURE.to_string(),
-            crate::WAV2VEC2_CTC_GGML_ARCHITECTURE_ID.to_string(),
-        );
-        metadata.insert(
-            OASR_METADATA_KEY_AUDIO_FRONTEND.to_string(),
-            crate::WAV2VEC2_CTC_AUDIO_FRONTEND_ID.to_string(),
-        );
-        metadata.insert(
-            OASR_METADATA_KEY_DECODE_POLICY.to_string(),
-            crate::WAV2VEC2_CTC_DECODE_POLICY_ID.to_string(),
-        );
-        metadata.insert(
-            "openasr.tokenizer.id".to_string(),
-            crate::WAV2VEC2_CTC_TOKENIZER_ID.to_string(),
-        );
-        for (key, value) in [
-            ("general.architecture", "wav2vec2-ctc"),
-            ("wav2vec2.n_layers", "1"),
-            ("wav2vec2.hidden_size", "16"),
-            ("wav2vec2.n_heads", "2"),
-            ("wav2vec2.head_dim", "8"),
-            ("wav2vec2.ffn_dim", "32"),
-            ("wav2vec2.vocab_size", "4"),
-            ("wav2vec2.num_conv_pos_embeddings", "4"),
-            ("wav2vec2.num_conv_pos_embedding_groups", "2"),
-            ("ctc.blank_token_id", "0"),
-        ] {
-            metadata.insert(key.to_string(), value.to_string());
-        }
-        Self::new(metadata)
-    }
-
-    /// Contract-complete wav2vec2-ctc fixture: the fail-closed metadata plus
-    /// the full runtime tensor set, so the pack passes the production
-    /// `PackVerifier` (which enforces the family runtime metadata AND tensor
-    /// contract). The tensor set comes from the same enumeration the
-    /// admission validator checks, so fixture and validator agree through one
-    /// contract. Mirrors `xasr_zipformer_oasr_v1_runtime_ready`.
-    pub fn wav2vec2_ctc_oasr_v1_runtime_ready(model_id: impl Into<String>) -> Self {
-        let mut spec = Self::wav2vec2_ctc_oasr_v1_metadata_ready_for_runtime_fail_closed(model_id);
-        let metadata =
-            crate::models::wav2vec2_ctc::runtime_contract::parse_wav2vec2_ctc_execution_metadata(
-                &spec.metadata,
-            )
-            .expect("wav2vec2 fixture metadata must parse");
-        for (name, dims) in
-            crate::models::wav2vec2_ctc::runtime_contract::wav2vec2_ctc_runtime_tensors(&metadata)
-        {
-            spec = spec.with_tensor_shape(name, dims);
-        }
-        spec
     }
 
     pub fn with_metadata(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
@@ -3725,17 +3411,11 @@ impl crate::arch::SkeletonFixtureKind {
             crate::arch::SkeletonFixtureKind::Qwen3Asr => {
                 TinyGgufFixtureSpec::qwen3_asr_oasr_v1_runtime_ready("qwen-fixture")
             }
-            crate::arch::SkeletonFixtureKind::ParakeetCtc => {
-                TinyGgufFixtureSpec::parakeet_ctc_oasr_v1_runtime_ready("parakeet-ctc-fixture")
-            }
             crate::arch::SkeletonFixtureKind::NemotronStreaming => {
                 TinyGgufFixtureSpec::nemotron_streaming_skeleton()
             }
             crate::arch::SkeletonFixtureKind::ParakeetTdt => {
                 TinyGgufFixtureSpec::parakeet_tdt_oasr_v1_runtime_ready("parakeet-tdt-fixture")
-            }
-            crate::arch::SkeletonFixtureKind::Wav2Vec2Ctc => {
-                TinyGgufFixtureSpec::wav2vec2_ctc_oasr_v1_runtime_ready("wav2vec2-fixture")
             }
             crate::arch::SkeletonFixtureKind::XasrZipformer => {
                 TinyGgufFixtureSpec::xasr_zipformer_oasr_v1_runtime_ready("xasr-fixture")
@@ -3755,12 +3435,6 @@ impl crate::arch::SkeletonFixtureKind {
             crate::arch::SkeletonFixtureKind::FireRed2Llm => {
                 TinyGgufFixtureSpec::firered_llm_oasr_v1_runtime_ready("firered-llm-fixture")
             }
-            crate::arch::SkeletonFixtureKind::S2T => {
-                TinyGgufFixtureSpec::s2t_oasr_v1_runtime_ready("s2t-fixture")
-            }
-            crate::arch::SkeletonFixtureKind::Canary => {
-                TinyGgufFixtureSpec::canary_oasr_v1_runtime_ready("canary-fixture")
-            }
             crate::arch::SkeletonFixtureKind::FunasrNano => {
                 TinyGgufFixtureSpec::funasr_nano_oasr_v1_runtime_ready("funasr-nano-fixture")
             }
@@ -3772,6 +3446,30 @@ impl crate::arch::SkeletonFixtureKind {
             }
         }
     }
+}
+
+/// Seed a durable logical selection without installing a package.
+pub fn write_uninstalled_selection_fixture(home: &std::path::Path, model: &str) {
+    use crate::default_selection::{
+        ActiveModelSelectionStatus, ActiveModelSelectionV2, persist_v2_record,
+    };
+    persist_v2_record(
+        home,
+        ActiveModelSelectionV2 {
+            schema_version: 2,
+            selection_generation: 0,
+            status: ActiveModelSelectionStatus::NotInstalled,
+            pull: Some(model.into()),
+            model_id: Some(model.into()),
+            quant: None,
+            architecture_id: None,
+            expected_pack: None,
+            quant_preference: crate::QuantPreference::Auto,
+            execution_intent: "auto".into(),
+            checksum: String::new(),
+        },
+    )
+    .unwrap();
 }
 
 #[cfg(test)]
@@ -3807,49 +3505,6 @@ mod tests {
             error.to_string().contains("nemotron-streaming.lookahead"),
             "{error}"
         );
-    }
-
-    #[test]
-    fn canary_pack_rejects_unusable_attention_geometry() {
-        use crate::models::pack_verifier::PackVerificationError;
-
-        for (key, value, diagnostic) in [
-            ("canary.max_source_positions", "12", "minimum padded clip"),
-            ("canary.decoder.n_heads", "16", "decoder head width"),
-        ] {
-            let spec = TinyGgufFixtureSpec::canary_oasr_v1_runtime_ready("canary-fixture")
-                .with_metadata(key, value);
-            let dir = tempfile::tempdir().unwrap();
-            let path = dir.path().join("invalid-canary.oasr");
-            write_tiny_gguf_runtime_source(&path, &spec).unwrap();
-            let error = PackVerifier
-                .verify_candidate(PackCandidate::new(&path))
-                .expect_err("invalid geometry must fail during admission");
-            assert!(matches!(
-                error,
-                PackVerificationError::RuntimeContract { reason, .. }
-                    if reason.contains(diagnostic)
-            ));
-        }
-    }
-
-    #[test]
-    fn canary_pack_rejects_positions_stored_in_f16() {
-        use crate::models::pack_verifier::PackVerificationError;
-
-        let spec = TinyGgufFixtureSpec::canary_oasr_v1_runtime_ready("canary-fixture")
-            .with_tensor_f16("dec.pos.weight");
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("canary-f16-positions.oasr");
-        write_tiny_gguf_runtime_source(&path, &spec).unwrap();
-        let error = PackVerifier
-            .verify_candidate(PackCandidate::new(&path))
-            .expect_err("Canary position tables must remain F32");
-        assert!(matches!(
-            error,
-            PackVerificationError::RuntimeContract { reason, .. }
-                if reason.contains("dec.pos.weight")
-        ));
     }
 
     #[test]

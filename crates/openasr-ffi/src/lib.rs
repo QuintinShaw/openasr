@@ -41,13 +41,13 @@ use std::ffi::{CStr, CString, c_char, c_void};
 use std::panic::{self, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::ptr;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, Weak};
 
 use openasr_core::{
-    NativeAsrExecutor, NativeAsrHardwareTarget, NativeAsrModelPackRef, NativeAsrOfflineRequest,
-    NativeBackendExecutor, NativeExecutionServices, NativeRuntimeModelAdapter, RequestSource,
-    StreamingConfig, StreamingEvent, StreamingEventKind, StreamingSession, Transcription,
-    native_runtime_model_adapter_for_path,
+    NATIVE_RUNTIME_MODEL_ID_AUTO, NativeAsrExecutor, NativeAsrHardwareTarget,
+    NativeAsrModelPackRef, NativeAsrOfflineRequest, NativeBackendExecutor, NativeExecutionServices,
+    NativeRuntimeModelAdapter, RequestSource, StreamingConfig, StreamingEvent, StreamingEventKind,
+    StreamingSession, Transcription, native_runtime_model_adapter_for_path,
 };
 
 /// Model-market C ABI: fetch/verify the signed catalog, pull (download +
@@ -69,8 +69,9 @@ thread_local! {
 /// All C ABI handles share one lazily-created process root. `OpenAsrEngine`
 /// makes that ownership explicit for new callers; compatibility entry points
 /// route through the same root because their signatures cannot receive it.
-static PROCESS_EXECUTION_SERVICES: OnceLock<Result<Arc<NativeExecutionServices>, String>> =
-    OnceLock::new();
+// Live handles share one root. The registry must not pin idle graphs after
+// the last handle closes, especially past native backend process teardown.
+static PROCESS_EXECUTION_SERVICES: Mutex<Weak<NativeExecutionServices>> = Mutex::new(Weak::new());
 
 pub(crate) fn set_last_error(message: impl Into<String>) {
     let message = message.into();
@@ -119,8 +120,9 @@ pub enum OpenAsrStatus {
     /// The engine returned an error while transcribing (bad/corrupt pack
     /// contents, unsupported model family, decode failure, ...).
     TranscribeFailed = 3,
-    /// Writing the temporary PCM staging file failed (disk full, sandbox
-    /// path unwritable, ...).
+    /// A local filesystem operation failed while installing, removing, or
+    /// reading a model pack (disk full, unwritable path, permission denied,
+    /// ...).
     IoError = 4,
     /// A panic was caught at the FFI boundary and converted to an error
     /// instead of unwinding into the caller. This should not happen in
@@ -172,29 +174,9 @@ pub struct OpenAsrEngine {
 }
 
 pub struct OpenAsrModel {
-    proof: OpenAsrModelProof,
-    execution_services: Arc<NativeExecutionServices>,
-}
-
-enum OpenAsrModelProof {
-    Verified(Box<VerifiedOpenAsrModelProof>),
-    #[cfg(test)]
-    UnverifiedFixture,
-}
-
-struct VerifiedOpenAsrModelProof {
     adapter: NativeRuntimeModelAdapter,
     model_pack: NativeAsrModelPackRef,
-}
-
-impl OpenAsrModelProof {
-    fn verified(&self) -> Option<(&NativeRuntimeModelAdapter, &NativeAsrModelPackRef)> {
-        match self {
-            Self::Verified(proof) => Some((&proof.adapter, &proof.model_pack)),
-            #[cfg(test)]
-            Self::UnverifiedFixture => None,
-        }
-    }
+    execution_services: Arc<NativeExecutionServices>,
 }
 
 struct OwnedSegment {
@@ -331,17 +313,20 @@ pub extern "C" fn openasr_version() -> *const c_char {
 pub(crate) fn process_execution_services(
     context: &str,
 ) -> Result<Arc<NativeExecutionServices>, OpenAsrStatus> {
-    match PROCESS_EXECUTION_SERVICES.get_or_init(|| {
-        NativeExecutionServices::for_local_process()
-            .map(Arc::new)
-            .map_err(|error| error.to_string())
-    }) {
-        Ok(services) => Ok(Arc::clone(services)),
-        Err(reason) => {
-            set_last_error(format!("{context}: {reason}"));
-            Err(OpenAsrStatus::InitializationFailed)
-        }
+    let mut root = PROCESS_EXECUTION_SERVICES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(services) = root.upgrade() {
+        return Ok(services);
     }
+    let services = Arc::new(
+        NativeExecutionServices::for_local_process().map_err(|error| {
+            set_last_error(format!("{context}: {error}"));
+            OpenAsrStatus::InitializationFailed
+        })?,
+    );
+    *root = Arc::downgrade(&services);
+    Ok(services)
 }
 
 /// Creates the explicit process-owned execution root shared by batch,
@@ -494,19 +479,20 @@ unsafe fn open_model_with_services(
                 ),
             }
         })?;
-        let model_pack = adapter.model_pack_ref("native-ffi").map_err(|error| {
-            openasr_core::BackendError::NativeModelPackPathRejected {
-                reason: error.to_string(),
-            }
-        })?;
+        // The caller chose this pack by path, so there is no model id to match.
+        let model_pack = adapter
+            .model_pack_ref(NATIVE_RUNTIME_MODEL_ID_AUTO)
+            .map_err(
+                |error| openasr_core::BackendError::NativeModelPackPathRejected {
+                    reason: error.to_string(),
+                },
+            )?;
         Ok::<_, openasr_core::BackendError>((adapter, model_pack))
     })() {
         Ok((adapter, model_pack)) => {
             let handle = Box::new(OpenAsrModel {
-                proof: OpenAsrModelProof::Verified(Box::new(VerifiedOpenAsrModelProof {
-                    adapter,
-                    model_pack,
-                })),
+                adapter,
+                model_pack,
                 execution_services,
             });
             // SAFETY: checked non-null above.
@@ -538,10 +524,8 @@ pub unsafe extern "C" fn openasr_model_close(model: *mut OpenAsrModel) {
     });
 }
 
-fn ffi_offline_request(staging_path: PathBuf, samples: Vec<f32>) -> NativeAsrOfflineRequest {
-    NativeAsrOfflineRequest::new(staging_path)
-        .with_source(RequestSource::Ffi)
-        .with_prepared_samples(Some(Arc::new(samples)))
+fn ffi_offline_request(samples: Vec<f32>) -> NativeAsrOfflineRequest {
+    NativeAsrOfflineRequest::from_samples(samples).with_source(RequestSource::Ffi)
 }
 
 /// Transcribes one whole in-memory 16 kHz mono PCM buffer and writes a result
@@ -617,38 +601,13 @@ pub unsafe extern "C" fn openasr_transcribe_pcm(
         // safety contract, is a live handle from `openasr_model_open`.
         let model_ref = unsafe { &*model };
 
-        let staging = match tempfile::Builder::new()
-            .prefix("openasr-ffi-")
-            .suffix(".wav")
-            .tempfile()
-        {
-            Ok(file) => file,
-            Err(error) => {
-                set_last_error(format!(
-                    "openasr_transcribe_pcm: could not create staging file: {error}"
-                ));
-                return OpenAsrStatus::IoError;
-            }
-        };
-        let staging_path = staging.path().to_path_buf();
-        if let Err(error) = write_wav_16khz_mono_f32(&staging_path, &samples_f32) {
-            set_last_error(format!(
-                "openasr_transcribe_pcm: could not stage PCM as WAV: {error}"
-            ));
-            return OpenAsrStatus::IoError;
-        }
-
-        let request = ffi_offline_request(staging_path, samples_f32);
-        let Some((adapter, model_pack)) = model_ref.proof.verified() else {
-            set_last_error("openasr_transcribe_pcm: model handle has no verified package proof");
-            return OpenAsrStatus::ModelLoadFailed;
-        };
+        let request = ffi_offline_request(samples_f32);
         let executor = NativeBackendExecutor::new(Arc::clone(&model_ref.execution_services));
 
         match NativeAsrExecutor::transcribe(
             &executor,
-            adapter,
-            model_pack,
+            &model_ref.adapter,
+            &model_ref.model_pack,
             NativeAsrHardwareTarget::Auto,
             request,
         ) {
@@ -1271,25 +1230,6 @@ pub(crate) unsafe fn c_str_to_path(path: *const c_char) -> Result<PathBuf, OpenA
     }
 }
 
-fn write_wav_16khz_mono_f32(path: &std::path::Path, samples: &[f32]) -> Result<(), String> {
-    let spec = hound::WavSpec {
-        channels: 1,
-        sample_rate: 16_000,
-        bits_per_sample: 32,
-        sample_format: hound::SampleFormat::Float,
-    };
-    let mut writer =
-        hound::WavWriter::create(path, spec).map_err(|error| format!("create wav: {error}"))?;
-    for sample in samples {
-        writer
-            .write_sample(*sample)
-            .map_err(|error| format!("write sample: {error}"))?;
-    }
-    writer
-        .finalize()
-        .map_err(|error| format!("finalize wav: {error}"))
-}
-
 pub(crate) fn result_from_text(text: String) -> OpenAsrResult {
     OpenAsrResult {
         text: cstring_lossy(text),
@@ -1429,6 +1369,92 @@ mod tests {
             .into_owned()
     }
 
+    fn test_pack_cstring(temp: &tempfile::TempDir) -> StdCString {
+        let pack_path = temp.path().join("ffi-test-model.oasr");
+        let spec = openasr_core::testing::TinyGgufFixtureSpec::cohere_oasr_v1_runtime_ready(
+            "cohere-ffi-fixture",
+        );
+        openasr_core::testing::write_tiny_gguf_runtime_source(&pack_path, &spec).unwrap();
+        StdCString::new(pack_path.to_str().unwrap()).unwrap()
+    }
+
+    fn open_test_model() -> (tempfile::TempDir, *mut OpenAsrModel) {
+        let temp = tempfile::tempdir().unwrap();
+        let pack = test_pack_cstring(&temp);
+        let mut model: *mut OpenAsrModel = ptr::null_mut();
+        // SAFETY: `pack` is a valid C string for a verified test pack and
+        // `model` is a valid writable out pointer.
+        let status = unsafe { openasr_model_open(pack.as_ptr(), &mut model) };
+        assert_eq!(status, OpenAsrStatus::Ok, "{}", last_error());
+        assert!(!model.is_null());
+        (temp, model)
+    }
+
+    #[test]
+    fn in_memory_pcm_transcription_does_not_require_a_writable_temp_dir() {
+        let (temp, model) = open_test_model();
+        let blocked_temp = temp.path().join("blocked-temp");
+        std::fs::write(&blocked_temp, b"a regular file blocks tempfile creation").unwrap();
+        let keys = ["TMPDIR", "TMP", "TEMP"];
+        let previous: Vec<_> = keys
+            .iter()
+            .map(|key| (*key, std::env::var_os(key)))
+            .collect();
+        for key in keys {
+            // SAFETY: nextest runs each test in its own process; these values
+            // are restored immediately after the FFI call below.
+            unsafe { std::env::set_var(key, &blocked_temp) };
+        }
+        let samples: Vec<f32> = (0..16_000)
+            .map(|n| 0.1 * (2.0 * std::f32::consts::PI * 440.0 * n as f32 / 16_000.0).sin())
+            .collect();
+        let mut result: *mut OpenAsrResult = ptr::null_mut();
+        // SAFETY: `model` is a live handle from `open_test_model`; `samples`
+        // is a valid 16 kHz f32 buffer; `result` is a valid out pointer.
+        let status = unsafe {
+            openasr_transcribe_pcm(
+                model,
+                samples.as_ptr() as *const c_void,
+                samples.len(),
+                OpenAsrPcmFormat::F32,
+                16_000,
+                false,
+                &mut result,
+            )
+        };
+        let error = last_error();
+        for (key, value) in previous {
+            // SAFETY: same single-threaded test process as the set above.
+            unsafe {
+                match value {
+                    Some(value) => std::env::set_var(key, value),
+                    None => std::env::remove_var(key),
+                }
+            }
+        }
+        assert_ne!(
+            status,
+            OpenAsrStatus::IoError,
+            "in-memory PCM must not stage on disk: {error}"
+        );
+        assert!(
+            !error.contains("staging file") && !error.contains("stage PCM"),
+            "in-memory PCM must never report a disk staging failure: {error}"
+        );
+        assert!(
+            !error.contains("does not match local runtime source model id"),
+            "a pack opened by path must not be rejected by model id: {error}"
+        );
+        if status == OpenAsrStatus::Ok {
+            // SAFETY: `result` is a live handle returned by the call above.
+            unsafe { openasr_result_free(result) };
+        } else {
+            assert!(result.is_null());
+        }
+        // SAFETY: `model` came from `openasr_model_open` and is freed once.
+        unsafe { openasr_model_close(model) };
+    }
+
     // Regression guard for the FFI entry point: the request built from a
     // `openasr_transcribe_pcm` call must log `RequestSource::Ffi`, not
     // `Unspecified` -- see that variant's doc comment for why the C ABI
@@ -1436,13 +1462,14 @@ mod tests {
     // finer-grained caller context.
     #[test]
     fn ffi_offline_request_labels_source_and_retains_prepared_pcm() {
-        let request = ffi_offline_request(
-            PathBuf::from("/tmp/openasr-ffi-staging.wav"),
-            vec![0.25, -0.25],
-        );
+        let request = ffi_offline_request(vec![0.25, -0.25]);
         assert_eq!(request.source, RequestSource::Ffi);
+        assert!(request.input.file_path().is_none());
         assert_eq!(
-            request.prepared_samples.as_deref().map(Vec::as_slice),
+            request
+                .input
+                .prepared_samples()
+                .map(|samples| samples.as_slice()),
             Some([0.25, -0.25].as_slice())
         );
     }
@@ -1465,16 +1492,24 @@ mod tests {
             OpenAsrStatus::Ok
         );
         assert!(!engine.is_null());
+        let temp = tempfile::tempdir().unwrap();
+        let pack = test_pack_cstring(&temp);
+        let mut model: *mut OpenAsrModel = ptr::null_mut();
+        // SAFETY: `engine` is live, `pack` is a valid C string for a verified
+        // test pack, and `model` is a valid writable out pointer.
+        assert_eq!(
+            unsafe { openasr_model_open_with_engine(engine, pack.as_ptr(), &mut model) },
+            OpenAsrStatus::Ok,
+            "{}",
+            last_error()
+        );
+        assert!(!model.is_null());
 
-        // SAFETY: the create call above returned a live engine handle.
-        let engine_ref = unsafe { &*engine };
-        let dependent = OpenAsrModel {
-            proof: OpenAsrModelProof::UnverifiedFixture,
-            execution_services: Arc::clone(&engine_ref.execution_services),
-        };
+        // SAFETY: `engine` and `model` are live handles from the calls above.
+        let (engine_ref, model_ref) = unsafe { (&*engine, &*model) };
         assert!(Arc::ptr_eq(
             &engine_ref.execution_services,
-            &dependent.execution_services
+            &model_ref.execution_services
         ));
         assert_eq!(
             // SAFETY: `engine` remains live until the free below.
@@ -1486,7 +1521,13 @@ mod tests {
         // memory-safe and does not invalidate their owned Arc.
         // SAFETY: `engine` came from `openasr_engine_create` and is freed once.
         unsafe { openasr_engine_free(engine) };
-        assert!(Arc::strong_count(&dependent.execution_services) >= 2);
+        assert!(Arc::ptr_eq(
+            &model_ref.execution_services,
+            &process_execution_services("dependent model kept its engine root").unwrap()
+        ));
+        // SAFETY: `model` came from `openasr_model_open_with_engine` and is
+        // not freed yet.
+        unsafe { openasr_model_close(model) };
     }
 
     #[test]
@@ -1580,22 +1621,14 @@ mod tests {
 
     #[test]
     fn transcribe_rejects_non_16khz_sample_rate() {
-        // Needs a non-null (if never actually loaded) model handle: the
-        // model-null check runs before the sample-rate check, and this test
-        // wants to isolate the latter.
-        let fake_model = Box::into_raw(Box::new(OpenAsrModel {
-            proof: OpenAsrModelProof::UnverifiedFixture,
-            execution_services: process_execution_services("ffi test")
-                .expect("builtin native execution services must construct for tests"),
-        }));
+        let (_temp, model) = open_test_model();
         let samples = [0i16; 8_000];
         let mut result: *mut OpenAsrResult = ptr::null_mut();
-        // SAFETY: `samples` is a valid, fully-sized buffer; `fake_model` is a
-        // live handle (never dereferenced past the sample-rate check, which
-        // fails first).
+        // SAFETY: `samples` is a valid, fully-sized buffer; `model` is a live
+        // handle from `open_test_model`.
         let status = unsafe {
             openasr_transcribe_pcm(
-                fake_model,
+                model,
                 samples.as_ptr() as *const c_void,
                 samples.len(),
                 OpenAsrPcmFormat::S16,
@@ -1606,9 +1639,8 @@ mod tests {
         };
         assert_eq!(status, OpenAsrStatus::InvalidArgument);
         assert!(last_error().contains("16000"));
-        // SAFETY: `fake_model` came from `Box::into_raw` above and has not
-        // been freed yet.
-        unsafe { openasr_model_close(fake_model) };
+        // SAFETY: `model` came from `open_test_model` and is freed once.
+        unsafe { openasr_model_close(model) };
     }
 
     #[test]

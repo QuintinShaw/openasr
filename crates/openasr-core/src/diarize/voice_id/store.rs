@@ -4,7 +4,6 @@
 //! Mutations run under `BEGIN IMMEDIATE`. Raw audio is never stored.
 
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rusqlite::{Connection, OptionalExtension, params};
@@ -26,8 +25,6 @@ pub const VOICE_ID_DB_ENV: &str = "OPENASR_VOICE_ID_DB";
 pub const VOICE_ID_SCHEMA_VERSION: i32 = 1;
 const IDEMPOTENCY_TTL_SECS: i64 = 24 * 60 * 60;
 const IDEMPOTENCY_MAX_RECORDS: i64 = 1024;
-
-static CONNECTION_SETUP_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
 #[derive(Debug, Error)]
 pub enum VoiceIdStoreError {
@@ -128,9 +125,7 @@ impl VoiceIdStore {
         Self::open_checked(home)
     }
 
-    /// Opens a fresh v1 schema or verifies that an existing database is v1.
-    /// Development schemas were never released, so they are rejected rather
-    /// than migrated or deleted.
+    /// Opens an already prepared database and checks its format.
     pub fn open_checked(openasr_home: impl AsRef<Path>) -> Result<Self, VoiceIdStoreError> {
         let store = Self::open(openasr_home);
         let _ = store.connection()?;
@@ -736,52 +731,88 @@ impl VoiceIdStore {
         Ok(person_id.as_str().to_string())
     }
 
+    fn open_database(&self, create: bool) -> Result<Connection, VoiceIdStoreError> {
+        let mut flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE;
+        if create {
+            flags |= rusqlite::OpenFlags::SQLITE_OPEN_CREATE;
+        }
+        let open_error = |source| VoiceIdStoreError::OpenDatabase {
+            path: self.db_path.clone(),
+            source,
+        };
+        let conn = Connection::open_with_flags(&self.db_path, flags).map_err(open_error)?;
+        conn.busy_timeout(Duration::from_secs(5))
+            .map_err(open_error)?;
+        Ok(conn)
+    }
+
     fn connection(&self) -> Result<Connection, VoiceIdStoreError> {
-        if let Some(parent) = self.db_path.parent() {
+        let conn = self.open_database(false)?;
+        let found = voice_id_version(&conn)?;
+        if found != VOICE_ID_SCHEMA_VERSION {
+            return Err(VoiceIdStoreError::UnreleasedSchema { found });
+        }
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+        Ok(conn)
+    }
+
+    pub(super) fn prepare(&self, warnings: &mut Vec<String>) -> Result<(), VoiceIdStoreError> {
+        let parent = self.db_path.parent().unwrap_or(&self.root);
+        if !parent.as_os_str().is_empty() {
+            let new = !parent.exists();
             std::fs::create_dir_all(parent).map_err(|source| VoiceIdStoreError::CreateDir {
                 path: parent.to_path_buf(),
                 source,
             })?;
-            set_owner_only_dir_permissions(parent);
-        } else {
-            std::fs::create_dir_all(&self.root).map_err(|source| VoiceIdStoreError::CreateDir {
-                path: self.root.clone(),
-                source,
-            })?;
-            set_owner_only_dir_permissions(&self.root);
+            if new {
+                set_owner_only_dir_permissions(parent);
+            }
         }
-        let conn =
-            Connection::open(&self.db_path).map_err(|source| VoiceIdStoreError::OpenDatabase {
-                path: self.db_path.clone(),
-                source,
-            })?;
-        conn.busy_timeout(Duration::from_secs(5))
-            .map_err(|source| VoiceIdStoreError::OpenDatabase {
-                path: self.db_path.clone(),
-                source,
-            })?;
-        let _guard = CONNECTION_SETUP_LOCK
-            .get_or_init(|| Mutex::new(()))
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        conn.pragma_update(None, "journal_mode", "WAL")
-            .map_err(|source| VoiceIdStoreError::OpenDatabase {
-                path: self.db_path.clone(),
-                source,
-            })?;
-        conn.pragma_update(None, "foreign_keys", "ON")
-            .map_err(|source| VoiceIdStoreError::OpenDatabase {
-                path: self.db_path.clone(),
-                source,
-            })?;
-        ensure_schema(&conn)?;
+        let mut conn = self.open_database(true)?;
+        let found = voice_id_version(&conn)?;
+        if found == VOICE_ID_SCHEMA_VERSION && schema_is_current(&conn)? {
+            self.harden_permissions(parent);
+            return Ok(());
+        }
+        if found != 0 {
+            return Err(VoiceIdStoreError::UnreleasedSchema { found });
+        }
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let found = voice_id_version(&tx)?;
+        if found == VOICE_ID_SCHEMA_VERSION && schema_is_current(&tx)? {
+            self.harden_permissions(parent);
+            return Ok(());
+        }
+        if found != 0
+            || tx.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema)", [], |row| {
+                row.get::<_, bool>(0)
+            })?
+        {
+            return Err(VoiceIdStoreError::UnreleasedSchema { found });
+        }
+        self.harden_permissions(parent);
+        create_schema(&tx)?;
+        tx.commit()?;
+        if let Err(error) = conn.pragma_update(None, "journal_mode", "WAL") {
+            warnings.push(format!(
+                "Voice ID was prepared, but WAL could not be enabled: {error}"
+            ));
+        }
+        Ok(())
+    }
+
+    fn harden_permissions(&self, parent: &Path) {
+        if !parent.as_os_str().is_empty() {
+            set_owner_only_dir_permissions(parent);
+        }
         set_owner_only_file_permissions(&self.db_path);
-        // Best-effort protect WAL/SHM siblings.
-        let wal = PathBuf::from(format!("{}-wal", self.db_path.display()));
-        let shm = PathBuf::from(format!("{}-shm", self.db_path.display()));
-        set_owner_only_file_permissions(&wal);
-        set_owner_only_file_permissions(&shm);
-        Ok(conn)
+        // SQLite derives new WAL/SHM modes from the database. Existing
+        // sidecars may have inherited older, broader permissions.
+        for suffix in ["-wal", "-shm"] {
+            let mut path = self.db_path.as_os_str().to_os_string();
+            path.push(suffix);
+            set_owner_only_file_permissions(Path::new(&path));
+        }
     }
 }
 
@@ -918,11 +949,13 @@ fn unix_timestamp_secs() -> i64 {
         .as_secs() as i64
 }
 
-fn ensure_schema(conn: &Connection) -> Result<(), VoiceIdStoreError> {
-    let user_version: i32 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-    if user_version == 0 {
-        conn.execute_batch(
-            "
+fn voice_id_version(conn: &Connection) -> rusqlite::Result<i32> {
+    conn.query_row("PRAGMA user_version", [], |row| row.get(0))
+}
+
+fn create_schema(conn: &Connection) -> Result<(), VoiceIdStoreError> {
+    conn.execute_batch(
+        "
             CREATE TABLE voice_id_meta (
                 key TEXT PRIMARY KEY NOT NULL,
                 value TEXT NOT NULL
@@ -998,19 +1031,12 @@ fn ensure_schema(conn: &Connection) -> Result<(), VoiceIdStoreError> {
             CREATE INDEX prototypes_person_space_idx
                 ON prototypes(person_id, space_id);
             ",
-        )?;
-        conn.pragma_update(None, "user_version", VOICE_ID_SCHEMA_VERSION)?;
-        conn.execute(
-            "INSERT INTO voice_id_meta(key, value) VALUES ('schema_version', ?1)",
-            params![VOICE_ID_SCHEMA_VERSION.to_string()],
-        )?;
-        return Ok(());
-    }
-    if user_version != VOICE_ID_SCHEMA_VERSION || !schema_is_current(conn)? {
-        return Err(VoiceIdStoreError::UnreleasedSchema {
-            found: user_version,
-        });
-    }
+    )?;
+    conn.pragma_update(None, "user_version", VOICE_ID_SCHEMA_VERSION)?;
+    conn.execute(
+        "INSERT INTO voice_id_meta(key, value) VALUES ('schema_version', ?1)",
+        params![VOICE_ID_SCHEMA_VERSION.to_string()],
+    )?;
     Ok(())
 }
 
@@ -1519,7 +1545,11 @@ fn set_owner_only_dir_permissions(path: &Path) {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700));
+        if std::fs::symlink_metadata(path)
+            .is_ok_and(|m| m.is_dir() && m.permissions().mode() & 0o777 != 0o700)
+        {
+            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700));
+        }
     }
     #[cfg(windows)]
     {
@@ -1536,7 +1566,11 @@ fn set_owner_only_file_permissions(path: &Path) {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+        if std::fs::symlink_metadata(path)
+            .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o777 != 0o600)
+        {
+            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+        }
     }
     #[cfg(windows)]
     {
@@ -1588,12 +1622,15 @@ mod tests {
                 VoiceIdStore::open(home)
             });
         assert_eq!(store.db_path(), home.join("diarize/voice-id.db"));
+        store.prepare(&mut Vec::new()).unwrap();
         store
     }
 
     fn checked_test_store(home: &Path) -> Result<VoiceIdStore, VoiceIdStoreError> {
         crate::test_process_env::with_test_process_env([(VOICE_ID_DB_ENV, None)], || {
-            VoiceIdStore::open_checked(home)
+            let store = VoiceIdStore::open(home);
+            store.prepare(&mut Vec::new())?;
+            Ok(store)
         })
     }
 
@@ -1644,6 +1681,45 @@ mod tests {
             key_hash: key.into(),
             request_hash: request.into(),
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn voice_id_preparation_protects_new_and_existing_sidecars() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempdir().unwrap();
+        let store = checked_test_store(home.path()).unwrap();
+        let mut conn = store.connection().unwrap();
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .unwrap();
+        tx.execute(
+            "INSERT INTO voice_id_meta(key, value) VALUES ('permission_test', '1')",
+            [],
+        )
+        .unwrap();
+        tx.commit().unwrap();
+        let parent = store.db_path().parent().unwrap();
+        let paths = [
+            store.db_path().to_path_buf(),
+            parent.join("voice-id.db-wal"),
+            parent.join("voice-id.db-shm"),
+        ];
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        for path in &paths {
+            assert_eq!(mode(path), 0o600, "{path:?}");
+        }
+        // Keep `conn` open so old sidecar modes exercise the existing-file path.
+        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o755)).unwrap();
+        for path in &paths {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        store.prepare(&mut Vec::new()).unwrap();
+        assert_eq!(mode(parent), 0o700);
+        for path in &paths {
+            assert_eq!(mode(path), 0o600, "{path:?}");
+        }
+        drop(conn);
     }
 
     #[test]
@@ -1718,7 +1794,9 @@ mod tests {
             .unwrap();
         drop(conn);
 
+        let before = std::fs::read(&path).unwrap();
         let error = checked_test_store(dir.path()).unwrap_err();
+        assert_eq!(std::fs::read(&path).unwrap(), before);
         assert!(matches!(
             error,
             VoiceIdStoreError::UnreleasedSchema { found: 4 }
@@ -1875,6 +1953,59 @@ mod tests {
         assert_eq!(
             store.metadata_value("global_revision").unwrap().as_deref(),
             Some("1")
+        );
+    }
+
+    #[test]
+    fn stored_wespeaker_sample_survives_open_and_never_matches_redimnet() {
+        let home = tempdir().unwrap();
+        let legacy = EmbeddingSpace::from_parts(
+            256,
+            "sha256:old",
+            "wespeaker",
+            "wespeaker-resnet",
+            "wespeaker-resnet-v1",
+            "wespeaker-kaldi-hamming-v1",
+            "wespeaker-cal-v1",
+            super::super::space::MATCHER_POLICY_VERSION,
+        );
+        let active = EmbeddingSpace::for_active_embedder(
+            &crate::diarize::embed::SpeakerEmbedderIdentity::redimnet2(
+                "sha256:old",
+                "redimnet2-b6-cn",
+            ),
+        );
+        let id = {
+            let store = test_store(home.path());
+            let mut embedding = vec![0.0; 256];
+            embedding[0] = 1.0;
+            store
+                .enroll_person(
+                    "Fixture",
+                    consent(),
+                    vec![sample_input(&legacy, embedding)],
+                    None,
+                )
+                .unwrap()
+                .person_id
+        };
+        let store = test_store(home.path());
+        let persons = store.list_persons(Some(&active)).unwrap();
+        assert_eq!(persons.len(), 1);
+        assert_eq!(persons[0].person_id, id);
+        assert_eq!(persons[0].samples.len(), 1);
+        assert!(!persons[0].samples[0].space_compatible);
+        assert!(
+            store
+                .matcher_for_space(&active, 0.5, 0.0)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            !store
+                .matcher_for_space(&legacy, 0.5, 0.0)
+                .unwrap()
+                .is_empty()
         );
     }
 

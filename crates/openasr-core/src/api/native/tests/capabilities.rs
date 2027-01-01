@@ -194,7 +194,12 @@ fn request_options_cover_current_offline_and_realtime_preferences() {
     );
     assert!(options.voice_id);
     assert!(options.partial_results);
-    assert!(request.input_path.ends_with("input.wav"));
+    assert!(
+        request
+            .input
+            .file_path()
+            .is_some_and(|path| path.ends_with("input.wav"))
+    );
     assert_eq!(request.options, options);
 
     let context = NativeAsrSessionContext::new("rt_m55")

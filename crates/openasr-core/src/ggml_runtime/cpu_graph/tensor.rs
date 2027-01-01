@@ -108,33 +108,6 @@ impl<'a> GgmlCpuGraphBuilder<'a> {
         )
     }
 
-    pub(crate) fn set_f32_slice_with_offset(
-        &mut self,
-        tensor: GgmlCpuTensor<'a>,
-        offset_elements: usize,
-        values: &[f32],
-        tensor_name: &'static str,
-    ) -> Result<(), GgmlCpuGraphError> {
-        self.ensure_backend_buffer()?;
-        let offset_bytes = offset_elements.checked_mul(F32_WIDTH_BYTES).ok_or(
-            GgmlCpuGraphError::UnsupportedInputs {
-                reason: "tensor byte offset overflow",
-            },
-        )?;
-        let expected = values.len().checked_mul(F32_WIDTH_BYTES).ok_or(
-            GgmlCpuGraphError::UnsupportedInputs {
-                reason: "tensor byte width overflow",
-            },
-        )?;
-        self.write_tensor_bytes_checked(
-            tensor,
-            values.as_ptr().cast::<c_void>(),
-            offset_bytes,
-            expected,
-            tensor_name,
-        )
-    }
-
     pub(crate) fn set_f16_bits_slice(
         &mut self,
         tensor: GgmlCpuTensor<'a>,
@@ -167,23 +140,6 @@ impl<'a> GgmlCpuGraphBuilder<'a> {
             tensor,
             values.as_ptr().cast::<c_void>(),
             0,
-            values.len(),
-            tensor_name,
-        )
-    }
-
-    pub(crate) fn set_bytes_slice_with_offset(
-        &mut self,
-        tensor: GgmlCpuTensor<'a>,
-        offset_bytes: usize,
-        values: &[u8],
-        tensor_name: &'static str,
-    ) -> Result<(), GgmlCpuGraphError> {
-        self.ensure_backend_buffer()?;
-        self.write_tensor_bytes_checked(
-            tensor,
-            values.as_ptr().cast::<c_void>(),
-            offset_bytes,
             values.len(),
             tensor_name,
         )
@@ -397,6 +353,45 @@ impl<'a> GgmlCpuGraphBuilder<'a> {
         unsafe { *(tensor.raw.as_ptr() as *const ffi::GgmlTensorLayoutPrefix) }
     }
 
+    /// View the written position axis with the cache's original head strides.
+    /// Preserve the native layout, including blocked (Q8) row strides.
+    pub(crate) fn view_position_prefix(
+        &self,
+        tensor: GgmlCpuTensor<'a>,
+        positions: usize,
+    ) -> Result<GgmlCpuTensor<'a>, GgmlCpuGraphError> {
+        self.ensure_can_extend_graph("KV position prefix")?;
+        self.ensure_tensor_contiguous(tensor, "KV position prefix")?;
+        let shape = self.tensor_shape_4d(tensor)?;
+        if positions == 0 || positions > shape[1] {
+            return Err(GgmlCpuGraphError::UnsupportedInputs {
+                reason: "KV prefix exceeds arena capacity",
+            });
+        }
+        if positions == shape[1] {
+            return Ok(tensor);
+        }
+        let layout = self.tensor_layout_prefix(tensor);
+        let [head, _, heads, slots] = layout.ne;
+        let [_, row, plane, slot] = layout.nb;
+        // positions <= ne[1], so this narrows a valid i64 tensor dimension.
+        let raw = unsafe {
+            ffi::ggml_view_4d(
+                self.context.as_ptr(),
+                tensor.raw.as_ptr(),
+                head,
+                positions as i64,
+                heads,
+                slots,
+                row,
+                plane,
+                slot,
+                0,
+            )
+        };
+        self.new_tensor_checked(raw, "KV position prefix")
+    }
+
     pub(super) fn tensor_type(&self, tensor: GgmlCpuTensor<'a>) -> i32 {
         self.tensor_layout_prefix(tensor).type_
     }
@@ -477,13 +472,10 @@ impl<'a> GgmlCpuGraphBuilder<'a> {
                     "ggml_sqrt input" => "ggml_sqrt input must be f32",
                     "ggml_log input" => "ggml_log input must be f32",
                     "ggml_scale input" => "ggml_scale input must be f32",
-                    "ggml_sum input" => "ggml_sum input must be f32",
                     "ggml_sum_rows input" => "ggml_sum_rows input must be f32",
                     "ggml_mean input" => "ggml_mean input must be f32",
                     "ggml_norm input" => "ggml_norm input must be f32",
                     "ggml_rms_norm input" => "ggml_rms_norm input must be f32",
-                    "ggml_softplus input" => "ggml_softplus input must be f32",
-                    "ggml_exp input" => "ggml_exp input must be f32",
                     "ggml_silu input" => "ggml_silu input must be f32",
                     "ggml_repeat input" => "ggml_repeat input must be f32",
                     "ggml_repeat target" => "ggml_repeat target must be f32",
@@ -576,7 +568,6 @@ impl<'a> GgmlCpuGraphBuilder<'a> {
         })
     }
 
-    #[allow(dead_code)]
     pub(super) fn ensure_supported_storage_type(
         &self,
         type_: i32,
@@ -730,7 +721,6 @@ impl<'a> GgmlCpuGraphBuilder<'a> {
         Ok(())
     }
 
-    #[allow(dead_code)]
     pub(super) fn ensure_cpy_compatible(
         &self,
         src: GgmlCpuTensor<'a>,
@@ -756,7 +746,6 @@ impl<'a> GgmlCpuGraphBuilder<'a> {
         Ok(())
     }
 
-    #[allow(dead_code)]
     pub(super) fn ensure_set_rows_compatible(
         &self,
         dst: GgmlCpuTensor<'a>,
@@ -794,7 +783,6 @@ impl<'a> GgmlCpuGraphBuilder<'a> {
         Ok(())
     }
 
-    #[allow(dead_code)]
     pub(super) fn ensure_rope_ext_compatible(
         &self,
         input: GgmlCpuTensor<'a>,
@@ -846,7 +834,6 @@ impl<'a> GgmlCpuGraphBuilder<'a> {
         Ok(())
     }
 
-    #[allow(dead_code)]
     pub(super) fn ensure_ssm_conv_compatible(
         &self,
         state_and_input: GgmlCpuTensor<'a>,

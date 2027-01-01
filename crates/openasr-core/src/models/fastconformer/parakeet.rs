@@ -1,5 +1,4 @@
-//! Shared Parakeet encoder. Only the linear projection is common to the
-//! two heads; predictor sessions and placement stay with the TDT decoder.
+//! Parakeet TDT projection on the shared FastConformer encoder.
 use super::parakeet_frontend::ParakeetMelFeatures;
 use super::{
     FastConformerEncoderCore, FastConformerGraphError, FastConformerLayerWeights,
@@ -25,37 +24,22 @@ pub(crate) fn encoder_graph_config(backend: GgmlCpuGraphBackend) -> GgmlCpuGraph
     )
 }
 
-#[derive(Clone, Copy)]
-pub(crate) enum Parakeet {
-    Ctc,
-    Tdt,
-}
+pub(crate) const PARAKEET_TDT_FAMILY: &str = "parakeet-tdt";
+const PROJECTION_WEIGHT: &str = "enc.proj.weight";
+const PROJECTION_BIAS: &str = "enc.proj.bias";
+const PROJECTION_BIAS_SLOT: &str = "enc_proj_b";
 
-impl Parakeet {
-    pub(crate) fn name(self) -> &'static str {
-        match self {
-            Self::Ctc => "parakeet-ctc",
-            Self::Tdt => "parakeet-tdt",
-        }
-    }
-
-    /// Admission and the actual loader must agree on bound vs retained tensors.
-    pub(crate) fn topology(
-        self,
-        n_layers: usize,
-        hidden_size: usize,
-    ) -> FastConformerMemoryTopology<'static> {
-        let (checkpoint_has_projection_biases, bound_tail_weight, retained_tail_bias) = match self {
-            Self::Ctc => (true, "ctc.head.weight", "ctc.head.bias"),
-            Self::Tdt => (false, "enc.proj.weight", "enc.proj.bias"),
-        };
-        FastConformerMemoryTopology {
-            n_layers,
-            hidden_size,
-            checkpoint_has_projection_biases,
-            bound_tail_weight,
-            retained_tail_bias,
-        }
+/// Admission and the loader use the same weight and bias placement.
+pub(crate) fn encoder_memory_topology(
+    n_layers: usize,
+    hidden_size: usize,
+) -> FastConformerMemoryTopology<'static> {
+    FastConformerMemoryTopology {
+        n_layers,
+        hidden_size,
+        checkpoint_has_projection_biases: false,
+        bound_tail_weight: PROJECTION_WEIGHT,
+        retained_tail_bias: PROJECTION_BIAS,
     }
 }
 
@@ -81,9 +65,7 @@ impl ParakeetEncoderWeights {
         guard: &TensorReadGuard,
         n_layers: usize,
         hidden_size: usize,
-        variant: Parakeet,
     ) -> Result<Self, E> {
-        let topology = variant.topology(n_layers, hidden_size);
         let subsampling = super::load_fastconformer_subsampling::<E>(reader, guard)?;
         let mut layers = Vec::with_capacity(n_layers);
         for layer in 0..n_layers {
@@ -92,7 +74,7 @@ impl ParakeetEncoderWeights {
                 guard,
                 layer,
                 hidden_size,
-                topology.checkpoint_has_projection_biases,
+                false,
             )?);
         }
         // The caller checks family-specific element counts before dropping
@@ -100,8 +82,8 @@ impl ParakeetEncoderWeights {
         Ok(Self {
             subsampling,
             layers,
-            weight: super::load_named::<E>(reader, guard, topology.bound_tail_weight)?,
-            bias: super::load_named::<E>(reader, guard, topology.retained_tail_bias)?,
+            weight: super::load_named::<E>(reader, guard, PROJECTION_WEIGHT)?,
+            bias: super::load_named::<E>(reader, guard, PROJECTION_BIAS)?,
         })
     }
 }
@@ -110,7 +92,6 @@ pub(crate) struct ParakeetEncoder {
     pub core: FastConformerEncoderCore,
     weight: WeightSlot,
     bias: GgmlStaticTensor,
-    variant: Parakeet,
 }
 
 impl ParakeetEncoder {
@@ -119,12 +100,7 @@ impl ParakeetEncoder {
         hidden_size: usize,
         preflight: &GgufRuntimeSourcePreflight,
         weights: &ParakeetEncoderWeights,
-        variant: Parakeet,
     ) -> Result<Self, E> {
-        let bias_name = match variant {
-            Parakeet::Ctc => "ctc_head_b",
-            Parakeet::Tdt => "enc_proj_b",
-        };
         let (core, (weight, bias)) = FastConformerEncoderCore::build::<E, _>(
             config,
             1,
@@ -134,17 +110,14 @@ impl ParakeetEncoder {
             &weights.layers,
             |arena, loaded| {
                 let weight = super::bind_loaded::<E>(loaded, &weights.weight.name)?;
-                let bias = super::alloc_static::<E>(arena, &weights.bias, bias_name)?;
+                let bias = super::alloc_static::<E>(arena, &weights.bias, PROJECTION_BIAS_SLOT)?;
                 Ok((weight, bias))
             },
-            |arena, &(_, bias)| super::upload_static(arena, bias, &weights.bias, bias_name),
+            |arena, &(_, bias)| {
+                super::upload_static(arena, bias, &weights.bias, PROJECTION_BIAS_SLOT)
+            },
         )?;
-        Ok(Self {
-            core,
-            weight,
-            bias,
-            variant,
-        })
+        Ok(Self { core, weight, bias })
     }
 
     pub(crate) fn encode<E: FastConformerGraphError>(
@@ -155,26 +128,6 @@ impl ParakeetEncoder {
         width: usize,
         execution_failed: fn(String) -> E,
     ) -> Result<(usize, Vec<f32>), E> {
-        let (mel_name, pos_name, reshape, matmul, bias, output, overflow) = match self.variant {
-            Parakeet::Ctc => (
-                "parakeet_mel",
-                "parakeet_rel_pos",
-                "ctc_head_reshape",
-                "ctc_head_matmul",
-                "ctc_head_bias",
-                "set_output_logits",
-                "logits overflow",
-            ),
-            Parakeet::Tdt => (
-                "parakeet_tdt_mel",
-                "parakeet_tdt_rel_pos",
-                "enc_proj_reshape",
-                "enc_proj_matmul",
-                "enc_proj_bias",
-                "set_output_features",
-                "features overflow",
-            ),
-        };
         let core = &mut self.core;
         let mut graph = core.runner.start_graph();
         let stack = super::build_conformer_stack::<E>(
@@ -187,22 +140,22 @@ impl ParakeetEncoder {
             n_mels,
             mel.n_mels,
             mel.n_frames,
-            mel_name,
-            pos_name,
+            "parakeet_tdt_mel",
+            "parakeet_tdt_rel_pos",
         )?;
-        // The final block already applied out_norm. Both heads consume it directly.
+        // The final block already applied out_norm. The projection consumes it directly.
         let head = graph
             .reshape_2d(self.weight.graph(&core.arena), config.hidden_size, width)
-            .map_err(build_err::<E>(reshape))?;
+            .map_err(build_err::<E>("enc_proj_reshape"))?;
         let projected = graph
             .mul_mat(head, stack.state)
-            .map_err(build_err::<E>(matmul))?;
+            .map_err(build_err::<E>("enc_proj_matmul"))?;
         let projected = graph
             .add(projected, core.arena.graph_tensor(self.bias))
-            .map_err(build_err::<E>(bias))?;
+            .map_err(build_err::<E>("enc_proj_bias"))?;
         graph
             .set_output(projected)
-            .map_err(build_err::<E>(output))?;
+            .map_err(build_err::<E>("set_output_features"))?;
         // Prepare before upload so the scheduler can reuse layer buffers.
         graph
             .prepare_outputs_for_upload(&[projected])
@@ -216,7 +169,7 @@ impl ParakeetEncoder {
         )?;
         let want = width
             .checked_mul(stack.subsampled_frames)
-            .ok_or_else(|| E::shape(overflow.into()))?;
+            .ok_or_else(|| E::shape("features overflow".into()))?;
         let values = graph
             .compute_output_f32(projected, want)
             .map_err(|error| execution_failed(error.to_string()))?;

@@ -152,33 +152,8 @@ pub fn read_gguf_metadata(path: impl AsRef<Path>) -> Result<GgufMetadata, GgufMe
 pub fn read_gguf_metadata_from_runtime_source(
     runtime_source: &GgmlRuntimeSource,
 ) -> Result<GgufMetadata, GgufMetadataReadError> {
-    read_gguf_metadata_from_runtime_source_internal(
-        runtime_source,
-        super::runtime_gguf_parse_limits(),
-    )
-}
-
-pub(crate) fn read_gguf_metadata_from_runtime_source_with_limits(
-    runtime_source: &GgmlRuntimeSource,
-    max_tensors: u64,
-    max_kv: u64,
-) -> Result<GgufMetadata, GgufMetadataReadError> {
-    read_gguf_metadata_from_runtime_source_internal(
-        runtime_source,
-        ffi::GgufParseLimits {
-            max_tensors,
-            max_kv,
-            ..super::runtime_gguf_parse_limits()
-        },
-    )
-}
-
-fn read_gguf_metadata_from_runtime_source_internal(
-    runtime_source: &GgmlRuntimeSource,
-    limits: ffi::GgufParseLimits,
-) -> Result<GgufMetadata, GgufMetadataReadError> {
     let path = runtime_source.path();
-    let context = parse_bounded_gguf_context(runtime_source, limits).map_err(|failure| {
+    let context = parse_bounded_gguf_context(runtime_source, super::runtime_gguf_parse_limits()).map_err(|failure| {
         if failure == GgufBoundedParseFailure::Allocation {
             crate::models::native_execution_services::record_current_execution_candidate_failure(
                 crate::device::execution_policy::ExecutionCandidateFailure::capacity(
@@ -322,16 +297,6 @@ pub(crate) fn read_gguf_metadata_from_context(
     }
 
     Ok(GgufMetadata { values })
-}
-
-pub(crate) fn bounded_gguf_parser_structural_bytes(n_kv: u64, n_tensors: u64) -> Option<u64> {
-    let mut bytes = 0_usize;
-    let ok = unsafe { ffi::gguf_bounded_parser_structural_bytes(n_kv, n_tensors, &mut bytes) };
-    ok.then(|| u64::try_from(bytes).ok()).flatten()
-}
-
-pub(crate) fn bounded_gguf_parser_payload_wire_multiplier() -> Option<u64> {
-    u64::try_from(unsafe { ffi::gguf_bounded_parser_payload_wire_multiplier() }).ok()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

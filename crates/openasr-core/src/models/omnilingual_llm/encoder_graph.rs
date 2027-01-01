@@ -21,7 +21,6 @@ use crate::ggml_runtime::{
     build_runtime_tensor_reader_from_preflight, upload_static_f32 as arena_upload_static_f32,
 };
 use crate::models::runtime_contract::optional_u64_scalar;
-use crate::models::wav2vec2_ctc::graph_config::wav2vec2_ctc_encoder_graph_config;
 use crate::nn::norm::{AffineLayerNormSteps, apply_affine_layer_norm};
 use crate::nn::wav2vec2::{
     Wav2Vec2EncoderLayerConfig, Wav2Vec2EncoderLayerWeights,
@@ -501,7 +500,7 @@ impl OmnilingualLlmEncoderGraph {
         let proj_bias = load_named(&reader, "enc.proj.bias", &[proj_out_dim])?;
 
         // ----- runner + arena (allocate all first; first upload freezes) -----
-        let mut config = wav2vec2_ctc_encoder_graph_config(backend);
+        let mut config = GgmlCpuGraphConfig::runtime_default_for_resolved_backend(backend);
         let topology_graph_size = n_layers
             .checked_mul(GRAPH_NODES_PER_LAYER_UPPER_BOUND)
             .and_then(|nodes| nodes.checked_add(GRAPH_FIXED_NODE_UPPER_BOUND))
@@ -845,7 +844,6 @@ impl OmnilingualLlmEncoderGraph {
 
         // ----- pre-norm transformer layers -----
         let layer_config = Wav2Vec2EncoderLayerConfig {
-            d_model: hidden_dim,
             attention_heads: self.attention_heads,
             head_dim: self.head_dim,
             sequence_len: frames,

@@ -1,8 +1,7 @@
-use super::logits::Qwen3AsrLlmFusedLogitsHeadSpec;
+use super::logits::LlmFusedLogitsHeadSpec;
 use super::{
-    DenseProjectionLayout, Qwen3AsrLlmLogitsHead, Qwen3AsrLlmTransformerError,
-    Qwen3AsrLlmWholeDecoderGraphExecutor, QwenDecoderContract, QwenDecoderContractGeometry,
-    QwenFamilyLlmLayerTensorNames,
+    DenseProjectionLayout, LlmLogitsHead, LlmTransformerError, LlmWholeDecoderGraphExecutor,
+    QwenDecoderContract, QwenDecoderContractGeometry, QwenFamilyLlmLayerTensorNames,
 };
 use crate::ggml_runtime::{
     GgmlCpuGraphBackend, GgmlCpuGraphError, GgufTensorDataReader, ResolvedFamilyRuntimeInput,
@@ -82,7 +81,7 @@ pub(crate) struct QwenPreparedDecoderGraphCompileRequest<'a> {
     pub plan: &'a QwenWholeDecoderPlan,
     pub preflight: &'a crate::ggml_runtime::GgufRuntimeSourcePreflight,
     pub rms_norm_epsilon: f32,
-    pub fused_logits_head: Option<Qwen3AsrLlmFusedLogitsHeadSpec<'a>>,
+    pub fused_logits_head: Option<LlmFusedLogitsHeadSpec<'a>>,
     pub token_embedding: Option<MappedTokenEmbeddingDeviceSpec<'a>>,
     pub resolved_runtime: ResolvedFamilyRuntimeInput,
 }
@@ -138,19 +137,17 @@ pub(crate) fn quoted_qwen_decoder_system_memory_bytes(
 ) -> Result<(u64, u64), String> {
     let geometry = contract.geometry();
     let tail = contract.tail();
-    let graph_retained = Qwen3AsrLlmWholeDecoderGraphExecutor::quoted_retained_system_memory_bytes(
-        geometry.n_layers,
-    )?;
+    let graph_retained =
+        LlmWholeDecoderGraphExecutor::quoted_retained_system_memory_bytes(geometry.n_layers)?;
     let plan_transient = QwenWholeDecoderPlan::quoted_retained_system_memory_bytes(contract)?;
     let output_weight = tail.output_weight.unwrap_or(tail.token_embd);
-    let (logits_peak, logits_retained) =
-        Qwen3AsrLlmLogitsHead::quoted_system_memory_bytes_from_reader(
-            reader,
-            output_weight,
-            geometry.d_model,
-            geometry.vocab_size,
-            backend,
-        )?;
+    let (logits_peak, logits_retained) = LlmLogitsHead::quoted_system_memory_bytes_from_reader(
+        reader,
+        output_weight,
+        geometry.d_model,
+        geometry.vocab_size,
+        backend,
+    )?;
     let (embedding_peak, embedding_retained) =
         MappedTokenEmbeddingTable::quoted_system_memory_bytes_from_reader(
             reader,
@@ -259,13 +256,13 @@ impl QwenWholeDecoderPlan {
     pub(crate) fn for_qwen_family(
         reader: &GgufTensorDataReader,
         contract: &QwenDecoderContract,
-    ) -> Result<Self, Qwen3AsrLlmTransformerError> {
+    ) -> Result<Self, LlmTransformerError> {
         let geometry = contract.geometry();
         let mut layers = Vec::with_capacity(geometry.n_layers);
         for layer_index in 0..geometry.n_layers {
             let (names, descriptors) =
                 contract.layer_projection(layer_index).map_err(|reason| {
-                    Qwen3AsrLlmTransformerError::InvalidTensorShape {
+                    LlmTransformerError::InvalidTensorShape {
                         tensor_name: "<decoder layer contract>".to_string(),
                         shape: format!("{geometry:?}"),
                         reason,
@@ -389,7 +386,7 @@ fn plan_qwen_family_layer(
     names: QwenFamilyLlmLayerTensorNames,
     geometry: QwenDecoderContractGeometry,
     descriptors: &[TensorBindingDescriptor],
-) -> Result<QwenWholeDecoderLayerPlan, Qwen3AsrLlmTransformerError> {
+) -> Result<QwenWholeDecoderLayerPlan, LlmTransformerError> {
     let mut vectors = std::collections::HashMap::<String, VectorWeightPlan>::new();
     let mut projections = std::collections::HashMap::<String, ProjectionWeightPlan>::new();
     for descriptor in descriptors {
@@ -415,21 +412,21 @@ fn plan_qwen_family_layer(
 
     let (q_bias, k_bias, v_bias) = if names.q_bias_name.is_some() {
         let q_bias_name = names.q_bias_name.as_deref().ok_or_else(|| {
-            Qwen3AsrLlmTransformerError::InvalidTensorShape {
+            LlmTransformerError::InvalidTensorShape {
                 tensor_name: "<q_bias>".to_string(),
                 shape: "[]".to_string(),
                 reason: "qwen decoder options.qkv_bias requires q_bias_name".to_string(),
             }
         })?;
         let k_bias_name = names.k_bias_name.as_deref().ok_or_else(|| {
-            Qwen3AsrLlmTransformerError::InvalidTensorShape {
+            LlmTransformerError::InvalidTensorShape {
                 tensor_name: "<k_bias>".to_string(),
                 shape: "[]".to_string(),
                 reason: "qwen decoder options.qkv_bias requires k_bias_name".to_string(),
             }
         })?;
         let v_bias_name = names.v_bias_name.as_deref().ok_or_else(|| {
-            Qwen3AsrLlmTransformerError::InvalidTensorShape {
+            LlmTransformerError::InvalidTensorShape {
                 tensor_name: "<v_bias>".to_string(),
                 shape: "[]".to_string(),
                 reason: "qwen decoder options.qkv_bias requires v_bias_name".to_string(),
@@ -446,14 +443,14 @@ fn plan_qwen_family_layer(
 
     let (q_norm, k_norm) = if names.q_norm_name.is_some() {
         let q_norm_name = names.q_norm_name.as_deref().ok_or_else(|| {
-            Qwen3AsrLlmTransformerError::InvalidTensorShape {
+            LlmTransformerError::InvalidTensorShape {
                 tensor_name: "<q_norm>".to_string(),
                 shape: "[]".to_string(),
                 reason: "qwen decoder options.qk_norm requires q_norm_name".to_string(),
             }
         })?;
         let k_norm_name = names.k_norm_name.as_deref().ok_or_else(|| {
-            Qwen3AsrLlmTransformerError::InvalidTensorShape {
+            LlmTransformerError::InvalidTensorShape {
                 tensor_name: "<k_norm>".to_string(),
                 shape: "[]".to_string(),
                 reason: "qwen decoder options.qk_norm requires k_norm_name".to_string(),
@@ -469,7 +466,7 @@ fn plan_qwen_family_layer(
 
     if !vectors.is_empty() || !projections.is_empty() {
         let leftover: Vec<_> = vectors.keys().chain(projections.keys()).cloned().collect();
-        return Err(Qwen3AsrLlmTransformerError::InvalidTensorShape {
+        return Err(LlmTransformerError::InvalidTensorShape {
             tensor_name: leftover.join(","),
             shape: "[]".to_string(),
             reason: "contract descriptors projected weights that the layer plan could not bind"
@@ -500,10 +497,10 @@ fn plan_qwen_family_layer(
 fn take_planned_vector(
     vectors: &mut std::collections::HashMap<String, VectorWeightPlan>,
     name: &str,
-) -> Result<VectorWeightPlan, Qwen3AsrLlmTransformerError> {
+) -> Result<VectorWeightPlan, LlmTransformerError> {
     vectors
         .remove(name)
-        .ok_or_else(|| Qwen3AsrLlmTransformerError::InvalidTensorShape {
+        .ok_or_else(|| LlmTransformerError::InvalidTensorShape {
             tensor_name: name.to_string(),
             shape: "[]".to_string(),
             reason: "contract descriptor did not project a vector weight for this name".to_string(),
@@ -513,10 +510,10 @@ fn take_planned_vector(
 fn take_planned_projection(
     projections: &mut std::collections::HashMap<String, ProjectionWeightPlan>,
     name: &str,
-) -> Result<ProjectionWeightPlan, Qwen3AsrLlmTransformerError> {
+) -> Result<ProjectionWeightPlan, LlmTransformerError> {
     projections
         .remove(name)
-        .ok_or_else(|| Qwen3AsrLlmTransformerError::InvalidTensorShape {
+        .ok_or_else(|| LlmTransformerError::InvalidTensorShape {
             tensor_name: name.to_string(),
             shape: "[]".to_string(),
             reason: "contract descriptor did not project a projection weight for this name"
@@ -534,12 +531,12 @@ enum PlannedContractWeight {
 fn plan_weight_from_contract_descriptor(
     reader: &GgufTensorDataReader,
     descriptor: &TensorBindingDescriptor,
-) -> Result<PlannedContractWeight, Qwen3AsrLlmTransformerError> {
+) -> Result<PlannedContractWeight, LlmTransformerError> {
     let tensor = required_tensor_metadata(reader, &descriptor.tensor_name)?;
     match &descriptor.requirement {
         TensorBindingDescriptorRequirement::VectorLen(expected_len) => {
             if tensor.dims.as_slice() != [*expected_len as u64] {
-                return Err(Qwen3AsrLlmTransformerError::InvalidTensorShape {
+                return Err(LlmTransformerError::InvalidTensorShape {
                     tensor_name: descriptor.tensor_name.clone(),
                     shape: render_shape(&tensor.dims),
                     reason: format!(
@@ -572,7 +569,7 @@ fn plan_weight_from_contract_descriptor(
                     )?,
                 ))
             } else if tensor.dims.as_slice() == transposed {
-                Err(Qwen3AsrLlmTransformerError::InvalidTensorShape {
+                Err(LlmTransformerError::InvalidTensorShape {
                     tensor_name: descriptor.tensor_name.clone(),
                     shape: render_shape(&tensor.dims),
                     reason: format!(
@@ -584,7 +581,7 @@ fn plan_weight_from_contract_descriptor(
                     ),
                 })
             } else {
-                Err(Qwen3AsrLlmTransformerError::InvalidTensorShape {
+                Err(LlmTransformerError::InvalidTensorShape {
                     tensor_name: descriptor.tensor_name.clone(),
                     shape: render_shape(&tensor.dims),
                     reason: format!(
@@ -594,7 +591,7 @@ fn plan_weight_from_contract_descriptor(
                 })
             }
         }
-        other => Err(Qwen3AsrLlmTransformerError::InvalidTensorShape {
+        other => Err(LlmTransformerError::InvalidTensorShape {
             tensor_name: descriptor.tensor_name.clone(),
             shape: render_shape(&tensor.dims),
             reason: format!(
@@ -607,14 +604,15 @@ fn plan_weight_from_contract_descriptor(
 pub(super) fn required_tensor_metadata<'a>(
     reader: &'a GgufTensorDataReader,
     tensor_name: &str,
-) -> Result<&'a crate::GgufTensorMetadata, Qwen3AsrLlmTransformerError> {
-    reader.tensor_index().get(tensor_name).ok_or_else(|| {
-        Qwen3AsrLlmTransformerError::InvalidTensorShape {
+) -> Result<&'a crate::GgufTensorMetadata, LlmTransformerError> {
+    reader
+        .tensor_index()
+        .get(tensor_name)
+        .ok_or_else(|| LlmTransformerError::InvalidTensorShape {
             tensor_name: tensor_name.to_string(),
             shape: "[]".to_string(),
             reason: "tensor is missing from GGUF tensor index".to_string(),
-        }
-    })
+        })
 }
 
 fn projection_plan_from_metadata(
@@ -623,21 +621,19 @@ fn projection_plan_from_metadata(
     input_width: usize,
     output_width: usize,
     layout: DenseProjectionLayout,
-) -> Result<ProjectionWeightPlan, Qwen3AsrLlmTransformerError> {
-    let dim0 = usize::try_from(tensor.dims[0]).map_err(|_| {
-        Qwen3AsrLlmTransformerError::InvalidTensorShape {
+) -> Result<ProjectionWeightPlan, LlmTransformerError> {
+    let dim0 =
+        usize::try_from(tensor.dims[0]).map_err(|_| LlmTransformerError::InvalidTensorShape {
             tensor_name: tensor_name.clone(),
             shape: render_shape(&tensor.dims),
             reason: "dimension 0 does not fit usize".to_string(),
-        }
-    })?;
-    let dim1 = usize::try_from(tensor.dims[1]).map_err(|_| {
-        Qwen3AsrLlmTransformerError::InvalidTensorShape {
+        })?;
+    let dim1 =
+        usize::try_from(tensor.dims[1]).map_err(|_| LlmTransformerError::InvalidTensorShape {
             tensor_name: tensor_name.clone(),
             shape: render_shape(&tensor.dims),
             reason: "dimension 1 does not fit usize".to_string(),
-        }
-    })?;
+        })?;
     Ok(ProjectionWeightPlan {
         tensor_name,
         input_width,

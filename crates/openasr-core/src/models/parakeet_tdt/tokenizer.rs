@@ -32,14 +32,13 @@ impl ParakeetTokenizer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::fastconformer::parakeet::Parakeet;
 
     fn tokenizer() -> ParakeetTokenizer {
         let tokens = ["▁hello", "▁wor", "ld", "<blank>"]
             .iter()
             .map(|token| token.to_string())
             .collect::<Vec<_>>();
-        ParakeetTokenizer::from_tokens(tokens, Parakeet::Tdt)
+        ParakeetTokenizer::from_tokens(tokens)
     }
 
     #[test]

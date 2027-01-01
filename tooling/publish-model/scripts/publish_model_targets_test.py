@@ -88,7 +88,7 @@ class PublishModelTargetsTest(unittest.TestCase):
         )
         with self.assertRaisesRegex(SystemExit, "only publishes qwen3-asr-0.6b"):
             publish.validate_scope(
-                "parakeet-ctc-0.6b", ["fp16", "q8_0", "q4_k"], ["fp16", "q8_0", "q4_k"]
+                "unpublished-fixture", ["fp16", "q8_0", "q4_k"], ["fp16", "q8_0", "q4_k"]
             )
         # Partial publishes of the catalog-declared quant set are refused.
         with self.assertRaisesRegex(SystemExit, "must be exactly"):

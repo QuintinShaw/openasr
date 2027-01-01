@@ -1,5 +1,4 @@
 //! Red-team coverage for PR #378 align promises.
-#![allow(dead_code)]
 
 use openasr_core::{
     ExecutionTarget, NativeExecutionServices, align_plain_transcript_to_audio,

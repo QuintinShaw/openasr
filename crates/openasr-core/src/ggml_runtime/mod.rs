@@ -5,8 +5,14 @@ pub(crate) mod backend_memory;
 pub(crate) mod backend_memory_admission;
 mod cpu_graph;
 mod decode_conformance;
-mod env_flags;
+mod logging;
+pub use logging::configure_cli_logging;
 mod execution_telemetry;
+// The bytes of ffi.rs are part of the GPU plugin ABI fingerprint. Editing the
+// file, even an unused declaration or a comment, makes every published plugin
+// incompatible, so trim it only in a release that rebuilds them. Host-only
+// bindings belong next to their caller.
+#[allow(dead_code)]
 pub(crate) mod ffi;
 mod gguf_c_parser_sandbox;
 pub mod gguf_header;
@@ -68,6 +74,8 @@ pub(crate) use backend_memory::{
 };
 #[allow(unused_imports)]
 pub(crate) use cpu_graph::GgmlLstmGateOrder;
+#[cfg(test)]
+pub(crate) use cpu_graph::install_test_graph_compute_status_override;
 pub(crate) use cpu_graph::provider_decode_reuse_policy;
 pub use cpu_graph::{
     AutoGpuPolicy, GgmlCpuBinaryOp, GgmlCpuGraphBackend, GgmlCpuGraphConfig, GgmlCpuGraphError,
@@ -83,10 +91,12 @@ pub(crate) use cpu_graph::{
     GgmlLoadedWeightBindingIdentity, GgmlLoadedWeightContext, GgmlMatmulPrecision,
     GgmlNativeGqaCapability, GgmlPersistentGraphSession, GgmlRopeExtParams,
     GgmlSameShapePersistentGraph, GgmlStaticTensor, GgmlStaticTensorArena, LoadedWeightOwnerCache,
-    ResidentDeviceCopyCapability, ResidentHostImportCapability,
     encoder_same_shape_reuse_is_enabled, exact_discrete_gpu_unified_owner_is_proven,
     proven_discrete_gpu_provider,
 };
+pub(crate) use decode_conformance::diagnostic_logits_sha256;
+#[cfg(test)]
+pub(crate) use decode_conformance::diagnostic_top2;
 pub use decode_conformance::{
     DecodeFirstDivergenceClass, DiagnosticDecodeConformanceSuite, DiagnosticDecodeSelection,
     DiagnosticDecoderGraphMode, DiagnosticFamilyCompactPolicy, DiagnosticFourQuadrantReport,
@@ -98,17 +108,6 @@ pub use decode_conformance::{
     run_diagnostic_decode_conformance_suite, run_diagnostic_four_quadrant_exact_route_probe,
     run_diagnostic_layer1_exact_route_probe, run_diagnostic_layer2_exact_route_probe,
 };
-#[allow(unused_imports)]
-pub(crate) use decode_conformance::{
-    DiagnosticFourQuadrantClassificationInput, EncoderKernelStageChecksumPair,
-    EncoderKernelStageClassification, EncoderKernelStageClassificationInput,
-    EncoderKernelStageLayerChecksums, EncoderKernelStageStemChecksums,
-    classify_encoder_kernel_stage, classify_four_quadrant_first_divergence,
-    diagnostic_host_first_max_token, diagnostic_logits_sha256, diagnostic_top2,
-    run_diagnostic_dual_output_conformance, run_diagnostic_four_quadrant_cpu_probe,
-    synthetic_cpu_encoder_decoder_split_record,
-};
-pub(crate) use env_flags::{env_toggle_with_raw, env_var_truthy};
 pub use execution_telemetry::{
     GgmlExecutionNodeSample, GgmlExecutionPlacementSummary, GgmlExecutionTelemetryCollector,
     GgmlExecutionTelemetryGuard,
@@ -132,10 +131,6 @@ pub use gguf_metadata::{
     GgufMetadata, GgufMetadataReadError, GgufMetadataValue, read_gguf_metadata,
     read_gguf_metadata_from_runtime_source,
 };
-pub(crate) use gguf_metadata::{
-    bounded_gguf_parser_payload_wire_multiplier, bounded_gguf_parser_structural_bytes,
-    read_gguf_metadata_from_runtime_source_with_limits,
-};
 pub use gguf_tensor_data::{
     GgufHostTensorPayload, GgufOwnedWeightTensorPayload, GgufTensorDataReadError,
     GgufTensorDataReader, GgufWeightTensorElementType, GgufWeightTensorPayload,
@@ -145,7 +140,6 @@ pub(crate) use gguf_tensor_data::{
 };
 #[cfg(test)]
 pub(crate) use gguf_tensor_index::GgufTensorIndexSnapshot;
-pub(crate) use gguf_tensor_index::read_gguf_tensor_index_from_runtime_source_with_limits;
 pub use gguf_tensor_index::{
     GgufTensorAccessRecord, GgufTensorIndex, GgufTensorIndexReadError, GgufTensorMetadata,
     read_gguf_tensor_index, read_gguf_tensor_index_from_runtime_source,
@@ -171,8 +165,9 @@ pub(crate) use graph_lifecycle::{
 #[cfg(test)]
 pub(crate) use job_cancel::thread_job_cancel_flag_data;
 pub(crate) use job_cancel::{
-    InheritedJobCancelGuard, arm_thread_job_cancel_flag, cancel_flag_requested_from_data,
-    disarm_thread_job_cancel_flag_if_current, thread_job_cancel_flag, thread_job_cancel_requested,
+    CancelBetweenDeviceGraphs, InheritedJobCancelGuard, arm_thread_job_cancel_flag,
+    cancel_flag_requested_from_data, disarm_thread_job_cancel_flag_if_current,
+    thread_job_cancel_flag, thread_job_cancel_requested,
 };
 pub(crate) use kv_element::GgmlKvElementType;
 #[cfg(test)]

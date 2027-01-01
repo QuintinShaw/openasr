@@ -5,6 +5,110 @@ use crate::models::ggml_streaming_session::{
 };
 use crate::{RealtimeAudioFrame, TranscriptUpdate};
 
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum FrameSyncDecodeError {
+    #[error("transcription canceled")]
+    Canceled,
+    #[error("{0}")]
+    Failed(String),
+}
+
+impl From<String> for FrameSyncDecodeError {
+    fn from(reason: String) -> Self {
+        Self::Failed(reason)
+    }
+}
+
+pub(crate) struct TransducerStep {
+    pub token: Option<(u32, f32)>,
+    /// Zero keeps the current frame; a positive value leaves it.
+    pub advance: usize,
+}
+
+impl TransducerStep {
+    pub(crate) fn rnnt(id: u32, probability: f32, blank: u32) -> Self {
+        Self {
+            token: (id != blank).then_some((id, probability)),
+            advance: usize::from(id == blank),
+        }
+    }
+}
+
+pub(crate) trait TransducerStepExecutor {
+    const POLL_EACH_SYMBOL: bool;
+
+    /// Prepare the next non-skipped frame. A backend can first consume a
+    /// prefix of known blanks without running the scalar joiner again.
+    fn prepare_frame(&mut self, _frame: usize, _remaining: usize) -> Result<usize, String> {
+        Ok(0)
+    }
+    fn step(&mut self, frame: usize) -> Result<TransducerStep, String>;
+    fn accept_token(
+        &mut self,
+        frame: usize,
+        id: u32,
+        probability: f32,
+        duration: usize,
+    ) -> Result<(), String>;
+}
+
+/// Encoder-frame cursor for an utterance; predictors and encoder windows are
+/// caller-owned. A complete encoder result is just one window.
+#[derive(Debug, Default)]
+pub(crate) struct FrameSyncDecodeState {
+    pub frame: usize,
+}
+
+impl FrameSyncDecodeState {
+    pub(crate) fn decode<E: TransducerStepExecutor>(
+        &mut self,
+        frames: usize,
+        max_symbols: usize,
+        executor: &mut E,
+        canceled: &dyn Fn() -> bool,
+        mut progress: impl FnMut(usize),
+    ) -> Result<(), FrameSyncDecodeError> {
+        let end = self.frame.checked_add(frames).ok_or_else(|| {
+            FrameSyncDecodeError::Failed("transducer encoder frame count overflow".into())
+        })?;
+        while self.frame < end {
+            if canceled() {
+                return Err(FrameSyncDecodeError::Canceled);
+            }
+            let remaining = end - self.frame;
+            let skipped = executor.prepare_frame(self.frame, remaining)?;
+            if skipped > remaining {
+                return Err("transducer blank prefix exceeds remaining frames"
+                    .to_string()
+                    .into());
+            }
+            self.frame += skipped;
+            if self.frame == end {
+                progress(self.frame);
+                break;
+            }
+            let mut advance = 1;
+            for symbol in 0..max_symbols {
+                if E::POLL_EACH_SYMBOL && symbol != 0 && canceled() {
+                    return Err(FrameSyncDecodeError::Canceled);
+                }
+                let step = executor.step(self.frame)?;
+                if let Some((id, probability)) = step.token {
+                    executor.accept_token(self.frame, id, probability, step.advance)?;
+                }
+                if step.advance != 0 {
+                    advance = step.advance;
+                    break;
+                }
+            }
+            // Also forces progress after max_symbols zero-duration steps.
+            self.frame += advance.min(end - self.frame);
+            progress(self.frame);
+        }
+        Ok(())
+    }
+}
+
 /// Frame-synchronous incremental decoder contract, reusable by any family
 /// whose decode is monotonic over a running audio stream (RNN-T greedy,
 /// streaming-trained CTC).
@@ -251,6 +355,48 @@ mod tests {
 
     use super::*;
     use crate::{RealtimeAudioFormat, RealtimeAudioFrame};
+
+    #[test]
+    fn splitting_encoder_frames_preserves_transducer_emissions() {
+        #[derive(Default)]
+        struct Search(Vec<(usize, u32)>);
+
+        impl TransducerStepExecutor for Search {
+            const POLL_EACH_SYMBOL: bool = true;
+
+            fn step(&mut self, frame: usize) -> Result<TransducerStep, String> {
+                // Emit once on even frames and let blank advance all frames.
+                let id =
+                    u32::from(frame.is_multiple_of(2) && self.0.last().map(|e| e.0) != Some(frame));
+                Ok(TransducerStep::rnnt(id, 1.0, 0))
+            }
+
+            fn accept_token(
+                &mut self,
+                frame: usize,
+                id: u32,
+                _: f32,
+                _: usize,
+            ) -> Result<(), String> {
+                self.0.push((frame, id));
+                Ok(())
+            }
+        }
+
+        let mut state = FrameSyncDecodeState::default();
+        let mut whole = Search::default();
+        state.decode(5, 8, &mut whole, &|| false, |_| {}).unwrap();
+        let mut state = FrameSyncDecodeState::default();
+        let mut chunks = Search::default();
+        for frames in [1, 0, 3, 1] {
+            state
+                .decode(frames, 8, &mut chunks, &|| false, |_| {})
+                .unwrap();
+        }
+        assert_eq!(state.frame, 5);
+        assert_eq!(whole.0, [(0, 1), (2, 1), (4, 1)]);
+        assert_eq!(chunks.0, whole.0);
+    }
 
     #[derive(Default)]
     struct ScriptDecoder {

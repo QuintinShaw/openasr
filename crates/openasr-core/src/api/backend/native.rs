@@ -7,7 +7,7 @@ use std::{
 
 use super::{
     BackendError, BackendFeatureCapability, BackendKind, Transcription, TranscriptionBackend,
-    TranscriptionBackendCapabilities, TranscriptionRequest,
+    TranscriptionBackendCapabilities, TranscriptionInput, TranscriptionRequest,
 };
 use crate::api::native::{
     NativeAsrCapabilities, NativeAsrError, NativeAsrExecutor, NativeAsrHardwareTarget,
@@ -100,8 +100,6 @@ type VerifiedFile = (
 // overlap. In particular, subtitles and explicit segmentation stay serial.
 fn offline_file_request(request: &TranscriptionRequest) -> bool {
     request.source == crate::RequestSource::CliTranscribe
-        && request.serve_batch_max_native_sessions.is_none()
-        && request.adapter_path.is_none()
         && request.phrase_bias.is_none()
         && request.prompt.is_none()
 }
@@ -163,25 +161,30 @@ impl NativeBackendBatch {
     // decoder, pin the exact PCM the worker will use. A missing duration or
     // a long file stays on its own request path. Never re-open a checked WAV.
     fn pin_short_clip(request: &mut TranscriptionRequest) -> Result<(), BackendError> {
-        if request.prepared_samples.is_none()
-            && crate::audio::probe_wav_duration(&request.input_path)
-                .is_some_and(|s| s > 0.0 && s <= Self::MAX_CLIP_SECONDS)
+        let TranscriptionInput::File(path) = &request.input else {
+            return Ok(());
+        };
+        if crate::audio::probe_wav_duration(path)
+            .is_some_and(|s| s > 0.0 && s <= Self::MAX_CLIP_SECONDS)
         {
-            request.prepared_samples = Some(
-                native_transcribe::resolve_prepared_audio_samples(&request.input_path, None)
-                    .map_err(|error| BackendError::NativeUnsupportedInputFormat {
-                        reason: error.to_string(),
-                    })?
-                    .shared_backing(),
-            );
+            let pinned_path = path.clone();
+            let samples = native_transcribe::load_file_audio_samples(path)
+                .map_err(|error| BackendError::NativeUnsupportedInputFormat {
+                    reason: error.to_string(),
+                })?
+                .shared_backing();
+            request.input = TranscriptionInput::FileWithSamples {
+                path: pinned_path,
+                samples,
+            };
         }
         Ok(())
     }
 
     fn is_short_clip(request: &TranscriptionRequest) -> bool {
         request
-            .prepared_samples
-            .as_ref()
+            .input
+            .prepared_samples()
             .is_some_and(|samples| Self::short_sample_count(samples.len()))
     }
 
@@ -1819,7 +1822,6 @@ fn decode_logits_consumers_for_options(
             .as_ref()
             .is_some_and(|bias| !bias.is_empty()),
         options.word_timestamps,
-        crate::adapter_pack::active_adapter_path(options.adapter_path.as_deref()).is_some(),
     )
 }
 
@@ -1876,7 +1878,7 @@ fn native_offline_request_to_transcription_request(
     // behind TranscriptionRequest::new's defaults. The admitted pack and the
     // resolved execution target remain authoritative at this boundary.
     let NativeAsrOfflineRequest {
-        input_path,
+        input,
         options:
             NativeAsrRequestOptions {
                 language,
@@ -1898,32 +1900,27 @@ fn native_offline_request_to_transcription_request(
         rumble,
         timeline_precision,
         needs_subtitle_export,
-        adapter_path,
         longform,
         display_file_name,
         source,
         source_sample_rate_hz,
         source_channels,
         source_container,
-        prepared_samples,
         voice_id_segmenter,
         voice_id_embedder,
         execution_context,
-        serve_batch_max_native_sessions,
         execution_target: _,
     } = request;
     TranscriptionRequest {
-        input_path,
+        input,
         model_id: model_pack.id.clone(),
         model_pack_path: Some(model_pack.root.clone()),
-        adapter_path,
         language,
         task,
         prompt,
         phrase_bias,
         inference_threads,
         execution_target: Some(execution_target),
-        serve_batch_max_native_sessions,
         word_timestamps,
         word_timestamps_refine,
         timeline_precision,
@@ -1943,7 +1940,6 @@ fn native_offline_request_to_transcription_request(
         source_sample_rate_hz,
         source_channels,
         source_container,
-        prepared_samples,
         execution_context,
     }
 }
@@ -2126,7 +2122,7 @@ pub(crate) const NATIVE_DIARIZATION_UNAVAILABLE_REASON: &str = "Voice ID needs t
 
 /// The same recording can request both labelled speakers and subtitles.
 /// Resolve their shared requirements once, without starting an executor.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct RecordingRequirements {
     pub diarize: bool,
     pub alignment: bool,
@@ -2135,7 +2131,7 @@ pub struct RecordingRequirements {
 }
 
 pub(super) fn recording_embedder_installed(
-    preference: crate::config::VoiceIdEmbedderPreference,
+    preference: &crate::config::VoiceIdEmbedderPreference,
 ) -> Result<bool, BackendError> {
     crate::diarize::embed::selected_embedder_pack(preference)
         .map(|pack| pack.is_some())
@@ -2227,7 +2223,7 @@ impl RecordingRequirements {
             });
         }
         let has_embedder = self.diarize
-            && ((nemotron && anonymous) || recording_embedder_installed(self.embedder)?);
+            && ((nemotron && anonymous) || recording_embedder_installed(&self.embedder)?);
         let segmenter = if !nemotron && roles.contains(&SpeakerSegmenter) {
             crate::diarize::segment::selected_segmenter_pack(self.segmenter)
         } else {
@@ -2779,7 +2775,6 @@ mod tests {
                         crate::PhraseBiasConfig::from_phrases([("OpenASR", 2.0)]).unwrap(),
                     ))
                     .with_inference_threads(Some(3))
-                    .with_serve_batch_max_native_sessions(Some(2))
                     .with_word_timestamps(true)
                     .with_word_timestamps_refine(true)
                     .with_longform(Some(crate::LongFormOptions::default()))
@@ -2793,8 +2788,8 @@ mod tests {
                     .with_prepared_samples(Some(Arc::new(vec![0.1, 0.2, 0.3])));
                 original.voice_id_segmenter =
                     crate::config::VoiceIdSegmenterPreference::Segmentation3_0;
-                original.voice_id_embedder = crate::config::VoiceIdEmbedderPreference::WeSpeaker;
-                original.adapter_path = Some(PathBuf::from("/tmp/domain.oadp"));
+                original.voice_id_embedder =
+                    crate::config::VoiceIdEmbedderPreference::Unknown("future-embedder".to_owned());
                 let rebuilt = native_offline_request_to_transcription_request(
                     &pack,
                     ExecutionTarget::Cpu,
@@ -2803,36 +2798,6 @@ mod tests {
                 assert_eq!(rebuilt, original);
             }
         }
-    }
-
-    #[test]
-    fn offline_round_trip_preserves_serve_batch_max_native_sessions() {
-        // The server sets `serve_batch_max_native_sessions` from its per-model
-        // admission width, then hands the request to `NativeBackendExecutor`,
-        // which rebuilds it through
-        // `native_offline_request_to_transcription_request`. If that rebuild
-        // drops the field, `native_transcribe` reads a serial width of 1 and
-        // serve-batch never engages on the server transcription path -- a gap
-        // the real-pack parity lane misses because it drives the batch kernel
-        // directly via a test hook, bypassing this offline round-trip.
-        let pack =
-            NativeAsrModelPackRef::new("moonshine-tiny", "moonshine", PathBuf::from("/tmp/pack"));
-        let rebuilt = native_offline_request_to_transcription_request(
-            &pack,
-            ExecutionTarget::Auto,
-            NativeAsrOfflineRequest::new(PathBuf::from("/tmp/audio.wav"))
-                .with_serve_batch_max_native_sessions(Some(4)),
-        );
-        assert_eq!(rebuilt.serve_batch_max_native_sessions, Some(4));
-
-        // No admission width still round-trips to `None`, leaving the
-        // consumer's serial fallback (width 1) unchanged.
-        let rebuilt_default = native_offline_request_to_transcription_request(
-            &pack,
-            ExecutionTarget::Auto,
-            NativeAsrOfflineRequest::new(PathBuf::from("/tmp/audio.wav")),
-        );
-        assert_eq!(rebuilt_default.serve_batch_max_native_sessions, None);
     }
 
     #[test]
@@ -2861,12 +2826,13 @@ mod tests {
         let rebuilt = native_offline_request_to_transcription_request(
             &pack,
             ExecutionTarget::Auto,
-            NativeAsrOfflineRequest::new(PathBuf::from("/tmp/audio.wav"))
-                .with_voice_id_embedder(crate::config::VoiceIdEmbedderPreference::WeSpeaker),
+            NativeAsrOfflineRequest::new(PathBuf::from("/tmp/audio.wav")).with_voice_id_embedder(
+                crate::config::VoiceIdEmbedderPreference::Unknown("future-embedder".to_owned()),
+            ),
         );
         assert_eq!(
             rebuilt.voice_id_embedder,
-            crate::config::VoiceIdEmbedderPreference::WeSpeaker
+            crate::config::VoiceIdEmbedderPreference::Unknown("future-embedder".to_owned())
         );
 
         let rebuilt_default = native_offline_request_to_transcription_request(
@@ -3101,7 +3067,7 @@ mod tests {
         adapter_id: &'static str,
     }
 
-    fn streaming_runtime_fixture_cases() -> [StreamingRuntimeFixtureCase; 6] {
+    fn streaming_runtime_fixture_cases() -> [StreamingRuntimeFixtureCase; 4] {
         [
             StreamingRuntimeFixtureCase {
                 slug: "cohere",
@@ -3110,14 +3076,6 @@ mod tests {
             StreamingRuntimeFixtureCase {
                 slug: "moonshine",
                 adapter_id: crate::MOONSHINE_GGML_ADAPTER_ID,
-            },
-            StreamingRuntimeFixtureCase {
-                slug: "parakeet-ctc",
-                adapter_id: crate::PARAKEET_CTC_GGML_ADAPTER_ID,
-            },
-            StreamingRuntimeFixtureCase {
-                slug: "wav2vec2-ctc",
-                adapter_id: crate::WAV2VEC2_CTC_GGML_ADAPTER_ID,
             },
             StreamingRuntimeFixtureCase {
                 slug: "qwen",
@@ -3488,7 +3446,7 @@ mod tests {
 
     #[test]
     fn native_runtime_phrase_bias_capability_matrix_is_per_family() {
-        let cases: [(&str, &str, bool); 7] = [
+        let cases: [(&str, &str, bool); 5] = [
             ("whisper", crate::WHISPER_GGML_ARCHITECTURE_ID, true),
             (
                 "cohere",
@@ -3497,16 +3455,6 @@ mod tests {
             ),
             ("qwen", crate::QWEN3_ASR_GGML_ARCHITECTURE_ID, true),
             ("moonshine", crate::MOONSHINE_GGML_ARCHITECTURE_ID, true),
-            (
-                "parakeet-ctc",
-                crate::PARAKEET_CTC_GGML_ARCHITECTURE_ID,
-                true,
-            ),
-            (
-                "wav2vec2-ctc",
-                crate::WAV2VEC2_CTC_GGML_ARCHITECTURE_ID,
-                true,
-            ),
             (
                 "xasr-zipformer",
                 crate::XASR_ZIPFORMER_GGML_ARCHITECTURE_ID,
@@ -4036,9 +3984,6 @@ mod tests {
             assert!(offline_file_request(&item));
             assert!(!plain_file_request(&item));
         }
-        let mut serving = file_request("b");
-        serving.serve_batch_max_native_sessions = Some(1);
-        assert!(!offline_file_request(&serving));
         for source in [
             crate::RequestSource::ServerTranscribe,
             crate::RequestSource::CliLive,
@@ -4108,24 +4053,24 @@ mod tests {
         assert!(!NativeBackendBatch::is_short_clip(&clip));
         let limit = (NativeBackendBatch::MAX_CLIP_SECONDS * 16_000.0) as usize;
         for (samples, eligible) in [(0, false), (1, true), (limit, true), (limit + 1, false)] {
-            clip.prepared_samples = Some(Arc::new(vec![0.0; samples]));
+            clip.input = TranscriptionInput::FileWithSamples {
+                path: path.clone(),
+                samples: Arc::new(vec![0.0; samples]),
+            };
             assert_eq!(NativeBackendBatch::is_short_clip(&clip), eligible);
         }
         write_mono_pcm16_wav(&path, 16_000, limit as u32 + 1);
-        clip.prepared_samples = None;
+        clip.input = TranscriptionInput::file(&path);
         NativeBackendBatch::pin_short_clip(&mut clip).unwrap();
         assert!(!NativeBackendBatch::is_short_clip(&clip));
         write_mono_pcm16_wav(&path, 16_000, 3_200);
-        clip.prepared_samples = None;
+        clip.input = TranscriptionInput::file(&path);
         NativeBackendBatch::pin_short_clip(&mut clip).unwrap();
-        let pinned = clip.prepared_samples.clone().unwrap();
+        let pinned = clip.input.prepared_samples().unwrap().clone();
         assert!(NativeBackendBatch::is_short_clip(&clip));
         std::fs::write(&path, b"replaced after validation").unwrap();
         NativeBackendBatch::pin_short_clip(&mut clip).unwrap();
-        assert!(Arc::ptr_eq(
-            &pinned,
-            clip.prepared_samples.as_ref().unwrap()
-        ));
+        assert!(Arc::ptr_eq(&pinned, clip.input.prepared_samples().unwrap()));
     }
 
     #[test]
@@ -4954,7 +4899,12 @@ mod tests {
             request,
         );
 
-        assert!(converted.input_path.ends_with("input.wav"));
+        assert!(
+            converted
+                .input
+                .file_path()
+                .is_some_and(|path| path.ends_with("input.wav"))
+        );
         assert_eq!(
             converted.voice_id_segmenter,
             crate::config::VoiceIdSegmenterPreference::Segmentation3_0

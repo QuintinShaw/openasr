@@ -118,13 +118,16 @@ fn attribute_segment(
                 let mut piece_segment = piece.segment;
                 apply_speaker(&mut piece_segment, piece.speaker, identities);
                 if diarize_debug_enabled() {
-                    eprintln!(
-                        "openasr_diarize_debug stage=attribution piece start={:.2} end={:.2} speaker={} words={} text={:?}",
-                        piece_segment.start,
-                        piece_segment.end,
-                        piece.speaker.label(),
-                        piece_segment.words.len(),
-                        piece_segment.text
+                    crate::stage_timing::log_event(
+                        "openasr_diarize_debug",
+                        format_args!(
+                            "stage=attribution piece start={:.2} end={:.2} speaker={} words={} text={:?}",
+                            piece_segment.start,
+                            piece_segment.end,
+                            piece.speaker.label(),
+                            piece_segment.words.len(),
+                            piece_segment.text
+                        ),
                     );
                 }
                 output.push(piece_segment);
@@ -528,14 +531,17 @@ fn log_attribution(
         .map(|(speaker, seconds)| format!("{}:{seconds:.2}s", speaker.label()))
         .collect::<Vec<_>>()
         .join(",");
-    eprintln!(
-        "openasr_diarize_debug stage=attribution segment start={:.2} end={:.2} words={} overlaps=[{}] decision={} pieces={}",
-        segment.start,
-        segment.end,
-        segment.words.len(),
-        overlaps,
-        decision,
-        pieces
+    crate::stage_timing::log_event(
+        "openasr_diarize_debug",
+        format_args!(
+            "stage=attribution segment start={:.2} end={:.2} words={} overlaps=[{}] decision={} pieces={}",
+            segment.start,
+            segment.end,
+            segment.words.len(),
+            overlaps,
+            decision,
+            pieces
+        ),
     );
 }
 

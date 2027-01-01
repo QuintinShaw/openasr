@@ -5,8 +5,6 @@
 //! route. Native domain identifiers and caller-supplied stable backend-device
 //! identities are the only inputs used to establish physical accounting keys.
 
-#![allow(dead_code)]
-
 use std::{
     cell::RefCell,
     collections::{BTreeMap, HashSet},
@@ -106,10 +104,6 @@ impl NativeQuotedBackendGroup {
 
     pub(crate) fn group_id(&self) -> &str {
         &self.group_id
-    }
-
-    pub(crate) fn quote_value(&self) -> &BackendMemoryQuote {
-        &self.quote
     }
 
     /// Allocates backend-private resources against the original quote token.
@@ -236,16 +230,8 @@ impl NativeMemoryAdmissionPlan {
         })
     }
 
-    pub(crate) fn claims(&self) -> &[MemoryClaim] {
-        &self.claims
-    }
-
     pub(crate) fn reservation_requests(&self) -> &[DomainReservationRequest] {
         &self.requests
-    }
-
-    pub(crate) fn evidence(&self) -> &[NativeMemoryQuoteEvidence] {
-        &self.evidence
     }
 
     pub(crate) fn quote_confidence_for_domain(&self, domain: &MemoryDomainKey) -> QuoteConfidence {
@@ -548,14 +534,6 @@ where
 }
 
 impl NativeMemoryAllocationTransaction {
-    pub(crate) fn groups(&self) -> &[NativeQuotedBackendGroup] {
-        &self.groups
-    }
-
-    pub(crate) fn claims(&self) -> &[MemoryClaim] {
-        &self.claims
-    }
-
     pub(crate) fn reservation_requests(&self) -> &[DomainReservationRequest] {
         &self.requests
     }
@@ -685,18 +663,6 @@ impl NativeMemoryAllocationTransaction {
         &self.reservation
     }
 
-    pub(crate) fn reservation_mut(&mut self) -> &mut DeviceMemoryReservationBatch {
-        &mut self.reservation
-    }
-
-    /// Detaches the broker batch so a candidate-activation reservation can
-    /// hold known-domain peak/retained without immediately allocating native
-    /// owners. Quote tokens are dropped; later declared components still JIT
-    /// against this pending batch's cohort.
-    pub(crate) fn into_reservation(self) -> DeviceMemoryReservationBatch {
-        self.reservation
-    }
-
     pub(crate) fn requires_reconciliation(&self) -> bool {
         self.reservation.requires_reconciliation()
     }
@@ -772,14 +738,6 @@ impl NativeMemoryAllocationTransaction {
         Ok(())
     }
 
-    /// Fetches live post-allocation stats from every original backend group
-    /// and produces one reconciliation row per merged broker domain.
-    pub(crate) fn build_post_allocation_reconciliations(
-        &self,
-    ) -> Result<Vec<DomainMemoryReconciliation>, NativeMemoryAdmissionError> {
-        build_live_reconciliations(&self.groups, &self.reconciliation_baseline, &self.requests)
-    }
-
     /// Executes an engine-owned allocation transaction in the only valid
     /// order:
     ///
@@ -839,7 +797,7 @@ impl NativeMemoryAllocationTransaction {
                     self.reservation.quarantine();
                 }
                 return Err(NativeMemoryAllocationError::NativeCommit {
-                    source: failure.source,
+                    source: failure.into_source(),
                     outcome,
                 });
             }
@@ -940,7 +898,7 @@ impl NativeMemoryAllocationTransaction {
                 self.reservation.quarantine();
             }
             return Err(NativeMemoryAllocationError::NativeCommit {
-                source: failure.source,
+                source: failure.into_source(),
                 outcome,
             });
         }
@@ -1053,19 +1011,6 @@ impl NativeMemoryAllocationTransaction {
         Ok(NativeOwnerAttachedMemoryLease {
             reservation: Some(self.reservation),
         })
-    }
-
-    /// Commits backend-owned GRAPH_PRIVATE allocations. Once any group's
-    /// reserve succeeds, later failure cannot prove that shared/cached backend
-    /// high-water memory was released. Such failure quarantines the broker
-    /// reservation; this layer never calls broad `trim` on a shared backend.
-    pub(crate) fn commit_backend_private(
-        self,
-        identity: BackendTerminalIdentity,
-    ) -> Result<NativeBackendPrivateMemoryLease, NativeBackendPrivateMemoryError> {
-        let lease = self.reserve_backend_private_deferred(identity)?;
-        lease.finalize_pending()?;
-        Ok(lease)
     }
 
     /// Validates/reserves GRAPH_PRIVATE requests while intentionally retaining
@@ -2198,39 +2143,6 @@ struct ReconciliationBaseline {
     carried_private_bytes: BTreeMap<MemoryDomainKey, u64>,
 }
 
-struct PostStatsView<'a> {
-    group_id: &'a str,
-    backend_device_identity: &'a PhysicalDeviceKey,
-    provider: crate::device::execution_route::ExecutionProvider,
-    stats: &'a [ffi::GgmlBackendMemoryStatsV1],
-}
-
-fn build_reconciliations(
-    baseline: &ReconciliationBaseline,
-    requests: &[DomainReservationRequest],
-    post: &[PostStatsView<'_>],
-) -> Result<Vec<DomainMemoryReconciliation>, NativeMemoryAdmissionError> {
-    let mut post_ids = HashSet::with_capacity(post.len());
-    let mut observations = BTreeMap::new();
-    for group in post {
-        if !post_ids.insert(group.group_id) {
-            return Err(NativeMemoryAdmissionError::DuplicateGroupId {
-                group_id: group.group_id.to_owned(),
-            });
-        }
-        let mapped = map_group_stats(
-            group.group_id,
-            group.backend_device_identity,
-            group.provider,
-            group.stats,
-            None,
-        )?;
-        merge_group_observations(&mut observations, mapped)?;
-    }
-
-    build_reconciliations_from_observations(baseline, requests, &observations)
-}
-
 fn build_reconciliations_from_observations(
     baseline: &ReconciliationBaseline,
     requests: &[DomainReservationRequest],
@@ -2387,14 +2299,6 @@ pub(crate) enum NativeMemoryAdmissionError {
     AmbiguousProvisionalEstimateDomain {
         group_id: String,
         candidate_domains: usize,
-    },
-    #[error(
-        "native memory backend group '{group_id}' has unpriced residual uncertainty: flags=0x{residual_flags:08x}, requests={residual_request_count}"
-    )]
-    UnpricedResidualUncertainty {
-        group_id: String,
-        residual_flags: u32,
-        residual_request_count: u32,
     },
     #[error("native memory domain kind {kind} is unsupported")]
     UnsupportedDomainKind { kind: u32 },
@@ -3455,14 +3359,20 @@ mod tests {
         )])
         .unwrap();
         let after_stats = [stats(native_domain, 5 * GIB / 2, 11 * GIB / 2, 8 * GIB)];
-        let post = [PostStatsView {
-            group_id: "cuda",
-            backend_device_identity: &identity,
-            provider: crate::device::execution_route::ExecutionProvider::Cuda,
-            stats: &after_stats,
-        }];
-        let reconciled =
-            build_reconciliations(&built.reconciliation_baseline, &built.requests, &post).unwrap();
+        let observations = map_group_stats(
+            "cuda",
+            &identity,
+            crate::device::execution_route::ExecutionProvider::Cuda,
+            &after_stats,
+            None,
+        )
+        .unwrap();
+        let reconciled = build_reconciliations_from_observations(
+            &built.reconciliation_baseline,
+            &built.requests,
+            &observations,
+        )
+        .unwrap();
         assert_eq!(reconciled.len(), 1);
         assert_eq!(reconciled[0].actual_retained_bytes, GIB / 2);
         assert_eq!(reconciled[0].actual_peak_bytes, GIB / 2);

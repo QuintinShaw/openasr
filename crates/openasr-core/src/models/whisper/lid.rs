@@ -15,7 +15,7 @@ use crate::models::language::{WHISPER_LANGUAGE_CODES, language_control_token};
 
 use super::ggml_decoder_graph::{
     WhisperDecoderExecutionTensorCache, WhisperDecoderGraphExecutionConfig,
-    WhisperDecoderGraphExecutionInput, WhisperDecoderGraphPlan, WhisperDecoderHiddenStateLayout,
+    WhisperDecoderGraphExecutionInput, WhisperDecoderGraphPlan,
     WhisperDecoderPersistentWeightCache, WhisperDecoderSelfKvCacheState,
     WhisperDecoderTensorSource, run_whisper_decoder_greedy_step_with_cache_and_runner_ggml_v0,
 };
@@ -49,7 +49,6 @@ pub(super) fn detect_whisper_language_sot_step(
     tensor_source: &dyn WhisperDecoderTensorSource,
     config: WhisperDecoderGraphExecutionConfig,
     tokenizer: &WhisperTokenizer,
-    encoder_hidden_f32: &[f32],
     vocab_size: usize,
 ) -> Option<String> {
     let sot = tokenizer.start_of_transcript_token_id()?;
@@ -59,8 +58,6 @@ pub(super) fn detect_whisper_language_sot_step(
     }
     let input = WhisperDecoderGraphExecutionInput {
         decoder_prefix_tokens: vec![sot],
-        encoder_hidden_state: encoder_hidden_f32.to_vec(),
-        encoder_layout: WhisperDecoderHiddenStateLayout::SequenceHidden,
     };
     let self_kv = WhisperDecoderSelfKvCacheState::new();
     let mut tensor_cache = WhisperDecoderExecutionTensorCache::default();

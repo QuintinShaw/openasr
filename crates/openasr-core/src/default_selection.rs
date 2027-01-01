@@ -1,20 +1,6 @@
-//! Single authority for resolving and persisting the "default model" state,
-//! which spans two files under the OpenASR home: `config.json`'s
-//! `default_model` field (the user's explicit choice) and `default.json` (a
-//! pointer recording the last pack a default write installed). Before this
-//! module existed, the server, the CLI, and the config layer each carried
-//! their own reading of these two files, and only the server's read the
-//! `default.json` pointer as a fallback. This module now owns the contract for every caller (server routes,
-//! CLI serve/transcribe pack lookup, and eventually the desktop shell).
-//!
-//! Fail-closed by design: `resolve` never invents a default when nothing is
-//! configured, and never substitutes a different installed pack when the
-//! configured one is missing. Silently picking "some" installed model would
-//! defeat the point of a "default" (the user chose *this* model) and could
-//! route audio through an unexpected model/quant.
+//! The checksummed V2 record is the sole authority for the default model.
 
 use std::{
-    cell::Cell,
     fs::{self, File, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
@@ -29,11 +15,8 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 use crate::{
-    CatalogError, CatalogPullRequest, ConfigError, InstalledPack, LaunchPackRequest, ModelCatalog,
-    PullError, QuantPreference, canonical_quant_tag, default_pack_pointer_path,
-    host_quant_recommendation_profile, list_installed_packs, load_config_document,
-    load_embedded_signed_catalog, load_model_catalog, parse_model_ref,
-    persist_default_pack_pointer, read_default_pack_pointer, resolve_catalog_pull_with_profile,
+    CatalogError, ConfigError, InstalledPack, LaunchPackRequest, ModelCatalog, PullError,
+    QuantPreference, host_quant_recommendation_profile, list_installed_packs, load_model_catalog,
     resolve_launch_pack,
 };
 
@@ -52,21 +35,25 @@ fn selection_write_lock() -> MutexGuard<'static, ()> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+#[cfg(any(test, feature = "testing"))]
+use std::cell::Cell;
+
+#[cfg(any(test, feature = "testing"))]
 thread_local! {
     static PERSIST_COMMIT_FAILPOINT: Cell<bool> = const { Cell::new(false) };
 }
 
-/// Test-only failpoint for activation persist. Production never enables this.
-#[doc(hidden)]
+#[cfg(any(test, feature = "testing"))]
 pub fn set_persist_commit_failpoint_for_test(enabled: bool) {
     PERSIST_COMMIT_FAILPOINT.with(|flag| flag.set(enabled));
 }
 
+#[cfg(any(test, feature = "testing"))]
 fn persist_commit_failpoint_enabled() -> bool {
     PERSIST_COMMIT_FAILPOINT.with(Cell::get)
 }
 
-#[doc(hidden)]
+#[cfg(any(test, feature = "testing"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DefaultSelectionWriteFault {
     BeforeStagingWrite,
@@ -81,13 +68,6 @@ static RECOVERY_FAIL_AFTER_EVIDENCE: AtomicBool = AtomicBool::new(false);
 #[cfg(test)]
 pub(crate) fn set_recovery_fail_after_evidence(enabled: bool) {
     RECOVERY_FAIL_AFTER_EVIDENCE.store(enabled, Ordering::SeqCst);
-}
-
-fn recovery_fail_after_evidence() -> bool {
-    #[cfg(test)]
-    return RECOVERY_FAIL_AFTER_EVIDENCE.load(Ordering::SeqCst);
-    #[cfg(not(test))]
-    false
 }
 
 struct SelectionFileLock {
@@ -190,9 +170,8 @@ pub struct ExpectedPackIdentityV2 {
 
 /// Versioned, self-checksummed durable model selection.
 ///
-/// This record is the sole V2 authority. `config.json` and `default.json` are
-/// written only as compatibility projections for older clients. All strings
-/// describe logical identity; no local filesystem path is part of the record.
+/// `default-selection.json` is the sole authority. All strings describe
+/// logical identity; no local filesystem path is part of the record.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ActiveModelSelectionV2 {
@@ -413,9 +392,9 @@ impl ActiveModelSelectionV2 {
 
     fn validate(&self, path: &Path) -> Result<(), DefaultSelectionError> {
         if self.schema_version != ACTIVE_MODEL_SELECTION_V2_SCHEMA_VERSION {
-            return Err(DefaultSelectionError::Corrupt {
+            return Err(DefaultSelectionError::UnsupportedVersion {
                 path: path.to_path_buf(),
-                reason: format!("unsupported schema_version {}", self.schema_version),
+                found: self.schema_version,
             });
         }
         if !is_logical_intent(&self.execution_intent) {
@@ -532,6 +511,8 @@ pub enum DefaultSelectionError {
     Catalog(#[from] CatalogError),
     #[error("corrupt active model selection at {path}: {reason}")]
     Corrupt { path: PathBuf, reason: String },
+    #[error("Unsupported default selection schema {found} at '{path}'")]
+    UnsupportedVersion { path: PathBuf, found: u32 },
     #[error("default selection was not committed: {reason}")]
     NotCommitted { reason: String },
 }
@@ -540,7 +521,6 @@ pub enum DefaultSelectionError {
 pub enum DefaultSelectionCommitOutcome {
     NotCommitted { reason: String },
     V2Committed,
-    V2CommittedProjectionFailed { reason: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -549,23 +529,18 @@ pub enum DefaultSelectionRecoveryOutcome {
         record: ActiveModelSelectionV2,
         evidence_path: PathBuf,
     },
-    ProjectionFailed {
-        record: ActiveModelSelectionV2,
-        evidence_path: PathBuf,
-        reason: String,
-    },
 }
 
 impl DefaultSelectionRecoveryOutcome {
     pub fn record(&self) -> &ActiveModelSelectionV2 {
         match self {
-            Self::Committed { record, .. } | Self::ProjectionFailed { record, .. } => record,
+            Self::Committed { record, .. } => record,
         }
     }
 
     pub fn into_record(self) -> ActiveModelSelectionV2 {
         match self {
-            Self::Committed { record, .. } | Self::ProjectionFailed { record, .. } => record,
+            Self::Committed { record, .. } => record,
         }
     }
 }
@@ -582,13 +557,12 @@ impl DefaultSelectionRecoveryOutcome {
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DefaultModelResolution {
-    /// `config.default_model` (or the `default.json` pointer as a fallback)
-    /// names a model that has a matching pack installed.
+    /// V2 names a model with a matching installed pack.
     Installed(InstalledPack),
     /// A default is configured, but no installed pack matches it (removed,
     /// never installed, or the wrong quant with no fallback available).
     NotInstalled(String),
-    /// Neither `config.default_model` nor the `default.json` pointer is set.
+    /// No V2 selection, or an explicit V2 Unset record.
     Unset,
 }
 
@@ -608,20 +582,9 @@ impl DefaultModelResolution {
     }
 }
 
-/// Returns the currently configured model identity using the V2 record when it
-/// exists. An explicit V2 `Unset` therefore returns `None` and never falls
-/// through to stale compatibility projections. Only a missing V2 file falls
-/// back to the legacy config/pointer precedence.
+/// Returns the model selected by the durable V2 record.
 pub fn current_default_model(home: &Path) -> Result<Option<String>, DefaultSelectionError> {
-    if let Some(record) = read_v2(home)? {
-        return Ok(record.model_id);
-    }
-
-    let document = load_config_document(home)?;
-    if let Some(model_id) = document.config.default_model {
-        return Ok(Some(model_id));
-    }
-    Ok(read_default_pack_pointer(home)?.map(|pointer| pointer.model_id))
+    Ok(read_v2(home)?.and_then(|record| record.model_id))
 }
 
 /// Resolves the persisted default model against installed packs, loading the
@@ -630,14 +593,6 @@ pub fn current_default_model(home: &Path) -> Result<Option<String>, DefaultSelec
 /// `resolve_with_catalog` for the shared logic and why callers that already
 /// hold a loaded catalog, like the CLI, should call that instead).
 ///
-/// Priority (ported verbatim from the original server-only resolver):
-/// `config.default_model` wins when set; the `default.json` pointer's model
-/// id is a fallback only when `config.default_model` is unset. When
-/// `preferences.quant_preference` is `Pinned` and a pointer exists, the
-/// pointer's quant is tried first (falling back to the best installed quant
-/// if that exact quant was removed) -- this keeps `openasr pull <id>:<quant>`
-/// sticky across quant changes without re-filtering the candidate list to a
-/// single quant (which would break the Pinned-missing fallback ladder).
 pub fn resolve(
     home: &Path,
     catalog_url: Option<&str>,
@@ -658,42 +613,10 @@ pub fn resolve_with_catalog(
     home: &Path,
     catalog: Option<&ModelCatalog>,
 ) -> Result<DefaultModelResolution, DefaultSelectionError> {
-    if let Some(record) = read_v2(home)? {
-        return resolve_v2(&record, home, catalog);
+    match read_v2(home)? {
+        Some(record) => resolve_v2(&record, home, catalog),
+        None => Ok(DefaultModelResolution::Unset),
     }
-
-    let packs = list_installed_packs(home)?;
-    let document = load_config_document(home)?;
-    let pointer = read_default_pack_pointer(home)?;
-
-    if matches!(
-        document.preferences.quant_preference,
-        QuantPreference::Pinned { .. }
-    ) && let Some(pointer) = pointer.as_ref()
-    {
-        let pointer_preference = QuantPreference::pinned(&pointer.quant);
-        let reference = document
-            .config
-            .default_model
-            .as_deref()
-            .unwrap_or(pointer.model_id.as_str());
-        return Ok(select(&packs, reference, &pointer_preference, catalog));
-    }
-
-    let Some(default_model) = document
-        .config
-        .default_model
-        .as_deref()
-        .or_else(|| pointer.as_ref().map(|pointer| pointer.model_id.as_str()))
-    else {
-        return Ok(DefaultModelResolution::Unset);
-    };
-    Ok(select(
-        &packs,
-        default_model,
-        &document.preferences.quant_preference,
-        catalog,
-    ))
 }
 
 pub fn read_active_model_selection_v2(
@@ -709,12 +632,22 @@ fn read_v2(home: &Path) -> Result<Option<ActiveModelSelectionV2>, DefaultSelecti
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(source) => return Err(DefaultSelectionError::Pull(PullError::Io { path, source })),
     };
-    let record = serde_json::from_str::<ActiveModelSelectionV2>(&contents).map_err(|source| {
-        DefaultSelectionError::Corrupt {
-            path: path.clone(),
-            reason: format!("invalid JSON: {source}"),
-        }
-    })?;
+    let corrupt = |source: serde_json::Error| DefaultSelectionError::Corrupt {
+        path: path.clone(),
+        reason: format!("invalid JSON: {source}"),
+    };
+    #[derive(Deserialize)]
+    struct Version {
+        schema_version: u32,
+    }
+    let version = serde_json::from_str::<Version>(&contents).map_err(corrupt)?;
+    if version.schema_version != ACTIVE_MODEL_SELECTION_V2_SCHEMA_VERSION {
+        return Err(DefaultSelectionError::UnsupportedVersion {
+            path,
+            found: version.schema_version,
+        });
+    }
+    let record = serde_json::from_str::<ActiveModelSelectionV2>(&contents).map_err(corrupt)?;
     record.validate(&path)?;
     Ok(Some(record))
 }
@@ -760,48 +693,13 @@ fn resolve_v2(
     })
 }
 
-fn select(
-    packs: &[InstalledPack],
-    reference: &str,
-    preference: &QuantPreference,
-    catalog: Option<&ModelCatalog>,
-) -> DefaultModelResolution {
-    let request = LaunchPackRequest {
-        model_ref: reference,
-        preference,
-        catalog,
-        host_profile: host_quant_recommendation_profile(),
-    };
-    match resolve_launch_pack(packs, &request) {
-        Ok(selection) => DefaultModelResolution::Installed(selection.pack),
-        Err(_) => DefaultModelResolution::NotInstalled(reference.to_string()),
-    }
-}
-
-/// Persists `pack` as the default model: writes `config.json`'s
-/// `default_model` (bare model id) and the `default.json` pointer, in that
-/// order. Callers must go through this single function rather than calling
-/// the two underlying writes separately, so the two files never drift.
-/// Source-compatible legacy writer. It never rolls back a committed V2 record:
-/// projection failure returns success with an explicit warning and can be
-/// repaired through [`repair_compat_projection`].
+/// Persist a selection to the sole authoritative V2 file.
 pub fn persist(
     home: &Path,
     pack: &InstalledPack,
     quant_preference: QuantPreference,
 ) -> Result<(), DefaultSelectionError> {
-    match persist_detailed(home, pack, quant_preference)? {
-        DefaultSelectionCommitOutcome::NotCommitted { reason } => {
-            Err(DefaultSelectionError::NotCommitted { reason })
-        }
-        DefaultSelectionCommitOutcome::V2Committed => Ok(()),
-        DefaultSelectionCommitOutcome::V2CommittedProjectionFailed { reason } => {
-            eprintln!(
-                "openasr-core: default V2 committed; legacy projection repair is pending: {reason}"
-            );
-            Ok(())
-        }
-    }
+    report_commit(persist_detailed(home, pack, quant_preference)?)
 }
 
 pub fn persist_detailed(
@@ -815,12 +713,13 @@ pub fn persist_detailed(
         quant_preference,
         None,
         "auto",
+        #[cfg(any(test, feature = "testing"))]
         None,
         None,
     )
 }
 
-/// Activation-only writer. The ordinary legacy projection API above keeps its
+/// Activation-only writer. The ordinary writer above keeps its
 /// historical `auto`/unknown-architecture metadata; the attested server path
 /// supplies the immutable architecture and user execution intent resolved by
 /// the activation plan.
@@ -831,32 +730,14 @@ pub fn persist_activation_detailed(
     architecture_id: &str,
     execution_intent: &crate::device::execution_policy::ExecutionIntent,
 ) -> Result<DefaultSelectionCommitOutcome, DefaultSelectionError> {
-    persist_activation_detailed_with_fault(
-        home,
-        pack,
-        quant_preference,
-        architecture_id,
-        execution_intent,
-        None,
-    )
-}
-
-#[doc(hidden)]
-pub fn persist_activation_detailed_with_fault(
-    home: &Path,
-    pack: &InstalledPack,
-    quant_preference: QuantPreference,
-    architecture_id: &str,
-    execution_intent: &crate::device::execution_policy::ExecutionIntent,
-    fault: Option<DefaultSelectionWriteFault>,
-) -> Result<DefaultSelectionCommitOutcome, DefaultSelectionError> {
     persist_activation_detailed_if_generation(
         home,
         pack,
         quant_preference,
         architecture_id,
         execution_intent,
-        fault,
+        #[cfg(any(test, feature = "testing"))]
+        None,
         None,
     )
 }
@@ -870,7 +751,7 @@ pub(crate) fn persist_activation_detailed_if_generation(
     quant_preference: QuantPreference,
     architecture_id: &str,
     execution_intent: &crate::device::execution_policy::ExecutionIntent,
-    fault: Option<DefaultSelectionWriteFault>,
+    #[cfg(any(test, feature = "testing"))] fault: Option<DefaultSelectionWriteFault>,
     expected_generation: Option<u64>,
 ) -> Result<DefaultSelectionCommitOutcome, DefaultSelectionError> {
     let execution_intent = execution_intent_to_v2_wire(execution_intent);
@@ -880,6 +761,7 @@ pub(crate) fn persist_activation_detailed_if_generation(
         quant_preference,
         Some(architecture_id),
         &execution_intent,
+        #[cfg(any(test, feature = "testing"))]
         fault,
         expected_generation,
     )
@@ -891,7 +773,7 @@ fn persist_detailed_with_activation_metadata(
     quant_preference: QuantPreference,
     architecture_id: Option<&str>,
     execution_intent: &str,
-    fault: Option<DefaultSelectionWriteFault>,
+    #[cfg(any(test, feature = "testing"))] fault: Option<DefaultSelectionWriteFault>,
     expected_generation: Option<u64>,
 ) -> Result<DefaultSelectionCommitOutcome, DefaultSelectionError> {
     let _lock = selection_write_lock();
@@ -904,20 +786,14 @@ fn persist_detailed_with_activation_metadata(
             reason: "durable default selection changed during startup reconciliation".to_string(),
         });
     }
+    #[cfg(any(test, feature = "testing"))]
     if persist_commit_failpoint_enabled() {
         return Ok(DefaultSelectionCommitOutcome::NotCommitted {
             reason: "injected persist failure".to_string(),
         });
     }
     let _pack_lock = crate::pull::lock_installed_pack(home, pack)?;
-    let generation = match next_generation(home) {
-        Ok(generation) => generation,
-        Err(error) => {
-            return Ok(DefaultSelectionCommitOutcome::NotCommitted {
-                reason: error.to_string(),
-            });
-        }
-    };
+    let generation = next_generation(home)?;
     let record = ActiveModelSelectionV2 {
         schema_version: ACTIVE_MODEL_SELECTION_V2_SCHEMA_VERSION,
         selection_generation: generation,
@@ -930,7 +806,7 @@ fn persist_detailed_with_activation_metadata(
             sha256: pack.sha256.clone(),
             size_bytes: pack.size_bytes,
         }),
-        quant_preference: quant_preference.clone(),
+        quant_preference,
         execution_intent: execution_intent.to_string(),
         checksum: String::new(),
     };
@@ -942,40 +818,24 @@ fn persist_detailed_with_activation_metadata(
             });
         }
     };
+    #[cfg(any(test, feature = "testing"))]
     if fault == Some(DefaultSelectionWriteFault::BeforeStagingWrite) {
         return Ok(DefaultSelectionCommitOutcome::NotCommitted {
             reason: "injected failure before V2 staging write".to_string(),
         });
     }
-    match persist_v2_record_unlocked_with_fault(home, record, fault) {
+    match persist_v2_record_unlocked_impl(
+        home,
+        record,
+        #[cfg(any(test, feature = "testing"))]
+        fault,
+    ) {
         Ok(_) => {}
         Err(error) => {
             return Ok(DefaultSelectionCommitOutcome::NotCommitted {
                 reason: error.to_string(),
             });
         }
-    }
-    // Compatibility projections are deliberately after the authoritative V2
-    // commit. A crash here leaves a complete V2 record for the next reader.
-    let mut projection = match load_config_document(home) {
-        Ok(document) => document,
-        Err(error) => {
-            return Ok(DefaultSelectionCommitOutcome::V2CommittedProjectionFailed {
-                reason: error.to_string(),
-            });
-        }
-    };
-    projection.config.default_model = Some(pack.model_id.clone());
-    projection.preferences.quant_preference = quant_preference;
-    if let Err(error) = crate::config::save_config_document_unlocked(home, &projection) {
-        return Ok(DefaultSelectionCommitOutcome::V2CommittedProjectionFailed {
-            reason: error.to_string(),
-        });
-    }
-    if let Err(error) = persist_default_pack_pointer(home, pack) {
-        return Ok(DefaultSelectionCommitOutcome::V2CommittedProjectionFailed {
-            reason: error.to_string(),
-        });
     }
     Ok(DefaultSelectionCommitOutcome::V2Committed)
 }
@@ -1042,7 +902,8 @@ pub fn recover_corrupt_v2_detailed(
             })
         })?;
     crate::atomic_file::sync_parent_dir_best_effort(&evidence);
-    if recovery_fail_after_evidence() {
+    #[cfg(test)]
+    if RECOVERY_FAIL_AFTER_EVIDENCE.load(Ordering::SeqCst) {
         return Err(DefaultSelectionError::Corrupt {
             path,
             reason: "injected recovery failure after evidence copy".to_string(),
@@ -1067,115 +928,84 @@ pub fn recover_corrupt_v2_detailed(
             path: active_model_selection_v2_path(home),
             reason: source.to_string(),
         })?;
-    persist_v2_record_without_generation(home, &record)?;
-    match repair_compat_projection_unlocked(home, &record) {
-        Ok(()) => Ok(DefaultSelectionRecoveryOutcome::Committed {
-            record,
-            evidence_path: evidence,
-        }),
-        Err(reason) => Ok(DefaultSelectionRecoveryOutcome::ProjectionFailed {
-            record,
-            evidence_path: evidence,
-            reason,
-        }),
-    }
+    persist_v2_record_without_generation(
+        home,
+        &record,
+        #[cfg(any(test, feature = "testing"))]
+        None,
+    )?;
+    Ok(DefaultSelectionRecoveryOutcome::Committed {
+        record,
+        evidence_path: evidence,
+    })
 }
 
 pub fn recover_corrupt_v2(home: &Path) -> Result<ActiveModelSelectionV2, DefaultSelectionError> {
-    let outcome = recover_corrupt_v2_detailed(home)?;
-    if let DefaultSelectionRecoveryOutcome::ProjectionFailed { reason, .. } = &outcome {
-        eprintln!(
-            "openasr-core: corrupt V2 recovery committed; legacy projection repair is pending: {reason}"
-        );
-    }
-    Ok(outcome.into_record())
+    Ok(recover_corrupt_v2_detailed(home)?.into_record())
 }
 
 pub fn reset_corrupt_v2(home: &Path) -> Result<ActiveModelSelectionV2, DefaultSelectionError> {
     recover_corrupt_v2(home)
 }
 
-/// without changing its generation. This is idempotent and is safe to call
-/// after a projection-only failure or on server startup.
-pub fn repair_compat_projection(
-    home: &Path,
-) -> Result<DefaultSelectionCommitOutcome, DefaultSelectionError> {
-    let _lock = selection_write_lock();
-    let _file_lock = SelectionFileLock::acquire(home)?;
-    let Some(record) = read_v2(home)? else {
-        return Ok(DefaultSelectionCommitOutcome::NotCommitted {
-            reason: "no V2 record exists".to_string(),
-        });
-    };
-    match repair_compat_projection_unlocked(home, &record) {
-        Ok(()) => Ok(DefaultSelectionCommitOutcome::V2Committed),
-        Err(reason) => Ok(DefaultSelectionCommitOutcome::V2CommittedProjectionFailed { reason }),
-    }
-}
-
-fn repair_compat_projection_unlocked(
-    home: &Path,
-    record: &ActiveModelSelectionV2,
-) -> Result<(), String> {
-    match record.status {
-        ActiveModelSelectionStatus::Unset => {
-            let mut document = load_config_document(home).map_err(|error| error.to_string())?;
-            document.config.default_model = None;
-            document.preferences.quant_preference = QuantPreference::Auto;
-            crate::config::save_config_document_unlocked(home, &document)
-                .map_err(|error| error.to_string())?;
-            remove_legacy_pointer(home).map_err(|error| error.to_string())?;
-        }
-        ActiveModelSelectionStatus::Installed | ActiveModelSelectionStatus::NotInstalled => {
-            let model_id = record.model_id.as_deref().expect("validated V2 model id");
-            let mut document = load_config_document(home).map_err(|error| error.to_string())?;
-            document.config.default_model = Some(model_id.to_string());
-            document.preferences.quant_preference = record.quant_preference.clone();
-            crate::config::save_config_document_unlocked(home, &document)
-                .map_err(|error| error.to_string())?;
-            let packs = list_installed_packs(home).map_err(|error| error.to_string())?;
-            if let Some(expected) = record.expected_pack.as_ref()
-                && let Some(pack) = packs.iter().find(|pack| {
-                    pack.model_id == model_id
-                        && pack.sha256.eq_ignore_ascii_case(&expected.sha256)
-                        && pack.size_bytes == expected.size_bytes
-                })
-            {
-                persist_default_pack_pointer(home, pack).map_err(|error| error.to_string())?;
-            } else {
-                remove_legacy_pointer(home).map_err(|error| error.to_string())?;
-            }
-        }
-    }
-    Ok(())
-}
-
-fn remove_legacy_pointer(home: &Path) -> Result<(), DefaultSelectionError> {
-    let path = default_pack_pointer_path(home);
-    match fs::remove_file(&path) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(source) => Err(DefaultSelectionError::Pull(PullError::Io { path, source })),
-    }
-}
-
-/// Save a generic config update without allowing it to overwrite the V2
-/// selection projection observed before the write. The process mutex and
-/// cross-process lock cover the final read/modify/write boundary; when V2 is
-/// present its model and quant preference remain authoritative.
+/// Serialize config writers; selection remains independent of disk config.
 pub fn save_config_document_preserving_v2_selection(
     home: &Path,
     document: &crate::OpenAsrConfigDocument,
 ) -> Result<(), DefaultSelectionError> {
     let _lock = selection_write_lock();
     let _file_lock = SelectionFileLock::acquire(home)?;
-    let mut document = document.clone();
-    if let Some(record) = read_v2(home)? {
-        document.config.default_model = record.model_id;
-        document.preferences.quant_preference = record.quant_preference;
+    crate::config::check_disk_config_version(home)?;
+    crate::config::save_config_document_unlocked(home, document).map_err(Into::into)
+}
+
+pub(crate) fn prepare_selection_and_config(
+    home: &Path,
+    warnings: &mut Vec<String>,
+) -> Result<(), DefaultSelectionError> {
+    // Ordinary startup on a completely fresh home need not create a lock or
+    // an empty selection file. Re-read under lock before any migration write.
+    let existing = read_v2(home)?;
+    let config = crate::config::read_disk_config(home)?;
+    let old_pointer = home.join("default.json");
+    let has_pointer = || match fs::symlink_metadata(&old_pointer) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(source) => Err(PullError::Io {
+            path: old_pointer.clone(),
+            source,
+        }),
+    };
+    let has_old_selection = |config: &Option<serde_json::Value>| -> Result<bool, PullError> {
+        Ok(config
+            .as_ref()
+            .and_then(|v| v.get("default_model"))
+            .is_some_and(|v| !v.is_null())
+            || has_pointer()?)
+    };
+    if !config
+        .as_ref()
+        .is_some_and(crate::config::has_legacy_retention)
+        && (existing.is_some() || !has_old_selection(&config)?)
+    {
+        return Ok(());
     }
-    crate::config::save_config_document_unlocked(home, &document)
-        .map_err(DefaultSelectionError::Config)
+    let _lock = selection_write_lock();
+    let _file_lock = SelectionFileLock::acquire(home)?;
+    let existing = read_v2(home)?;
+    let mut config = crate::config::read_disk_config(home)?;
+    if existing.is_none() && has_old_selection(&config)? {
+        persist_v2_record_unlocked(home, unset_record())?;
+        warnings.push("The old default model selection was reset. Choose a default model again; old files were kept.".into());
+    }
+    if let Some(config) = config
+        .as_mut()
+        .filter(|v| crate::config::has_legacy_retention(v))
+    {
+        config["preferences"]["history_retention"] = "forever".into();
+        crate::config::write_disk_config(home, config)?;
+    }
+    Ok(())
 }
 
 /// The supplied generation is ignored: writers cannot move the generation
@@ -1193,13 +1023,18 @@ fn persist_v2_record_unlocked(
     home: &Path,
     record: ActiveModelSelectionV2,
 ) -> Result<ActiveModelSelectionV2, DefaultSelectionError> {
-    persist_v2_record_unlocked_with_fault(home, record, None)
+    persist_v2_record_unlocked_impl(
+        home,
+        record,
+        #[cfg(any(test, feature = "testing"))]
+        None,
+    )
 }
 
-fn persist_v2_record_unlocked_with_fault(
+fn persist_v2_record_unlocked_impl(
     home: &Path,
     mut record: ActiveModelSelectionV2,
-    fault: Option<DefaultSelectionWriteFault>,
+    #[cfg(any(test, feature = "testing"))] fault: Option<DefaultSelectionWriteFault>,
 ) -> Result<ActiveModelSelectionV2, DefaultSelectionError> {
     record.schema_version = ACTIVE_MODEL_SELECTION_V2_SCHEMA_VERSION;
     record.selection_generation = next_generation(home)?;
@@ -1211,21 +1046,19 @@ fn persist_v2_record_unlocked_with_fault(
             reason: format!("cannot serialize selection: {source}"),
         })?;
     record.validate(&active_model_selection_v2_path(home))?;
-    persist_v2_record_without_generation_with_fault(home, &record, fault)?;
+    persist_v2_record_without_generation(
+        home,
+        &record,
+        #[cfg(any(test, feature = "testing"))]
+        fault,
+    )?;
     Ok(record)
 }
 
 fn persist_v2_record_without_generation(
     home: &Path,
     record: &ActiveModelSelectionV2,
-) -> Result<(), DefaultSelectionError> {
-    persist_v2_record_without_generation_with_fault(home, record, None)
-}
-
-fn persist_v2_record_without_generation_with_fault(
-    home: &Path,
-    record: &ActiveModelSelectionV2,
-    fault: Option<DefaultSelectionWriteFault>,
+    #[cfg(any(test, feature = "testing"))] fault: Option<DefaultSelectionWriteFault>,
 ) -> Result<(), DefaultSelectionError> {
     std::fs::create_dir_all(home).map_err(|source| {
         DefaultSelectionError::Pull(PullError::Io {
@@ -1239,6 +1072,13 @@ fn persist_v2_record_without_generation_with_fault(
             path: path.clone(),
             reason: format!("cannot serialize selection: {source}"),
         })?;
+    #[cfg(not(any(test, feature = "testing")))]
+    let write = crate::atomic_file::write_file_atomically_detailed(
+        &path,
+        &contents,
+        crate::atomic_file::AtomicFileMode::Default,
+    );
+    #[cfg(any(test, feature = "testing"))]
     let write = match fault {
         Some(DefaultSelectionWriteFault::BeforeStagingSync) => {
             crate::atomic_file::write_file_atomically_detailed_with_failpoint(
@@ -1296,27 +1136,17 @@ fn next_generation(home: &Path) -> Result<u64, DefaultSelectionError> {
     }
 }
 
-/// Clears the persisted default: resets `config.json`'s `default_model` and
-/// `quant_preference` to their unset states and removes the `default.json`
-/// pointer file (a missing pointer file is not an error).
-/// Source-compatible legacy clear wrapper. It reports pre-commit failure, but
-/// never pretends a committed V2 record was rolled back after projection trouble.
+/// Write an explicit Unset record rather than resurrecting old selections.
 pub fn clear(home: &Path) -> Result<(), DefaultSelectionError> {
-    report_clear(clear_detailed(home)?)
+    report_commit(clear_detailed(home)?)
 }
 
-fn report_clear(outcome: DefaultSelectionCommitOutcome) -> Result<(), DefaultSelectionError> {
+fn report_commit(outcome: DefaultSelectionCommitOutcome) -> Result<(), DefaultSelectionError> {
     match outcome {
         DefaultSelectionCommitOutcome::NotCommitted { reason } => {
             Err(DefaultSelectionError::NotCommitted { reason })
         }
         DefaultSelectionCommitOutcome::V2Committed => Ok(()),
-        DefaultSelectionCommitOutcome::V2CommittedProjectionFailed { reason } => {
-            eprintln!(
-                "openasr-core: default V2 clear committed; legacy projection repair is pending: {reason}"
-            );
-            Ok(())
-        }
     }
 }
 
@@ -1348,7 +1178,7 @@ pub fn uninstall(
         .is_some_and(|current| current.pull == pack.pull && current.sha256 == pack.sha256);
     let removed = crate::pull::remove_locked(home, pack, services, || {
         if cleared {
-            report_clear(clear_unlocked(home)?)
+            report_commit(clear_unlocked(home)?)
         } else {
             Ok(())
         }
@@ -1357,7 +1187,12 @@ pub fn uninstall(
 }
 
 fn clear_unlocked(home: &Path) -> Result<DefaultSelectionCommitOutcome, DefaultSelectionError> {
-    let record = ActiveModelSelectionV2 {
+    persist_v2_record_unlocked(home, unset_record())?;
+    Ok(DefaultSelectionCommitOutcome::V2Committed)
+}
+
+fn unset_record() -> ActiveModelSelectionV2 {
+    ActiveModelSelectionV2 {
         schema_version: ACTIVE_MODEL_SELECTION_V2_SCHEMA_VERSION,
         selection_generation: 0,
         status: ActiveModelSelectionStatus::Unset,
@@ -1369,193 +1204,7 @@ fn clear_unlocked(home: &Path) -> Result<DefaultSelectionCommitOutcome, DefaultS
         quant_preference: QuantPreference::Auto,
         execution_intent: "auto".to_string(),
         checksum: String::new(),
-    };
-    match persist_v2_record_unlocked(home, record) {
-        Ok(_) => {}
-        Err(error) => {
-            return Ok(DefaultSelectionCommitOutcome::NotCommitted {
-                reason: error.to_string(),
-            });
-        }
     }
-
-    let mut document = match load_config_document(home) {
-        Ok(document) => document,
-        Err(error) => {
-            return Ok(DefaultSelectionCommitOutcome::V2CommittedProjectionFailed {
-                reason: error.to_string(),
-            });
-        }
-    };
-    document.config.default_model = None;
-    document.preferences.quant_preference = QuantPreference::Auto;
-    if let Err(error) = crate::config::save_config_document_unlocked(home, &document) {
-        return Ok(DefaultSelectionCommitOutcome::V2CommittedProjectionFailed {
-            reason: error.to_string(),
-        });
-    }
-
-    if let Err(error) = remove_legacy_pointer(home) {
-        return Ok(DefaultSelectionCommitOutcome::V2CommittedProjectionFailed {
-            reason: error.to_string(),
-        });
-    }
-    Ok(DefaultSelectionCommitOutcome::V2Committed)
-}
-
-fn canonicalize_legacy_reference(
-    reference: &str,
-    catalog: Option<&ModelCatalog>,
-) -> (String, String, Option<String>) {
-    let parsed = parse_model_ref(reference).ok();
-    let bare = parsed
-        .as_ref()
-        .map(|parsed| parsed.family.as_str())
-        .unwrap_or(reference.trim());
-    let explicit_quant = parsed
-        .as_ref()
-        .and_then(|parsed| parsed.tag.as_deref())
-        .map(canonical_quant_tag)
-        .map(str::to_string);
-    let canonical_model_id = catalog
-        .and_then(|catalog| {
-            resolve_catalog_pull_with_profile(
-                catalog,
-                &CatalogPullRequest {
-                    reference: reference.to_string(),
-                    quant: None,
-                    size: None,
-                },
-                None,
-            )
-            .ok()
-        })
-        .map(|resolved| resolved.model_id)
-        .unwrap_or_else(|| bare.to_string());
-    let canonical_reference = explicit_quant
-        .as_ref()
-        .map(|quant| format!("{canonical_model_id}:{quant}"))
-        .unwrap_or_else(|| canonical_model_id.clone());
-    (canonical_model_id, canonical_reference, explicit_quant)
-}
-
-/// Explicitly migrate the legacy two-file state into one V2 record. Reading a
-/// legacy state never writes as a side effect; callers choose when migration is
-/// appropriate.
-pub fn migrate_legacy_to_v2(
-    home: &Path,
-) -> Result<Option<ActiveModelSelectionV2>, DefaultSelectionError> {
-    let catalog = load_embedded_signed_catalog(home)?;
-    migrate_legacy_to_v2_with_catalog(home, Some(&catalog))
-}
-
-/// Migrate legacy selection state using the same catalog-aware model-reference
-/// and quant-selection path as runtime resolution. Callers that already own a
-/// verified catalog should pass it here; `None` retains the legacy no-catalog
-/// behavior for offline callers.
-pub fn migrate_legacy_to_v2_with_catalog(
-    home: &Path,
-    catalog: Option<&ModelCatalog>,
-) -> Result<Option<ActiveModelSelectionV2>, DefaultSelectionError> {
-    let _lock = selection_write_lock();
-    let _file_lock = SelectionFileLock::acquire(home)?;
-    if let Some(record) = read_v2(home)? {
-        return Ok(Some(record));
-    }
-    let packs = list_installed_packs(home)?;
-    let document = load_config_document(home)?;
-    let pointer = read_default_pack_pointer(home)?;
-    let Some(model_ref) = document
-        .config
-        .default_model
-        .clone()
-        .or_else(|| pointer.as_ref().map(|value| value.model_id.clone()))
-    else {
-        let record = ActiveModelSelectionV2 {
-            schema_version: ACTIVE_MODEL_SELECTION_V2_SCHEMA_VERSION,
-            selection_generation: 0,
-            status: ActiveModelSelectionStatus::Unset,
-            pull: None,
-            model_id: None,
-            quant: None,
-            architecture_id: None,
-            expected_pack: None,
-            quant_preference: document.preferences.quant_preference,
-            execution_intent: "auto".to_string(),
-            checksum: String::new(),
-        };
-        return persist_v2_record_unlocked(home, record).map(Some);
-    };
-    let (canonical_model_id, canonical_reference, explicit_quant) =
-        canonicalize_legacy_reference(&model_ref, catalog);
-    let pointer = pointer.filter(|value| value.model_id == canonical_model_id);
-    let preference = if matches!(
-        document.preferences.quant_preference,
-        QuantPreference::Pinned { .. }
-    ) {
-        pointer
-            .as_ref()
-            .map(|value| QuantPreference::pinned(&value.quant))
-            .unwrap_or_else(|| document.preferences.quant_preference.clone())
-    } else {
-        document.preferences.quant_preference.clone()
-    };
-    let request = LaunchPackRequest {
-        model_ref: &canonical_reference,
-        preference: &preference,
-        catalog,
-        host_profile: host_quant_recommendation_profile(),
-    };
-    let selected = resolve_launch_pack(&packs, &request)
-        .ok()
-        .map(|selection| selection.pack);
-    let selected_model_id = selected
-        .as_ref()
-        .map(|pack| pack.model_id.clone())
-        .or_else(|| pointer.as_ref().map(|value| value.model_id.clone()))
-        .unwrap_or_else(|| canonical_model_id.clone());
-    let (pull, quant, expected, status) = if let Some(pack) = selected {
-        (
-            Some(pack.pull.clone()),
-            Some(pack.quant.clone()),
-            Some(ExpectedPackIdentityV2 {
-                sha256: pack.sha256.clone(),
-                size_bytes: pack.size_bytes,
-            }),
-            ActiveModelSelectionStatus::Installed,
-        )
-    } else if let Some(pointer) = pointer {
-        (
-            Some(pointer.pull),
-            Some(pointer.quant),
-            Some(ExpectedPackIdentityV2 {
-                sha256: pointer.sha256,
-                size_bytes: pointer.size_bytes,
-            }),
-            ActiveModelSelectionStatus::NotInstalled,
-        )
-    } else {
-        (
-            Some(canonical_reference),
-            explicit_quant,
-            None,
-            ActiveModelSelectionStatus::NotInstalled,
-        )
-    };
-    let record = ActiveModelSelectionV2 {
-        schema_version: ACTIVE_MODEL_SELECTION_V2_SCHEMA_VERSION,
-        selection_generation: 0,
-        status,
-        pull,
-        model_id: Some(selected_model_id),
-        quant,
-        architecture_id: None,
-        expected_pack: expected,
-        quant_preference: document.preferences.quant_preference,
-        execution_intent: "auto".to_string(),
-        checksum: String::new(),
-    };
-    persist_v2_record_unlocked(home, record).map(Some)
 }
 
 #[cfg(test)]

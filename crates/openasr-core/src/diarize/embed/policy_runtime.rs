@@ -9,9 +9,7 @@ use std::{num::NonZeroU16, sync::Arc};
 use crate::{NativeExecutionServices, device::execution_policy::ExecutionIntent};
 
 use super::{
-    EmbedError, SpeakerEmbedder, SpeakerEmbedderFamily, SpeakerEmbedderIdentity,
-    pack::prepare_embedder,
-    policy_family::{self, RedimNetPolicy, WeSpeakerPolicy},
+    EmbedError, SpeakerEmbedder, SpeakerEmbedderIdentity, pack::prepare_embedder, policy_family,
 };
 use crate::config::VoiceIdEmbedderPreference;
 use crate::diarize::{
@@ -29,7 +27,7 @@ impl PolicyResolvedSpeakerRuntime {
     /// Resolve the selected embedding space through the verified pack boundary.
     /// Metadata queries must not admit, construct or warm an inference runtime.
     pub fn resolve_selected_identity() -> Result<Option<SpeakerEmbedderIdentity>, EmbedError> {
-        Ok(prepare_embedder(persisted_embedder_preference())?.map(|prepared| prepared.identity()))
+        Ok(prepare_embedder(&persisted_embedder_preference())?.map(|prepared| prepared.identity()))
     }
 
     pub fn load(
@@ -48,7 +46,7 @@ impl PolicyResolvedSpeakerRuntime {
         Self::load_with_settings(
             execution_services,
             ExecutionIntent::Auto,
-            persisted_embedder_preference(),
+            &persisted_embedder_preference(),
             inference_threads,
         )
     }
@@ -60,14 +58,14 @@ impl PolicyResolvedSpeakerRuntime {
         Self::load_with_preference(
             execution_services,
             execution_intent,
-            persisted_embedder_preference(),
+            &persisted_embedder_preference(),
         )
     }
 
     pub(crate) fn load_with_preference(
         execution_services: Arc<NativeExecutionServices>,
         execution_intent: ExecutionIntent,
-        preference: VoiceIdEmbedderPreference,
+        preference: &VoiceIdEmbedderPreference,
     ) -> Result<Option<Self>, EmbedError> {
         Self::load_with_settings(execution_services, execution_intent, preference, None)
     }
@@ -75,28 +73,18 @@ impl PolicyResolvedSpeakerRuntime {
     fn load_with_settings(
         execution_services: Arc<NativeExecutionServices>,
         execution_intent: ExecutionIntent,
-        preference: VoiceIdEmbedderPreference,
+        preference: &VoiceIdEmbedderPreference,
         inference_threads: Option<NonZeroU16>,
     ) -> Result<Option<Self>, EmbedError> {
         let Some(prepared) = prepare_embedder(preference)? else {
             return Ok(None);
         };
-        let loaded = match prepared.family {
-            SpeakerEmbedderFamily::ReDimNet2 => policy_family::load_family::<RedimNetPolicy>(
-                execution_services,
-                execution_intent,
-                prepared,
-                inference_threads,
-            )?,
-            SpeakerEmbedderFamily::WeSpeakerResNet => {
-                policy_family::load_family::<WeSpeakerPolicy>(
-                    execution_services,
-                    execution_intent,
-                    prepared,
-                    inference_threads,
-                )?
-            }
-        };
+        let loaded = policy_family::load_redimnet(
+            execution_services,
+            execution_intent,
+            prepared,
+            inference_threads,
+        )?;
         Ok(loaded.map(|(embedder, identity)| Self { embedder, identity }))
     }
 
@@ -160,65 +148,47 @@ mod tests {
         use crate::models::pack_verifier::{PackCandidate, PackVerifier};
         use crate::testing::{TinyGgufFixtureSpec, write_tiny_gguf_runtime_source};
 
-        for (architecture, variable, expected) in [
-            (
-                "redimnet2",
-                "OPENASR_REDIMNET_PACK",
-                SpeakerEmbedderIdentity::redimnet2("", "fixture-speaker"),
-            ),
-            (
-                "wespeaker-resnet",
-                "OPENASR_WESPEAKER_PACK",
-                SpeakerEmbedderIdentity::wespeaker_resnet("", "fixture-speaker"),
-            ),
-        ] {
-            let dir = tempfile::tempdir().expect("tempdir");
-            let pack = dir.path().join("speaker.oasr");
-            let spec = TinyGgufFixtureSpec::new(
-                [
-                    ("openasr.package.version", "1"),
-                    ("general.architecture", architecture),
-                    ("openasr.model.id", "fixture-speaker"),
-                ]
-                .into_iter()
-                .map(|(key, value)| (key.to_string(), value.to_string()))
-                .collect(),
-            );
-            write_tiny_gguf_runtime_source(&pack, &spec).expect("write metadata fixture");
-            let verified = PackVerifier
-                .verify_candidate(PackCandidate::new(&pack))
-                .expect("metadata fixture must cross production verification");
-            let expected = SpeakerEmbedderIdentity {
-                pack_fingerprint: verified.content_id().to_string(),
-                ..expected
-            };
-            crate::test_process_env::with_test_process_env(
-                [
-                    ("OPENASR_HOME", Some(dir.path().as_os_str().to_os_string())),
-                    ("OPENASR_MODELS_DIR", None),
-                    (
-                        "OPENASR_REDIMNET_PACK",
-                        (variable == "OPENASR_REDIMNET_PACK")
-                            .then(|| pack.as_os_str().to_os_string()),
-                    ),
-                    (
-                        "OPENASR_WESPEAKER_PACK",
-                        (variable == "OPENASR_WESPEAKER_PACK")
-                            .then(|| pack.as_os_str().to_os_string()),
-                    ),
-                ],
-                || {
-                    // The single scalar tensor cannot construct either model.
-                    // A runtime load here would fail rather than yield identity.
-                    assert_eq!(
-                        PolicyResolvedSpeakerRuntime::resolve_selected_identity()
-                            .expect("resolve verified identity")
-                            .expect("selected pack"),
-                        expected
-                    );
-                },
-            );
-        }
+        let expected = SpeakerEmbedderIdentity::redimnet2("", "fixture-speaker");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pack = dir.path().join("speaker.oasr");
+        let spec = TinyGgufFixtureSpec::new(
+            [
+                ("openasr.package.version", "1"),
+                ("general.architecture", "redimnet2"),
+                ("openasr.model.id", "fixture-speaker"),
+            ]
+            .into_iter()
+            .map(|(key, value)| (key.to_string(), value.to_string()))
+            .collect(),
+        );
+        write_tiny_gguf_runtime_source(&pack, &spec).expect("write metadata fixture");
+        let verified = PackVerifier
+            .verify_candidate(PackCandidate::new(&pack))
+            .expect("metadata fixture must cross production verification");
+        let expected = SpeakerEmbedderIdentity {
+            pack_fingerprint: verified.content_id().to_string(),
+            ..expected
+        };
+        crate::test_process_env::with_test_process_env(
+            [
+                ("OPENASR_HOME", Some(dir.path().as_os_str().to_os_string())),
+                ("OPENASR_MODELS_DIR", None),
+                (
+                    "OPENASR_REDIMNET_PACK",
+                    Some(pack.as_os_str().to_os_string()),
+                ),
+            ],
+            || {
+                // The single scalar tensor cannot construct a ReDimNet model.
+                // A runtime load here would fail rather than yield identity.
+                assert_eq!(
+                    PolicyResolvedSpeakerRuntime::resolve_selected_identity()
+                        .expect("resolve verified identity")
+                        .expect("selected pack"),
+                    expected
+                );
+            },
+        );
     }
 
     #[test]
@@ -229,7 +199,6 @@ mod tests {
                 ("OPENASR_HOME", Some(dir.path().as_os_str().to_os_string())),
                 ("OPENASR_MODELS_DIR", None),
                 ("OPENASR_REDIMNET_PACK", None),
-                ("OPENASR_WESPEAKER_PACK", None),
             ],
             || {
                 assert!(
@@ -243,8 +212,12 @@ mod tests {
                 )
                 .expect("write preference");
                 let error = PolicyResolvedSpeakerRuntime::resolve_selected_identity()
-                    .expect_err("explicit missing pack must fail closed");
-                assert!(error.to_string().contains("WeSpeaker"));
+                    .expect_err("retired preference must fail closed");
+                assert!(
+                    error
+                        .to_string()
+                        .contains("unsupported voice_id_embedder \"wespeaker\"")
+                );
             },
         );
     }
@@ -262,34 +235,9 @@ mod tests {
                     "OPENASR_REDIMNET_PACK",
                     Some(pack.as_os_str().to_os_string()),
                 ),
-                ("OPENASR_WESPEAKER_PACK", None),
             ],
             || {
                 assert!(PolicyResolvedSpeakerRuntime::resolve_selected_identity().is_err());
-            },
-        );
-    }
-
-    #[test]
-    fn load_with_intent_reads_persisted_wespeaker_preference() {
-        assert_eq!(
-            persisted_embedder_preference(),
-            VoiceIdEmbedderPreference::ReDimNet2
-        );
-        let dir = tempfile::tempdir().expect("tempdir");
-        let config_path = dir.path().join("config.json");
-        std::fs::write(
-            &config_path,
-            r#"{"preferences":{"voice_id_embedder":"wespeaker"}}"#,
-        )
-        .expect("write config");
-        crate::test_process_env::with_test_process_env(
-            [("OPENASR_HOME", Some(dir.path().as_os_str().to_os_string()))],
-            || {
-                assert_eq!(
-                    persisted_embedder_preference(),
-                    VoiceIdEmbedderPreference::WeSpeaker
-                );
             },
         );
     }

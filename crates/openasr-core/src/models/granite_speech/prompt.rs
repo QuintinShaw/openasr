@@ -14,18 +14,13 @@
 //!    positions, in order. `GraniteModel.forward` applies
 //!    `embedding_multiplier` to the whole assembled sequence *after* this
 //!    splice, so the audio embeddings get scaled by it too --
-//!    `decoder_graph::prefill_logits_from_embeddings` already does that
-//!    scaling on whatever it's handed, so this module hands it the
-//!    un-scaled splice.
-
-#![allow(dead_code)]
-
-use std::collections::HashMap;
+//!    `decode_session` already applies that scaling on whatever it's handed,
+//!    so this module hands it the un-scaled splice.
 
 use crate::models::mapped_token_embedding::MappedTokenEmbeddingTable;
 
+use super::decoder_graph::GraniteSpeechDecoderConfig;
 use super::decoder_graph::GraniteSpeechDecoderError;
-use super::decoder_graph::{GraniteSpeechDecoderConfig, embed_token_row};
 use super::tokenizer::{GraniteSpeechTokenizer, GraniteSpeechTokenizerError};
 
 pub(crate) const GRANITE_SPEECH_AUDIO_TOKEN: &str = "<|audio|>";
@@ -119,59 +114,6 @@ pub(crate) fn build_audio_prompt_token_ids(
     Ok(token_ids)
 }
 
-/// Builds the full `[n_tokens, hidden_size]` embedding sequence for a prompt
-/// containing one audio placeholder, ready for
-/// `decoder_graph::prefill_logits_from_embeddings`. `audio_embeddings` is the
-/// Q-Former projector's `[audio_token_count, hidden_size]` output (already
-/// projected to the LLM's `hidden_size`, see `qformer::project`).
-pub(crate) fn build_audio_prompt_embeddings(
-    config: &GraniteSpeechDecoderConfig,
-    provider: &HashMap<String, Vec<f32>>,
-    tokenizer: &GraniteSpeechTokenizer,
-    prompt_text: &str,
-    audio_embeddings: &[f32],
-    audio_token_count: usize,
-) -> Result<(Vec<u32>, Vec<f32>), GraniteSpeechPromptError> {
-    build_audio_prompt_embeddings_with(
-        config,
-        tokenizer,
-        prompt_text,
-        audio_embeddings,
-        audio_token_count,
-        |token_ids| {
-            let mut rows = Vec::with_capacity(token_ids.len() * config.hidden_size);
-            for &token_id in token_ids {
-                rows.extend_from_slice(embed_token_row(config, provider, token_id)?);
-            }
-            Ok(rows)
-        },
-    )
-}
-
-pub(crate) fn build_audio_prompt_embeddings_from_mapped_table(
-    config: &GraniteSpeechDecoderConfig,
-    table: &MappedTokenEmbeddingTable,
-    tokenizer: &GraniteSpeechTokenizer,
-    prompt_text: &str,
-    audio_embeddings: &[f32],
-    audio_token_count: usize,
-) -> Result<(Vec<u32>, Vec<f32>), GraniteSpeechPromptError> {
-    build_audio_prompt_embeddings_with(
-        config,
-        tokenizer,
-        prompt_text,
-        audio_embeddings,
-        audio_token_count,
-        |token_ids| {
-            table.gather_rows(token_ids).map_err(|error| {
-                GraniteSpeechPromptError::MappedTokenEmbedding {
-                    reason: error.to_string(),
-                }
-            })
-        },
-    )
-}
-
 /// Materialize an already-tokenized Granite prompt for the CPU/scheduler
 /// fallback. The accelerated resident-prefill path consumes the same token ids
 /// and audio rows directly on device instead of calling this helper.
@@ -193,34 +135,6 @@ pub(crate) fn materialize_audio_prompt_embeddings_from_mapped_table(
             })
         },
     )
-}
-
-fn build_audio_prompt_embeddings_with(
-    config: &GraniteSpeechDecoderConfig,
-    tokenizer: &GraniteSpeechTokenizer,
-    prompt_text: &str,
-    audio_embeddings: &[f32],
-    audio_token_count: usize,
-    gather_text_rows: impl FnOnce(&[u32]) -> Result<Vec<f32>, GraniteSpeechPromptError>,
-) -> Result<(Vec<u32>, Vec<f32>), GraniteSpeechPromptError> {
-    if audio_embeddings.len() != audio_token_count * config.hidden_size {
-        return Err(GraniteSpeechPromptError::Shape {
-            reason: format!(
-                "audio_embeddings has {} values, expected {audio_token_count}x{}",
-                audio_embeddings.len(),
-                config.hidden_size
-            ),
-        });
-    }
-
-    let token_ids = build_audio_prompt_token_ids(tokenizer, prompt_text, audio_token_count)?;
-    let embeddings = materialize_audio_prompt_embeddings_with(
-        config,
-        &token_ids,
-        audio_embeddings,
-        gather_text_rows,
-    )?;
-    Ok((token_ids, embeddings))
 }
 
 fn materialize_audio_prompt_embeddings_with(

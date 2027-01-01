@@ -12,7 +12,7 @@
 //! - Metal Exact is available by public/stable GPU id; Metal has no PCI/UUID identity
 //! - Admission capacity stays **per physical device** through the device-memory
 //!   broker. Route identity also feeds the unified execution-lane key used by
-//!   every resident backend owner and serve-batch engine. Content-only prepared
+//!   every resident backend owner. Content-only prepared
 //!   caches are compile-time restricted to host-neutral values.
 
 use std::fmt;

@@ -3,18 +3,18 @@ use super::tensor_names::OUTPUT_NORM_WEIGHT;
 use crate::GgmlRuntimeSource;
 use crate::ggml_runtime::{GgmlCpuGraphBackend, GgufTensorDataReader};
 use crate::nn::causal_lm::{
-    Qwen3AsrLlmLogitsHead, Qwen3AsrLlmLogitsHeadError, Qwen3AsrLlmTransformerError,
-    QwenWholeDecoderPlan, load_llm_logits_head_from_reader_with_tensor_names,
+    LlmLogitsHead, LlmLogitsHeadError, LlmTransformerError, QwenWholeDecoderPlan,
+    load_llm_logits_head_from_reader_with_tensor_names,
 };
 
 impl QwenWholeDecoderPlan {
     pub(crate) fn for_qwen3_asr(
         reader: &GgufTensorDataReader,
         metadata: Qwen3AsrExecutionMetadata,
-    ) -> Result<Self, Qwen3AsrLlmTransformerError> {
+    ) -> Result<Self, LlmTransformerError> {
         let contract =
             qwen3_asr_decoder_contract(reader.tensor_index(), metadata).map_err(|error| {
-                Qwen3AsrLlmTransformerError::InvalidTensorShape {
+                LlmTransformerError::InvalidTensorShape {
                     tensor_name: "<qwen3-asr decoder contract>".to_string(),
                     shape: "[]".to_string(),
                     reason: error.to_string(),
@@ -31,7 +31,7 @@ pub(crate) fn load_qwen3_llm_logits_head_from_reader_with_output_tensor(
     output_weight_tensor_name: &'static str,
     rms_norm_epsilon: f32,
     backend: GgmlCpuGraphBackend,
-) -> Result<Qwen3AsrLlmLogitsHead, Qwen3AsrLlmLogitsHeadError> {
+) -> Result<LlmLogitsHead, LlmLogitsHeadError> {
     load_llm_logits_head_from_reader_with_tensor_names(
         reader,
         metadata.llm_d_model,

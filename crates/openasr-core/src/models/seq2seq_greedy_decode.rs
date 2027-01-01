@@ -110,11 +110,8 @@ pub(crate) enum Seq2SeqGreedyDecodeStopReason {
     /// tail. The transcript covers the audio only up to wherever the loop
     /// began; the rest was never transcribed.
     DegenerateRepeatGuard,
-    /// The generation budget ran out before any stop token. The driver itself
-    /// fails closed on this (`EotNotReachedBeforeMaxTokens`); a family that
-    /// deliberately salvages the generated prefix instead of erroring builds
-    /// its result with this reason, so "we kept a partial" stays visible rather
-    /// than being laundered into a normal completion.
+    /// The generation budget ran out before a stop token. The returned text
+    /// and scores cover only the prefix actually selected by the driver.
     BudgetExhausted,
 }
 
@@ -181,13 +178,6 @@ pub(crate) enum Seq2SeqGreedyDecodeError {
         token_id: u32,
         vocab_size: usize,
     },
-    EotNotReachedBeforeMaxTokens {
-        max_generated_tokens: usize,
-        generated_tokens: Vec<u32>,
-        /// Parallel to `generated_tokens`: callers that degrade to the partial
-        /// prefix keep its word confidence instead of discarding real scores.
-        generated_probabilities: Vec<f32>,
-    },
     DecoderStepFailed {
         reason: String,
     },
@@ -238,15 +228,6 @@ impl Seq2SeqGreedyDecodeError {
                     f,
                     "step {step_index} selected token id {token_id} not in vocab_size={vocab_size}"
                 ),
-                Self::EotNotReachedBeforeMaxTokens {
-                    max_generated_tokens,
-                    ..
-                } => {
-                    write!(
-                        f,
-                        "reached max_generated_tokens={max_generated_tokens} before EOT"
-                    )
-                }
                 Self::DecoderStepFailed { reason } => write!(f, "decoder step failed: {reason}"),
                 Self::TokenizerDecodeFailed { reason } => {
                     write!(f, "tokenizer decode failed: {reason}")
@@ -282,27 +263,6 @@ pub(crate) trait Seq2SeqGreedyDecodeStepExecutor {
     /// evidence fails closed when no ref minted by a graph output read exists.
     fn take_compute_evidence(&mut self) -> Option<crate::ggml_runtime::GgmlSelectionEvidenceRef> {
         None
-    }
-}
-
-impl<M: crate::nn::causal_lm::audio_decoder::AudioDecoderMetadata> Seq2SeqGreedyDecodeStepExecutor
-    for crate::nn::causal_lm::audio_decoder::AudioGreedySteps<'_, M>
-{
-    fn decode_step_logits(
-        &mut self,
-        input: Seq2SeqGreedyDecodeStepInput<'_>,
-    ) -> Result<Seq2SeqGreedyDecodeStepLogitsOutput, Seq2SeqGreedyDecodeError> {
-        let output = self
-            .next_logits(input.generated_tokens)
-            .map_err(|reason| Seq2SeqGreedyDecodeError::DecoderStepFailed { reason })?;
-        Ok(Seq2SeqGreedyDecodeStepLogitsOutput {
-            logits: output.logits,
-            greedy_token_hint: output.greedy_token_hint,
-        })
-    }
-
-    fn take_compute_evidence(&mut self) -> Option<crate::ggml_runtime::GgmlSelectionEvidenceRef> {
-        self.take_compute_evidence()
     }
 }
 
@@ -475,13 +435,14 @@ pub(crate) fn run_seq2seq_greedy_decode_loop_v0(
         }
     }
 
-    let Some(stop_reason) = stop_reason else {
-        return Err(Seq2SeqGreedyDecodeError::EotNotReachedBeforeMaxTokens {
-            max_generated_tokens: config.max_generated_tokens,
-            generated_tokens: generated,
-            generated_probabilities,
-        });
-    };
+    let stop_reason = stop_reason.unwrap_or_else(|| {
+        eprintln!(
+            "openasr_seq2seq_greedy_decode stage=greedy_decode event=max_tokens_cap status=partial-returned max_generated_tokens={} generated_tokens={}",
+            config.max_generated_tokens,
+            generated.len(),
+        );
+        Seq2SeqGreedyDecodeStopReason::BudgetExhausted
+    });
 
     let text = decode_text_token_ids(&generated)?;
     Ok(Seq2SeqGreedyDecodeResult {
@@ -490,25 +451,6 @@ pub(crate) fn run_seq2seq_greedy_decode_loop_v0(
         text,
         stop_reason,
     })
-}
-
-pub(crate) fn select_seq2seq_greedy_step_token(
-    config: &Seq2SeqGreedyDecodeConfig,
-    generated_tokens: &[u32],
-    step_index: usize,
-    step_logits: Seq2SeqGreedyDecodeStepLogitsOutput,
-    stop_token_ids: &[u32],
-    on_topk: &mut dyn FnMut(usize, &[f32]),
-) -> Result<Seq2SeqGreedyStepSelection, Seq2SeqGreedyDecodeError> {
-    select_step_token(
-        config,
-        generated_tokens,
-        step_index,
-        step_logits,
-        stop_token_ids,
-        true,
-        on_topk,
-    )
 }
 
 fn select_step_token(
@@ -671,8 +613,6 @@ pub(crate) struct DegenerateNgramRepeat {
 ///
 /// Pure over the token-id tail: no logits, no tokenizer, unit-testable in
 /// isolation and shared by every seq2seq family that routes through the loop.
-/// Also reused by the serve-batch selection helper so the continuous-batching
-/// slots trip the exact same guard as the single-utterance loop.
 pub(crate) fn detect_degenerate_ngram_repeat(
     tokens: &[u32],
     max_ngram: usize,
@@ -882,7 +822,7 @@ mod tests {
         let mut no_token_trace = |_: usize, _: u32, _: bool| {};
         let mut no_topk_trace = |_: usize, _: &[f32]| {};
 
-        let error = run_seq2seq_greedy_decode_loop_v0(
+        let output = run_seq2seq_greedy_decode_loop_v0(
             &config,
             &mut executor,
             &token_decoder,
@@ -892,12 +832,15 @@ mod tests {
             None,
             None,
         )
-        .unwrap_err();
+        .expect("a budget-limited decode should return its selected prefix");
 
-        assert!(matches!(
-            error,
-            Seq2SeqGreedyDecodeError::EotNotReachedBeforeMaxTokens { .. }
-        ));
+        assert_eq!(
+            output.stop_reason,
+            Seq2SeqGreedyDecodeStopReason::BudgetExhausted
+        );
+        assert_eq!(output.generated_tokens, [1, 2, 3]);
+        assert_eq!(output.text, "abc");
+        assert_eq!(output.generated_probabilities, [1.0; 3]);
         // Step zero writes the P-row prefill. Each later step writes exactly
         // the previously sampled token, so G steps observe generated lengths
         // 0..G-1 and consume only G-1 incremental rows.
@@ -1064,7 +1007,7 @@ mod tests {
             topk_calls += 1;
         };
 
-        let selection = select_seq2seq_greedy_step_token(
+        let selection = select_step_token(
             &config,
             &[],
             0,
@@ -1073,6 +1016,7 @@ mod tests {
                 greedy_token_hint: Some(3),
             },
             &stop,
+            true,
             &mut on_topk,
         )
         .expect("hint should select");
@@ -1104,7 +1048,7 @@ mod tests {
         let stop = build_seq2seq_greedy_stop_token_ids(&config);
         let mut on_topk = |_: usize, _: &[f32]| panic!("hint-only step must not emit topk");
 
-        let selection = select_seq2seq_greedy_step_token(
+        let selection = select_step_token(
             &config,
             &[],
             1,
@@ -1113,6 +1057,7 @@ mod tests {
                 greedy_token_hint: Some(3),
             },
             &stop,
+            true,
             &mut on_topk,
         )
         .expect("hint-only step should select");
@@ -1126,7 +1071,7 @@ mod tests {
             }
         );
 
-        let eot_selection = select_seq2seq_greedy_step_token(
+        let eot_selection = select_step_token(
             &config,
             &[3],
             2,
@@ -1135,6 +1080,7 @@ mod tests {
                 greedy_token_hint: Some(7),
             },
             &stop,
+            true,
             &mut on_topk,
         )
         .expect("hint-only eot should select");
@@ -1166,7 +1112,7 @@ mod tests {
         let mut on_topk = |_: usize, _: &[f32]| {};
 
         // Phrase bias needs the logit row: empty logits must fail closed.
-        let biased = select_seq2seq_greedy_step_token(
+        let biased = select_step_token(
             &biased_config,
             &[],
             0,
@@ -1175,6 +1121,7 @@ mod tests {
                 greedy_token_hint: Some(3),
             },
             &build_seq2seq_greedy_stop_token_ids(&biased_config),
+            true,
             &mut on_topk,
         )
         .unwrap_err();
@@ -1184,7 +1131,7 @@ mod tests {
         ));
 
         // A suppressed hint has no row to fall back to: fail closed.
-        let suppressed = select_seq2seq_greedy_step_token(
+        let suppressed = select_step_token(
             &suppressed_config,
             &[],
             0,
@@ -1193,6 +1140,7 @@ mod tests {
                 greedy_token_hint: Some(3),
             },
             &build_seq2seq_greedy_stop_token_ids(&suppressed_config),
+            true,
             &mut on_topk,
         )
         .unwrap_err();
@@ -1202,7 +1150,7 @@ mod tests {
         ));
 
         // Empty logits without a hint keeps the pre-existing error.
-        let no_hint = select_seq2seq_greedy_step_token(
+        let no_hint = select_step_token(
             &no_hint_config,
             &[],
             0,
@@ -1211,6 +1159,7 @@ mod tests {
                 greedy_token_hint: None,
             },
             &build_seq2seq_greedy_stop_token_ids(&no_hint_config),
+            true,
             &mut on_topk,
         )
         .unwrap_err();
@@ -1220,7 +1169,7 @@ mod tests {
         ));
 
         // A hint outside the declared vocab is rejected, not trusted.
-        let out_of_vocab = select_seq2seq_greedy_step_token(
+        let out_of_vocab = select_step_token(
             &out_of_vocab_config,
             &[],
             0,
@@ -1229,6 +1178,7 @@ mod tests {
                 greedy_token_hint: Some(16),
             },
             &build_seq2seq_greedy_stop_token_ids(&out_of_vocab_config),
+            true,
             &mut on_topk,
         )
         .unwrap_err();
@@ -1260,7 +1210,7 @@ mod tests {
         logits[3] = 1000.0;
         logits[4] = 900.0;
 
-        let selection = select_seq2seq_greedy_step_token(
+        let selection = select_step_token(
             &config,
             &[],
             0,
@@ -1269,6 +1219,7 @@ mod tests {
                 greedy_token_hint: Some(3),
             },
             &stop,
+            true,
             &mut on_topk,
         )
         .expect("suppressed hint should fall back to logits");
@@ -1284,55 +1235,6 @@ mod tests {
             }
         );
         assert_eq!(topk_calls, 1);
-    }
-
-    #[test]
-    fn seq2seq_truncation_error_keeps_probabilities_parallel_to_tokens() {
-        // Callers degrade a no-EOT decode to the generated prefix; the error
-        // must carry the per-token scores so that prefix keeps its confidence.
-        let mut step_executor = SyntheticStepExecutor {
-            vocab_size: 16,
-            sequence: vec![1, 2],
-            logits_calls: 0,
-        };
-        let token_decoder = synthetic_token_decoder(BTreeMap::from([(1, "he"), (2, "llo")]));
-        let config = Seq2SeqGreedyDecodeConfig {
-            initial_prompt_tokens: vec![42],
-            eot_token_id: 7,
-            stop_token_ids: Vec::new(),
-            vocab_size: 16,
-            max_generated_tokens: 2,
-            suppress_first_step_token_ids: Vec::new(),
-            suppress_token_ids: Vec::new(),
-            phrase_biases: Vec::new(),
-        };
-        let mut no_token_trace = |_: usize, _: u32, _: bool| {};
-        let mut no_topk_trace = |_: usize, _: &[f32]| {};
-
-        let error = run_seq2seq_greedy_decode_loop_v0(
-            &config,
-            &mut step_executor,
-            &token_decoder,
-            &mut no_token_trace,
-            &mut no_topk_trace,
-            &std::sync::Arc::new(crate::api::backend::TranscriptionControl::new()),
-            None,
-            None,
-        )
-        .unwrap_err();
-
-        let Seq2SeqGreedyDecodeError::EotNotReachedBeforeMaxTokens {
-            generated_tokens,
-            generated_probabilities,
-            ..
-        } = error
-        else {
-            panic!("expected truncation error, got {error:?}");
-        };
-        assert_eq!(generated_tokens, vec![1, 2]);
-        assert_eq!(generated_probabilities.len(), generated_tokens.len());
-        // One-hot synthetic logits: the winner's softmax saturates to 1.
-        assert!(generated_probabilities.iter().all(|p| *p > 0.99));
     }
 
     #[test]
@@ -1728,7 +1630,7 @@ mod tests {
     #[test]
     fn seq2seq_greedy_decode_guard_terminates_a_degenerate_loop() {
         // Argmax would emit token 5 forever (EOT id 7 never appears) and today
-        // hit the token cap with EotNotReachedBeforeMaxTokens. The guard must
+        // hit the token cap with BudgetExhausted. The guard must
         // instead finish with a single occurrence of the stuttered token.
         let mut step_executor = SyntheticStepExecutor {
             vocab_size: 16,

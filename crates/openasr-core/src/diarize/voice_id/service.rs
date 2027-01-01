@@ -302,6 +302,7 @@ mod tests {
                 ),
             ],
             || {
+                crate::prepare_user_data(home.path()).unwrap();
                 let embedder = IdentifiedEmbedder;
                 let identity = embedder.identity().expect("identified embedder");
                 assert!(!person_library_is_non_empty().expect("fresh store"));

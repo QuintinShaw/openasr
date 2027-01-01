@@ -234,6 +234,13 @@ pub(crate) enum GraniteSpeechKvResidence {
 pub(crate) fn plan_granite_speech_decoder_state(
     input: &GgmlAsrDecoderStatePlanningInput<'_>,
 ) -> Result<crate::capacity::topology::DecoderStatePlan, GgmlAsrDecoderStatePlanningError> {
+    plan_with_model(input, None)
+}
+
+pub(super) fn plan_with_model(
+    input: &GgmlAsrDecoderStatePlanningInput<'_>,
+    model: Option<&super::model::Model>,
+) -> Result<crate::capacity::topology::DecoderStatePlan, GgmlAsrDecoderStatePlanningError> {
     let family = "granite-speech";
     let metadata = input.preflight.metadata.as_ref();
     let decoder = super::runtime_contract::parse_decoder_metadata(metadata).map_err(|error| {
@@ -249,45 +256,32 @@ pub(crate) fn plan_granite_speech_decoder_state(
                 reason: error.to_string(),
             }
         })?;
-    // Planning precedes session checkout. Reuse only the exact count from a
-    // successful default-prompt tokenization, never a keyword-dependent size.
-    let cached = if input.backend == crate::ggml_runtime::GgmlCpuGraphBackend::Cpu
-        && input.request_options.phrase_bias.is_none()
-    {
-        super::executor::cpu::qualified_source(&input.preflight.runtime_source)
-    } else {
-        None
-    };
-    let fixed_prompt_tokens = if let Some(&count) = cached.and_then(std::sync::OnceLock::get) {
-        count
-    } else {
-        let tokenizer = super::tokenizer::GraniteSpeechTokenizer::from_gguf_metadata(metadata)
-            .map_err(
-                |error| GgmlAsrDecoderStatePlanningError::PromptTokenCountUnavailable {
-                    family,
-                    reason: error.to_string(),
-                },
-            )?;
-        let prompt_text = super::prompt::build_granite_speech_prompt_text(
-            input.request_options.phrase_bias.as_ref(),
-        );
-        let one_audio_prompt =
-            super::prompt::build_audio_prompt_token_ids(&tokenizer, &prompt_text, 1).map_err(
-                |error| GgmlAsrDecoderStatePlanningError::PromptTokenCountUnavailable {
-                    family,
-                    reason: error.to_string(),
-                },
-            )?;
-        let count = one_audio_prompt.len().checked_sub(1).ok_or_else(|| {
-            GgmlAsrDecoderStatePlanningError::PromptTokenCountUnavailable {
-                family,
-                reason: "granite prompt did not contain its one dummy audio token".to_string(),
+    let bias = input
+        .request_options
+        .phrase_bias
+        .as_ref()
+        .filter(|bias| !bias.is_empty());
+    let fixed_prompt_tokens = match (model, bias) {
+        (Some(model), None) => match model.default_prompt_tokens.get() {
+            Some(&count) => count,
+            None => {
+                let count = fixed_prompt_tokens(&model.tokenizer, None)?;
+                let _ = model.default_prompt_tokens.set(count);
+                count
             }
-        })?;
-        if let Some(slot) = cached {
-            let _ = slot.set(count);
+        },
+        (Some(model), Some(_)) => fixed_prompt_tokens(&model.tokenizer, bias)?,
+        (None, _) => {
+            let tokenizer =
+                super::tokenizer::GraniteSpeechTokenizer::from_preflight(&input.preflight.metadata)
+                    .map_err(|error| {
+                        GgmlAsrDecoderStatePlanningError::PromptTokenCountUnavailable {
+                            family,
+                            reason: error.to_string(),
+                        }
+                    })?;
+            fixed_prompt_tokens(&tokenizer, bias)?
         }
-        count
     };
     let residence = match input.backend {
         crate::ggml_runtime::GgmlCpuGraphBackend::Cpu => GraniteSpeechKvResidence::Host,
@@ -300,6 +294,24 @@ pub(crate) fn plan_granite_speech_decoder_state(
         input.envelope,
     )
     .map_err(|source| GgmlAsrDecoderStatePlanningError::Topology { family, source })
+}
+
+pub(super) fn fixed_prompt_tokens(
+    tokenizer: &super::tokenizer::GraniteSpeechTokenizer,
+    bias: Option<&crate::PhraseBiasConfig>,
+) -> Result<usize, GgmlAsrDecoderStatePlanningError> {
+    let prompt = super::prompt::build_granite_speech_prompt_text(bias);
+    let unavailable = |reason| GgmlAsrDecoderStatePlanningError::PromptTokenCountUnavailable {
+        family: "granite-speech",
+        reason,
+    };
+    super::prompt::build_audio_prompt_token_ids(tokenizer, &prompt, 1)
+        .map_err(|e| unavailable(e.to_string()))?
+        .len()
+        .checked_sub(1)
+        .ok_or_else(|| {
+            unavailable("granite prompt did not contain its one dummy audio token".to_owned())
+        })
 }
 
 fn granite_speech_state_bytes(
@@ -413,6 +425,24 @@ mod tests {
     use super::*;
     use crate::capacity::topology::{DecoderStatePlan, InvocationEnvelope, StateKind};
 
+    fn decoder_config() -> GraniteSpeechDecoderConfig {
+        GraniteSpeechDecoderConfig {
+            hidden_size: 2048,
+            num_layers: 40,
+            num_heads: 16,
+            num_kv_heads: 4,
+            head_dim: 128,
+            intermediate_size: 4096,
+            vocab_size: 100353,
+            rms_norm_eps: 1.0e-5,
+            rope_theta: 10000.0,
+            attention_multiplier: 0.0078125,
+            embedding_multiplier: 12.0,
+            residual_multiplier: 0.22,
+            logits_scaling: 8.0,
+        }
+    }
+
     #[test]
     fn shipped_geometry_is_ten_audio_tokens_per_second() {
         assert_eq!(granite_speech_audio_tokens_per_second(), 10.0);
@@ -509,7 +539,7 @@ mod tests {
         );
         let plan = DecoderStatePlan::for_envelope(
             &GraniteSpeechDecoderStateTopology::new(
-                GraniteSpeechDecoderConfig::granite_speech_4_1_2b(),
+                decoder_config(),
                 projector,
                 GraniteSpeechKvResidence::Resident,
                 GRANITE_SPEECH_FIXED_PROMPT_TOKENS,
@@ -530,7 +560,7 @@ mod tests {
         let rate = NonZeroU32::new(GRANITE_SPEECH_SAMPLE_RATE_HZ).unwrap();
         let projector = GraniteSpeechProjectorConfig::granite_speech_4_1_2b();
         let topology = GraniteSpeechDecoderStateTopology::new(
-            GraniteSpeechDecoderConfig::granite_speech_4_1_2b(),
+            decoder_config(),
             projector,
             GraniteSpeechKvResidence::Resident,
             GRANITE_SPEECH_FIXED_PROMPT_TOKENS,
@@ -594,7 +624,7 @@ mod tests {
         assert!(matches!(
             DecoderStatePlan::for_envelope(
                 &GraniteSpeechDecoderStateTopology::new(
-                    GraniteSpeechDecoderConfig::granite_speech_4_1_2b(),
+                    decoder_config(),
                     projector,
                     GraniteSpeechKvResidence::Resident,
                     fixed_prompt_tokens,
@@ -623,7 +653,7 @@ mod tests {
         let projector = GraniteSpeechProjectorConfig::granite_speech_4_1_2b();
         let baseline = DecoderStatePlan::for_envelope(
             &GraniteSpeechDecoderStateTopology::new(
-                GraniteSpeechDecoderConfig::granite_speech_4_1_2b(),
+                decoder_config(),
                 projector,
                 GraniteSpeechKvResidence::Resident,
                 GRANITE_SPEECH_FIXED_PROMPT_TOKENS,
@@ -633,7 +663,7 @@ mod tests {
         .unwrap();
         let keyword_prompt = DecoderStatePlan::for_envelope(
             &GraniteSpeechDecoderStateTopology::new(
-                GraniteSpeechDecoderConfig::granite_speech_4_1_2b(),
+                decoder_config(),
                 projector,
                 GraniteSpeechKvResidence::Resident,
                 GRANITE_SPEECH_FIXED_PROMPT_TOKENS + 7,

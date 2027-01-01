@@ -1060,13 +1060,20 @@ pub fn read_activated_backend(
     home: &Path,
 ) -> Result<Option<ActivatedBackendPack>, BackendActivationError> {
     let path = activated_backend_path(home);
-    let text = match fs::read_to_string(&path) {
-        Ok(text) => text,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(source) => return Err(BackendActivationError::Read { path, source }),
+    let Some(mut value) = read_selector_json(&path, ACTIVATED_BACKEND_SCHEMA_VERSION)? else {
+        return Ok(None);
     };
+    if let Some(fields) = value.as_object_mut()
+        && fields
+            .get("vulkan_fallback")
+            .and_then(|v| v.get("schema_version"))
+            .and_then(serde_json::Value::as_u64)
+            .is_some_and(|version| version != u64::from(ACTIVATED_BACKEND_SCHEMA_VERSION))
+    {
+        fields.remove("vulkan_fallback");
+    }
     let record: ActivatedBackendPack =
-        serde_json::from_str(&text).map_err(|source| BackendActivationError::Parse {
+        serde_json::from_value(value).map_err(|source| BackendActivationError::Parse {
             path: path.clone(),
             source,
         })?;
@@ -1145,21 +1152,11 @@ pub fn read_qualification_backend(
 ) -> Result<Option<QualificationBackendPack>, BackendActivationError> {
     let expected_scope_sha256 = qualification_scope_sha256(scope)?;
     let path = qualification_backend_path(home, scope)?;
-    let text = match fs::read_to_string(&path) {
-        Ok(text) => text,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(source) => return Err(BackendActivationError::Read { path, source }),
+    let Some(value) = read_selector_json(&path, QUALIFICATION_BACKEND_SCHEMA_VERSION)? else {
+        return Ok(None);
     };
-    let record: QualificationBackendPack =
-        serde_json::from_str(&text).map_err(|source| BackendActivationError::Parse {
-            path: path.clone(),
-            source,
-        })?;
-    if record.schema_version != QUALIFICATION_BACKEND_SCHEMA_VERSION {
-        return Err(BackendActivationError::UnsupportedSchema(
-            record.schema_version,
-        ));
-    }
+    let record: QualificationBackendPack = serde_json::from_value(value)
+        .map_err(|source| BackendActivationError::Parse { path, source })?;
     require_sha256("scope_sha256", &record.scope_sha256)?;
     require_sha256("catalog_sha256", &record.catalog_sha256)?;
     require_sha256("artifact_fingerprint", &record.artifact_fingerprint)?;
@@ -1181,6 +1178,48 @@ pub fn read_qualification_backend(
     Ok(Some(record))
 }
 
+// State from another schema cannot activate or qualify a plugin. Check the
+// version before decoding fields whose shape may have changed.
+fn read_selector_json(
+    path: &Path,
+    expected: u32,
+) -> Result<Option<serde_json::Value>, BackendActivationError> {
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(source) => {
+            return Err(BackendActivationError::Read {
+                path: path.to_path_buf(),
+                source,
+            });
+        }
+    };
+    let value: serde_json::Value =
+        serde_json::from_str(&text).map_err(|source| BackendActivationError::Parse {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    if value
+        .get("schema_version")
+        .and_then(serde_json::Value::as_u64)
+        .is_some_and(|version| version != u64::from(expected))
+    {
+        return Ok(None);
+    }
+    Ok(Some(value))
+}
+
+// Qualification roots must not contain a product selector, even if that
+// selector is no longer actionable. Treat unknown filesystem state as error.
+fn has_product_selector(home: &Path) -> Result<bool, BackendActivationError> {
+    let path = activated_backend_path(home);
+    match fs::symlink_metadata(&path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(source) => Err(BackendActivationError::Read { path, source }),
+    }
+}
+
 /// Resolve the qualification selector only when an explicit scope is present.
 /// Normal product processes never inspect the qualification directory.
 pub fn qualification_backend_from_environment(
@@ -1197,7 +1236,7 @@ pub fn qualification_backend_from_environment(
             "qualification children must set OPENASR_OFFLINE=1".to_string(),
         ));
     }
-    if !scope.starts_with("local-check/") && read_activated_backend(home)?.is_some() {
+    if !scope.starts_with("local-check/") && has_product_selector(home)? {
         return Err(BackendActivationError::Qualification(
             "qualification home also contains a product activation selector".to_string(),
         ));
@@ -1238,7 +1277,7 @@ pub fn prepare_backend_pack_for_qualification(
 ) -> Result<QualificationBackendPack, BackendActivationError> {
     require_sha256("catalog_sha256", catalog_sha256)?;
     let scope_sha256 = qualification_scope_sha256(scope)?;
-    if read_activated_backend(home)?.is_some() {
+    if has_product_selector(home)? {
         return Err(BackendActivationError::Qualification(
             "qualification requires a home without active.json".to_string(),
         ));
@@ -2295,7 +2334,7 @@ mod tests {
     }
 
     #[test]
-    fn legacy_active_pointer_schema_cannot_load() {
+    fn legacy_active_pointer_schema_is_absent() {
         let home = tempfile::tempdir().unwrap();
         let path = activated_backend_path(home.path());
         fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -2304,7 +2343,7 @@ mod tests {
             r#"{"schema_version":1,"backend_id":"old","vendor":"hip","version":"old","artifact_fingerprint":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","host_abi_fingerprint":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","device_target":"gfx1100","driver_version":"old","activated_at_unix_seconds":1}"#,
         )
         .unwrap();
-        assert!(read_activated_backend(home.path()).is_err());
+        assert!(read_activated_backend(home.path()).unwrap().is_none());
     }
 
     #[test]

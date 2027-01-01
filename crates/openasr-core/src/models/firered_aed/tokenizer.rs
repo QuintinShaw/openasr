@@ -9,8 +9,6 @@
 //! The SentencePiece *encoder* model is a training-side asset and is
 //! deliberately not shipped in the pack.
 
-#![allow(dead_code)]
-
 use crate::models::spm_decoder::{SpmDecoderConfig, decode_spm_pieces};
 
 #[derive(Debug, thiserror::Error)]
@@ -27,6 +25,17 @@ pub(crate) struct FireRedTokenizer {
 impl FireRedTokenizer {
     pub(crate) fn new(tokens: Vec<String>) -> Self {
         Self { tokens }
+    }
+
+    pub(super) fn measure(
+        &self,
+        bytes: &mut crate::models::system_memory_owner::SystemMemoryCapacity,
+    ) -> Result<(), String> {
+        bytes.add_vec(&self.tokens, "FireRed tokenizer entries")?;
+        for token in &self.tokens {
+            bytes.add_string(token, "FireRed tokenizer text")?;
+        }
+        Ok(())
     }
 
     pub(crate) fn vocab_size(&self) -> usize {

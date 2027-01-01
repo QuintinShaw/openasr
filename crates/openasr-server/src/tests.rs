@@ -22,26 +22,6 @@ use crate::testing::{
 };
 
 #[test]
-fn serve_batch_unavailable_retryable_maps_to_429() {
-    let response = ApiError::Backend(openasr_core::BackendError::ServeBatchUnavailable {
-        reason: "queue full".to_string(),
-        retryable: true,
-    })
-    .into_response();
-    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
-}
-
-#[test]
-fn serve_batch_unavailable_non_retryable_maps_to_503() {
-    let response = ApiError::Backend(openasr_core::BackendError::ServeBatchUnavailable {
-        reason: "owner disconnected".to_string(),
-        retryable: false,
-    })
-    .into_response();
-    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-}
-
-#[test]
 fn non_loopback_tls_escape_still_requires_authentication() {
     let err = validate_listen_security_with_escape(
         "0.0.0.0:0".parse().unwrap(),
@@ -463,7 +443,7 @@ fn catalog_local_override_takes_precedence_over_catalog_url() {
 }
 
 #[test]
-fn startup_migration_precedes_server_default_resolution() {
+fn startup_ignores_retired_model_layout_and_keeps_files() {
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path();
     assert!(env::var_os("OPENASR_MODELS_DIR").is_none());
@@ -487,13 +467,13 @@ fn startup_migration_precedes_server_default_resolution() {
     assert!(openasr_core::list_installed_packs(home).unwrap().is_empty());
     assert!(pack.path.exists());
 
-    let startup = ServerStartup::prepare_at(home.to_path_buf());
-    let installed = openasr_core::default_selection::resolve_with_catalog(startup.home(), None)
-        .unwrap()
-        .into_installed_pack()
-        .unwrap();
-    assert_eq!(installed.sha256, pack.sha256);
-    assert!(!pack.path.exists());
+    let startup = ServerStartup::prepare_at(home.to_path_buf()).unwrap();
+    assert!(matches!(
+        openasr_core::default_selection::resolve_with_catalog(startup.home(), None).unwrap(),
+        openasr_core::default_selection::DefaultModelResolution::Unset
+    ));
+    assert!(pack.path.exists());
+    assert!(legacy.join("installed.json").is_file());
 }
 
 fn write_valid_installed_pack_for_test(
@@ -1842,9 +1822,23 @@ async fn default_model_response_reports_installed_not_installed_and_unset() {
     assert!(unset.pack.is_none());
     assert_eq!(unset.activation, DefaultModelActivationState::Unavailable);
 
-    let mut document = openasr_core::load_config_document(temp.path()).unwrap();
-    document.config.default_model = Some("whisper-small".to_string());
-    openasr_core::save_config_document(temp.path(), &document).unwrap();
+    openasr_core::default_selection::persist_v2_record(
+        temp.path(),
+        openasr_core::default_selection::ActiveModelSelectionV2 {
+            schema_version: 2,
+            selection_generation: 0,
+            status: openasr_core::default_selection::ActiveModelSelectionStatus::NotInstalled,
+            pull: Some("whisper-small".into()),
+            model_id: Some("whisper-small".into()),
+            quant: None,
+            architecture_id: None,
+            expected_pack: None,
+            quant_preference: QuantPreference::Auto,
+            execution_intent: "auto".into(),
+            checksum: String::new(),
+        },
+    )
+    .unwrap();
     let not_installed =
         default_model_response(temp.path(), distribution.catalog_source(), None).unwrap();
     assert_eq!(not_installed.default_model_status, "not_installed");
@@ -1928,7 +1922,7 @@ async fn default_model_keeps_canonical_installed_identity_across_attestation_and
         pack.path.clone(),
     )
     .unwrap();
-    runtime.publish_attested_native_model(resolved.facts().identity().clone());
+    runtime.publish_attested_native_model(resolved.facts().identity().clone(), None);
     assert_eq!(
         runtime
             .resolve_served_native_pack()
@@ -2054,7 +2048,9 @@ fn transcription_preferences_fill_missing_thread_request_only() {
     let preferences = Preferences {
         inference_threads: Some(6),
         voice_id_segmenter: openasr_core::config::VoiceIdSegmenterPreference::Segmentation3_0,
-        voice_id_embedder: openasr_core::config::VoiceIdEmbedderPreference::WeSpeaker,
+        voice_id_embedder: openasr_core::config::VoiceIdEmbedderPreference::Unknown(
+            "future-embedder".to_owned(),
+        ),
         ..Default::default()
     };
     let mut request = TranscriptionRequest::new("fixtures/jfk.wav", "whisper-large-v3-turbo");
@@ -2067,7 +2063,7 @@ fn transcription_preferences_fill_missing_thread_request_only() {
     );
     assert_eq!(
         request.voice_id_embedder,
-        openasr_core::config::VoiceIdEmbedderPreference::WeSpeaker
+        openasr_core::config::VoiceIdEmbedderPreference::Unknown("future-embedder".to_owned())
     );
 
     request.inference_threads = Some(2);
@@ -2160,6 +2156,7 @@ fn record_file_transcription_history_round_trips_structured_metadata() {
         ..Default::default()
     };
 
+    openasr_core::prepare_user_data(temp.path()).unwrap();
     record_file_transcription_history(&distribution, &request, &transcription, ResponseFormat::Vtt)
         .unwrap();
 
@@ -2216,6 +2213,7 @@ fn record_file_transcription_history_skips_write_when_retention_off() {
     )
     .unwrap();
 
+    openasr_core::prepare_user_data(temp.path()).unwrap();
     let store = DaemonHistoryStore::open(temp.path());
     assert!(store.list().unwrap().is_empty());
 }
@@ -2223,6 +2221,7 @@ fn record_file_transcription_history_skips_write_when_retention_off() {
 #[test]
 fn history_retention_last5_prunes_store() {
     let temp = tempfile::tempdir().unwrap();
+    openasr_core::prepare_user_data(temp.path()).unwrap();
     let store = DaemonHistoryStore::open(temp.path());
     for index in 0..6 {
         store
@@ -2265,6 +2264,7 @@ fn history_retention_last5_prunes_store() {
 #[test]
 fn history_retention_off_prunes_store_empty() {
     let temp = tempfile::tempdir().unwrap();
+    openasr_core::prepare_user_data(temp.path()).unwrap();
     let store = DaemonHistoryStore::open(temp.path());
     for index in 0..3 {
         store
@@ -2889,7 +2889,7 @@ fn default_model_poll_preserves_pending_when_activation_finishes_during_resoluti
             persist_default_pack(home, &next, QuantPreference::pinned(&next.quant)).unwrap();
             runtime
                 .model_pack_path
-                .set_legacy_binding(Some(next.path.clone()));
+                .set_legacy_binding(Some(next.path.clone()), None);
             policy.cancel_idle_switch();
             Ok(old)
         })
@@ -3015,10 +3015,13 @@ async fn default_activation_releases_idle_residency_before_quote_and_preserves_s
             previous_path.clone(),
         )
         .unwrap();
-        runtime.publish_attested_native_model(resolved.facts().identity().clone());
+        runtime.publish_attested_native_model(
+            resolved.facts().identity().clone(),
+            ServedPackFileStamp::read(&previous_path),
+        );
         let previous_snapshot = runtime.model_pack_path.served_snapshot().unwrap();
         idle_activity::mark_native_model_warm(previous_snapshot.residency_key());
-        assert!(runtime.model_is_resident());
+        assert_eq!(runtime.health_model_state(), (true, true));
         runtime
             .model_pack_path
             .set_activation_failpoint_for_test(Some(failpoint));
@@ -3055,7 +3058,7 @@ async fn default_activation_releases_idle_residency_before_quote_and_preserves_s
             }
         );
         assert_eq!(
-            runtime.model_is_resident(),
+            runtime.health_model_state().1,
             remains_resident,
             "unexpected residency for {pull} / {failpoint:?} / busy={busy}"
         );
@@ -3344,7 +3347,9 @@ async fn set_default_model_http_keeps_previous_selection_when_persist_fails() {
         },
     );
 
-    openasr_core::default_selection::set_persist_commit_failpoint_for_test(true);
+    runtime
+        .model_pack_path
+        .set_activation_failpoint_for_test(Some(ModelActivationFailpoint::V2StagingWrite));
     let response = app
         .oneshot(
             Request::builder()
@@ -3358,7 +3363,9 @@ async fn set_default_model_http_keeps_previous_selection_when_persist_fails() {
         )
         .await
         .unwrap();
-    openasr_core::default_selection::set_persist_commit_failpoint_for_test(false);
+    runtime
+        .model_pack_path
+        .set_activation_failpoint_for_test(None);
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     let bytes = to_bytes(response.into_body(), 1024 * 64).await.unwrap();
     let parsed: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
@@ -3366,7 +3373,7 @@ async fn set_default_model_http_keeps_previous_selection_when_persist_fails() {
         parsed["error"]["message"]
             .as_str()
             .unwrap()
-            .contains("injected persist failure"),
+            .contains("injected failure before V2 staging write"),
         "{parsed}"
     );
     assert_eq!(
@@ -3411,14 +3418,12 @@ fn default_activation_rejects_mismatched_contract_and_evidence_before_persist() 
     let other = resolve("different-pull:q4".to_string());
     let preference = QuantPreference::pinned(&pack.quant);
     let mode = DefaultModelActivationMode::PersistSelection;
-    let mismatch = other.facts().attest_and_commit::<String>(
-        home,
-        &pack,
-        preference.clone(),
-        mode,
-        None,
-        |_| panic!("a mismatched pack must not be probed"),
-    );
+    let mismatch =
+        other
+            .facts()
+            .attest_and_commit::<String>(home, &pack, preference.clone(), mode, |_| {
+                panic!("a mismatched pack must not be probed")
+            });
     assert_eq!(
         mismatch.unwrap_err(),
         "activation attestation contract identity mismatch"
@@ -3426,7 +3431,7 @@ fn default_activation_rejects_mismatched_contract_and_evidence_before_persist() 
     let mismatch =
         candidate
             .facts()
-            .attest_and_commit::<String>(home, &pack, preference, mode, None, |_| {
+            .attest_and_commit::<String>(home, &pack, preference, mode, |_| {
                 Ok(other.facts().identity())
             });
     assert_eq!(
@@ -4211,7 +4216,7 @@ fn stale_active_runtime_snapshot_cannot_start_after_republication() {
     // admission authority and must not create an ABA hole.
     runtime
         .model_pack_path
-        .set_legacy_binding(Some(pack.clone()));
+        .set_legacy_binding(Some(pack.clone()), None);
 
     assert!(matches!(
         runtime.acquire_native_execution_for_snapshot(
@@ -4241,7 +4246,7 @@ fn stale_active_runtime_snapshot_cannot_start_after_republication() {
     drop(permit);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn boot_reactivation_attests_v2_before_publishing_active_runtime() {
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path().join("home");
@@ -4290,7 +4295,49 @@ async fn boot_reactivation_attests_v2_before_publishing_active_runtime() {
         "served identity must be available from launch intent before attestation"
     );
 
+    let app = app_with_runtime_and_distribution(
+        runtime.clone(),
+        DistributionRuntime {
+            openasr_home: Some(home.clone()),
+            catalog_url: None,
+            catalog_local_override: None,
+        },
+    );
+    let (entered, wait_for_materialization) = tokio::sync::oneshot::channel();
+    let (release, activation_release) = std::sync::mpsc::channel();
+    *runtime
+        .model_pack_path
+        .activation_materialization_gate
+        .lock()
+        .unwrap() = Some(ActivationMaterializationGate {
+        entered,
+        release: activation_release,
+    });
+
+    // Hold the actual boot transaction while it owns activation admission.
+    // The router runs on the test's sole async runtime thread, so this also
+    // detects accidentally moving the blocking activation onto that thread.
     let reactivation = realtime::spawn_boot_native_warmup(runtime.clone(), home.clone());
+    tokio::time::timeout(std::time::Duration::from_secs(5), wait_for_materialization)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(runtime.model_pack_path.boot_attestation_pending());
+    assert!(runtime.model_pack_path.current().is_none());
+    let (status, health) = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        tokio::spawn(issue_376_get_json(app, "/health")),
+    )
+    .await
+    .expect("health must finish with activation still held")
+    .expect("health worker must not panic");
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(health["model_installed"], true);
+    assert_eq!(health["model_resident"], false);
+    assert!(runtime.model_pack_path.boot_attestation_pending());
+    release
+        .send(())
+        .expect("activation must still be waiting for release");
     tokio::time::timeout(std::time::Duration::from_secs(30), reactivation)
         .await
         .expect("boot reactivation must finish within the integration-test deadline")
@@ -4301,7 +4348,7 @@ async fn boot_reactivation_attests_v2_before_publishing_active_runtime() {
         Some(pack_path.as_path())
     );
     assert!(
-        runtime.model_is_resident(),
+        runtime.health_model_state().1,
         "successful reactivation must publish the exact candidate resident marker without staling its warmup generation"
     );
     assert_eq!(
@@ -4431,7 +4478,6 @@ async fn issue_376_idle_unload_keeps_served_identity_on_models_default_and_realt
         .served_snapshot()
         .expect("bound pack");
     idle_activity::mark_native_model_warm(snapshot.residency_key());
-    assert!(runtime.model_is_resident());
 
     let app = app_with_runtime_and_distribution(
         runtime.clone(),
@@ -4442,6 +4488,7 @@ async fn issue_376_idle_unload_keeps_served_identity_on_models_default_and_realt
         },
     );
 
+    assert_eq!(runtime.health_model_state(), (true, true));
     let (status, models_before) = issue_376_get_json(app.clone(), "/v1/models").await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(models_before["data"][0]["id"], "moonshine-tiny");
@@ -4459,7 +4506,7 @@ async fn issue_376_idle_unload_keeps_served_identity_on_models_default_and_realt
         .execution_services()
         .unload_idle_native_model_runtime_caches();
     assert!(
-        !runtime.model_is_resident(),
+        !runtime.health_model_state().1,
         "idle unload must evict residency"
     );
     assert_eq!(
@@ -4485,64 +4532,155 @@ async fn issue_376_idle_unload_keeps_served_identity_on_models_default_and_realt
     issue_376_realtime_handshake_accepts(&runtime, "moonshine-tiny");
 }
 
-#[test]
-fn issue_376_session_start_and_transcription_admit_from_served_snapshot() {
-    let start = include_str!("realtime/ws_session.rs")
-        .split("pub(crate) async fn start_native_streaming_session")
-        .nth(1)
-        .expect("start_native_streaming_session")
-        .split("\n    pub(crate)")
-        .next()
-        .expect("start_native_streaming_session body");
-    assert!(
-        start.contains("resolve_served_native_pack()"),
-        "session.start must admit the currently resolvable served pack: {start}"
-    );
-    assert!(
-        !start.contains("current_snapshot()"),
-        "session.start must not fall back to current_snapshot: {start}"
-    );
+// Observe the real wait loop and successful permit acquisition, not the later
+// inference result: the tiny fixtures prove identity but do not ship weights.
+#[derive(Default)]
+pub(super) struct AdmissionProbe {
+    pub(super) waiting: tokio::sync::Notify,
+    admitted: Mutex<Vec<(NativeAdmissionKind, ActiveRuntimeSnapshot)>>,
+}
 
-    let native_arm = include_str!("routes/transcription.rs")
-        .split("pub(crate) async fn transcribe_with_runtime")
-        .nth(1)
-        .expect("transcribe_with_runtime")
-        .split("BackendKind::Native =>")
-        .nth(1)
-        .expect("native transcription arm");
-    assert!(
-        native_arm.contains("resolve_served_native_pack()"),
-        "native transcription must admit the currently resolvable served pack: {native_arm}"
-    );
-    assert!(
-        native_arm
-            .find("wait_while_native_warmup_in_flight_blocking")
-            .unwrap()
-            < native_arm.find("resolve_served_native_pack()").unwrap(),
-        "file requests must wait for boot publication before capturing a snapshot"
-    );
-    assert!(
-        start.find("wait_while_native_warmup_in_flight").unwrap()
-            < start.find("resolve_served_native_pack()").unwrap(),
-        "streaming requests must wait for boot publication before capturing a snapshot"
-    );
+impl AdmissionProbe {
+    pub(super) fn record(&self, kind: NativeAdmissionKind, snapshot: &ActiveRuntimeSnapshot) {
+        self.admitted.lock().unwrap().push((kind, snapshot.clone()));
+    }
+}
 
-    let served = include_str!("lib.rs")
-        .split("pub(crate) fn served_snapshot")
-        .nth(1)
-        .expect("served_snapshot")
-        .split("fn snapshot_is_current")
-        .next()
-        .expect("served_snapshot body");
-    assert_eq!(
-        served.matches("lock_read()").count(),
-        1,
-        "served_snapshot must observe active and requested under one lock: {served}"
-    );
-    assert!(
-        !served.contains("current_snapshot()"),
-        "served_snapshot must not re-enter current_snapshot across a second lock: {served}"
-    );
+#[derive(Debug, Clone, Copy)]
+enum BootChange {
+    Requested,
+    Switch,
+    Delete,
+}
+
+#[tokio::test]
+async fn issue_376_http_admission_after_boot() {
+    check_boot_admission(NativeAdmissionKind::File).await;
+}
+
+#[tokio::test]
+async fn issue_376_websocket_admission_after_boot() {
+    check_boot_admission(NativeAdmissionKind::Realtime).await;
+}
+
+async fn check_boot_admission(kind: NativeAdmissionKind) {
+    let _device = OpenasrDeviceEnvGuard::unset();
+    let _lock = idle_activity::native_unload_generation_test_lock().await;
+    for change in [
+        BootChange::Requested,
+        BootChange::Switch,
+        BootChange::Delete,
+    ] {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            check_boot_change(kind, change),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("{kind:?} {change:?} timed out"));
+    }
+}
+
+async fn check_boot_change(kind: NativeAdmissionKind, change: BootChange) {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let mut config = openasr_core::load_config_document(home).unwrap();
+    config.preferences.execution_target = ExecutionTarget::Cpu;
+    openasr_core::save_config_document(home, &config).unwrap();
+    let pack = write_valid_installed_pack_for_test(home, "whisper-tiny", "q8_0", "q8");
+    let initial = match change {
+        BootChange::Switch => {
+            write_valid_installed_pack_for_test(home, "whisper-base", "q8_0", "q8").path
+        }
+        _ => pack.path.clone(),
+    };
+    let mut runtime = rt377_native_runtime(initial);
+    let probe = Arc::new(AdmissionProbe::default());
+    runtime.model_pack_path.admission_probe = Some(probe.clone());
+    let boot = runtime.model_pack_path.begin_boot_attestation();
+    let app = rt377_app(runtime.clone(), home);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let request = async {
+        match kind {
+            NativeAdmissionKind::File => {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let mut socket = TcpStream::connect(addr).await.unwrap();
+                let (content_type, body) = native_multipart(
+                    "whisper-tiny",
+                    None,
+                    include_bytes!("../../../fixtures/jfk.wav"),
+                );
+                let headers = format!(
+                    "POST /v1/audio/transcriptions HTTP/1.1\r\nHost: {addr}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                socket.write_all(headers.as_bytes()).await.unwrap();
+                socket.write_all(&body).await.unwrap();
+                let mut response = String::new();
+                socket.read_to_string(&mut response).await.unwrap();
+                response
+            }
+            NativeAdmissionKind::Realtime => {
+                let (mut socket, _) =
+                    tokio_tungstenite::connect_async(format!("ws://{addr}/v1/audio/realtime"))
+                        .await
+                        .unwrap();
+                let capabilities = socket.next().await.unwrap().unwrap();
+                assert_eq!(
+                    serde_json::from_str::<serde_json::Value>(capabilities.to_text().unwrap())
+                        .unwrap()["type"],
+                    "session.capabilities"
+                );
+                socket
+                    .send(WsMessage::Text(
+                        r#"{"type":"session.start","session":{"model":"whisper-tiny"}}"#.into(),
+                    ))
+                    .await
+                    .unwrap();
+                socket
+                    .next()
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .into_text()
+                    .unwrap()
+                    .to_string()
+            }
+        }
+    };
+    tokio::pin!(request);
+    tokio::select! {
+        _ = probe.waiting.notified() => (),
+        response = &mut request => panic!("{kind:?} completed before boot publication: {response}"),
+    }
+    assert!(probe.admitted.lock().unwrap().is_empty());
+    match change {
+        BootChange::Requested => assert!(runtime.model_pack_path.current_snapshot().is_none()),
+        BootChange::Switch => runtime
+            .rebind_native_model_pack(Some(pack.path.clone()))
+            .unwrap(),
+        BootChange::Delete => fs::remove_file(&pack.path).unwrap(),
+    }
+    drop(boot);
+    let response = request.await;
+    server.abort();
+    let admitted = probe.admitted.lock().unwrap();
+    if matches!(change, BootChange::Delete) {
+        assert!(admitted.is_empty());
+        match kind {
+            NativeAdmissionKind::File => assert!(response.starts_with("HTTP/1.1 4"), "{response}"),
+            NativeAdmissionKind::Realtime => assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&response).unwrap()["code"],
+                "startup_config_error",
+                "{response}"
+            ),
+        }
+    } else {
+        let snapshot = runtime.model_pack_path.served_snapshot().unwrap();
+        assert_eq!(snapshot.path(), pack.path);
+        assert_eq!(&*admitted, &[(kind, snapshot)], "{change:?}: {response}");
+    }
 }
 
 fn rt377_native_runtime(pack_path: PathBuf) -> ServerRuntime {
@@ -4567,9 +4705,22 @@ fn rt377_app(runtime: ServerRuntime, home: &std::path::Path) -> axum::Router {
 }
 
 fn rt377_native_multipart(model: &str, transcription_id: Option<&str>) -> (String, Vec<u8>) {
+    native_multipart(model, transcription_id, b"not a real wav")
+}
+
+fn native_multipart(
+    model: &str,
+    transcription_id: Option<&str>,
+    audio: &[u8],
+) -> (String, Vec<u8>) {
     let boundary = "openasr-rt377-boundary";
+    let body = format!(
+        "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"sample.wav\"\r\nContent-Type: audio/wav\r\n\r\n"
+    );
+    let mut bytes = body.into_bytes();
+    bytes.extend_from_slice(audio);
     let mut body = format!(
-        "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"sample.wav\"\r\nContent-Type: audio/wav\r\n\r\nnot a real wav\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n{model}\r\n"
+        "\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n{model}\r\n"
     );
     if let Some(id) = transcription_id {
         body.push_str(&format!(
@@ -4577,10 +4728,8 @@ fn rt377_native_multipart(model: &str, transcription_id: Option<&str>) -> (Strin
         ));
     }
     body.push_str(&format!("--{boundary}--\r\n"));
-    (
-        format!("multipart/form-data; boundary={boundary}"),
-        body.into_bytes(),
-    )
+    bytes.extend_from_slice(body.as_bytes());
+    (format!("multipart/form-data; boundary={boundary}"), bytes)
 }
 
 async fn rt377_post(
@@ -5029,115 +5178,6 @@ async fn rt_377_pending_idle_switch_and_idle_unload_fail_closed_on_deleted_sourc
     );
 }
 
-#[test]
-fn idle_unload_reaper_does_not_clear_served_identity() {
-    let source = include_str!("idle_activity.rs");
-    let spawn = source
-        .split("pub(crate) fn spawn_idle_unload_reaper")
-        .nth(1)
-        .expect("spawn_idle_unload_reaper")
-        .split("#[cfg(test)]")
-        .next()
-        .expect("reaper body");
-    assert!(
-        spawn.contains("unload_idle_native_model_runtime_caches")
-            && spawn.contains("bump_native_unload_generation"),
-        "reaper must evict residency, not served identity: {spawn}"
-    );
-    assert!(
-        !spawn.contains("clear_active") && !spawn.contains("clear_active_native_model"),
-        "idle unload must not clear served identity: {spawn}"
-    );
-}
-
-#[test]
-fn set_default_model_http_stage_does_not_publish_live() {
-    let source = include_str!("routes/models_api.rs");
-    assert!(
-        !source.contains("rebind_native_model_pack"),
-        "production model routes must not restore the legacy path-only rebind"
-    );
-    let owner_impl = source
-        .split("impl<'a> NativeActivationGuard")
-        .nth(1)
-        .expect("NativeActivationGuard impl");
-    let stage = owner_impl
-        .split("fn discard_candidate")
-        .next()
-        .expect("stage precedes discard");
-    assert!(
-        stage.contains("fn stage("),
-        "expected NativeActivationGuard::stage in source audit window"
-    );
-    assert!(
-        !stage.contains("rebind_native_model_pack"),
-        "materialize/stage must not publish live: {stage}"
-    );
-    let set_default = source
-        .split("pub(crate) fn activate_default_model_blocking")
-        .nth(1)
-        .expect("activate_default_model_blocking")
-        .split("struct NativeActivationGuard")
-        .next()
-        .expect("activation body");
-    assert!(
-        set_default.contains(".quote()") && set_default.contains(".reserve(services.as_ref())"),
-        "set_default_model must separate quote observation from broker reservation"
-    );
-    assert!(
-        !set_default.contains("ResolvedExecutionRoute::cpu()"),
-        "set_default_model must not quote a dummy CPU candidate: {set_default}"
-    );
-    assert!(
-        set_default.contains("PackVerifier")
-            && set_default.contains("resolve_default_model_activation"),
-        "set_default_model must quote the pack being activated on its real lane: {set_default}"
-    );
-    let persist_idx = set_default
-        .find("attest_and_commit")
-        .expect("persist/commit must exist");
-    let publish_idx = set_default
-        .find("publish_attested_native_model")
-        .expect("live publication must exist after persist");
-    assert!(
-        persist_idx < publish_idx,
-        "live publication must follow V2 commit, got persist@{persist_idx} publish@{publish_idx}"
-    );
-}
-
-#[test]
-fn spawn_boot_native_warmup_uses_set_default_transaction_entry() {
-    let source = include_str!("realtime/native_worker.rs");
-    let spawn = source
-        .split("pub(crate) fn spawn_boot_native_warmup")
-        .nth(1)
-        .expect("spawn_boot_native_warmup")
-        .split("/// Attest a candidate pack")
-        .next()
-        .expect("spawn_boot_native_warmup body");
-    assert!(
-        spawn.contains("activate_default_model_blocking(")
-            && spawn.contains("ReactivateDurableSelection")
-            && spawn.contains("AttestLaunchPack"),
-        "boot warmup must attest the launch pack via the set-default transaction: {spawn}"
-    );
-    assert!(
-        !spawn.contains("warm_up_default_native_streaming_worker"),
-        "boot warmup must not bypass probe_native_activation: {spawn}"
-    );
-    assert!(
-        !spawn.contains("rebind_native_model_pack")
-            && !spawn.contains("persist_detailed")
-            && !spawn.contains("::PersistSelection"),
-        "boot reactivation must not bypass the attested transaction: {spawn}"
-    );
-    assert!(
-        spawn.contains("ReconcileDurableSelection")
-            && spawn.contains("record.selection_generation"),
-        "changed startup intent must use generation-guarded reconciliation"
-    );
-}
-
 fn write_installed_pack_ref(
     home: &std::path::Path,
     model_id: &str,
@@ -5189,7 +5229,7 @@ async fn devices_endpoint_enumerates_this_daemons_runtime() {
     // point of moving enumeration server-side (a CPU-only desktop shell can no
     // longer under-report a GPU sidecar). It always offers at least Auto + CPU,
     // and the reported default matches Auto's effective target.
-    let response = devices().await.0;
+    let response = devices().await.unwrap().0;
     assert_eq!(response.object, "devices");
     let ids: Vec<_> = response.devices.iter().map(|d| d.id.as_str()).collect();
     assert!(ids.contains(&"auto"), "auto target missing: {ids:?}");
@@ -5733,6 +5773,104 @@ async fn spawn_ggml_backend_boot_log_joins_injected_probe_summary() {
     );
 }
 
+#[test]
+fn devices_yields_while_the_blocking_worker_is_busy() {
+    use futures_util::FutureExt;
+    tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let (entered, wait_for_entry) = tokio::sync::oneshot::channel();
+            let (release, wait_for_release) = std::sync::mpsc::channel();
+            let worker = tokio::task::spawn_blocking(move || {
+                entered.send(()).unwrap();
+                let _ = wait_for_release.recv();
+            });
+            wait_for_entry.await.unwrap();
+            let mut response = std::pin::pin!(devices());
+            assert!(response.as_mut().now_or_never().is_none());
+            release.send(()).unwrap();
+            worker.await.unwrap();
+            assert_eq!(response.await.unwrap().object, "devices");
+        });
+}
+
+#[test]
+fn health_rechecks_changes_without_waiting_for_blocking_work() {
+    tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(check_health_revalidation());
+}
+
+async fn check_health_revalidation() {
+    use std::fs::{self, File, FileTimes};
+    use std::time::SystemTime;
+
+    let _generation_lock = idle_activity::native_unload_generation_test_lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    let pack = write_valid_installed_pack_for_test(temp.path(), "moonshine-tiny", "q8_0", "q8");
+    let runtime = rt377_native_runtime(pack.path.clone());
+    let app = rt377_app(runtime.clone(), temp.path());
+    let slot = &runtime.model_pack_path;
+    idle_activity::mark_native_model_warm(slot.served_snapshot().unwrap().residency_key());
+    // The old handler enters the synchronous resolver before it can respond.
+    // Fail at entry rather than depending on a wall-clock timeout.
+    runtime
+        .model_pack_path
+        .forbid_served_pack_resolution
+        .store(true, Ordering::SeqCst);
+    let mut bytes = fs::read(&pack.path).unwrap();
+    for phase in 0..3 {
+        // Hold the only blocking worker. Neither the device probe nor a
+        // queued pack verifier can finish until the HTTP responses arrive.
+        let (entered, probe_entered) = tokio::sync::oneshot::channel();
+        let (release, probe_release) = std::sync::mpsc::channel();
+        let probe = spawn_ggml_backend_boot_log(move || {
+            entered.send(()).unwrap();
+            let _ = probe_release.recv();
+            "test device probe".to_string()
+        });
+        probe_entered.await.unwrap();
+        if phase == 0 {
+            let (_, health) = issue_376_get_json(app.clone(), "/health").await;
+            assert_eq!(health["model_installed"], true);
+            assert_eq!(health["model_resident"], true);
+            File::options()
+                .write(true)
+                .open(&pack.path)
+                .unwrap()
+                .set_times(
+                    FileTimes::new()
+                        .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000)),
+                )
+                .unwrap();
+        } else if phase == 1 {
+            bytes[0] ^= 0xff;
+            fs::write(&pack.path, &bytes).unwrap();
+        }
+        for _ in 0..3 {
+            let (status, health) = issue_376_get_json(app.clone(), "/health").await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(health["status"], "ok");
+            assert_eq!(health["model_installed"], false);
+            assert_eq!(health["model_resident"], false);
+            assert_eq!(slot.health_recheck.try_lock().is_err(), phase != 2);
+        }
+        release.send(()).unwrap();
+        probe.await.unwrap();
+        drop(slot.health_recheck.lock().await);
+        let (status, health) = issue_376_get_json(app.clone(), "/health").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(health["model_installed"], phase == 0);
+        assert_eq!(health["model_resident"], phase == 0);
+    }
+}
+
 #[tokio::test]
 async fn transcription_control_endpoints_flip_pause_resume_cancel_flags() {
     let temp = tempfile::tempdir().unwrap();
@@ -5904,7 +6042,7 @@ async fn list_pull_jobs_returns_empty_list_when_no_jobs_exist() {
     let temp = tempfile::tempdir().unwrap();
     let distribution = distribution_context_for_test(temp.path());
 
-    let response = list_pull_jobs(Extension(distribution)).await;
+    let response = list_pull_jobs(Extension(distribution)).await.unwrap();
 
     assert!(response.0.jobs.is_empty());
 }
@@ -5943,7 +6081,9 @@ async fn list_pull_jobs_surfaces_persisted_nonterminal_jobs_after_restart_withou
     // construction time, before any request has been served.
     let distribution = distribution_context_for_test(temp.path());
 
-    let response = list_pull_jobs(Extension(distribution.clone())).await;
+    let response = list_pull_jobs(Extension(distribution.clone()))
+        .await
+        .unwrap();
     let jobs = response.0.jobs;
 
     assert_eq!(jobs.len(), 1, "only the non-terminal job should be listed");
@@ -6017,7 +6157,7 @@ async fn load_persisted_pull_jobs_finalizes_pending_control_requests_across_rest
     assert_eq!(paused.control_requested, None);
 
     // The terminal canceled job must no longer count as active work.
-    let jobs = list_pull_jobs(Extension(distribution)).await;
+    let jobs = list_pull_jobs(Extension(distribution)).await.unwrap();
     assert_eq!(jobs.0.jobs.len(), 1);
     assert_eq!(jobs.0.jobs[0].job_id, "pull-pausing");
 }
@@ -6375,7 +6515,9 @@ async fn native_transcribe_accepts_a_real_uploaded_aac_file_past_audio_preparati
     assert_eq!(
         parsed
             .request
-            .input_path
+            .input
+            .file_path()
+            .unwrap()
             .extension()
             .and_then(|extension| extension.to_str()),
         Some("aac"),

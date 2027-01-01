@@ -1,20 +1,10 @@
-//! Load a parakeet-tdt `.oasr` pack into host weights: the FastConformer
-//! encoder stack (the shared `models::fastconformer::weights` skeleton --
-//! BatchNorm fold + optional handling of the checkpoint's missing
-//! attn/conv/FFN biases -- `parakeet_ctc::encoder_weights` also builds on),
-//! the encoder joint projection, and the CPU oracle's prediction-network /
-//! joint tensors (parakeet-tdt-only, no `parakeet_ctc` equivalent). Accelerated
-//! execution binds those latter tensors directly from the verified pack.
-//!
-//! The v3 checkpoint has NO attention/conv/FFN biases (`attention_bias` /
-//! `convolution_bias` false), so the shared graph skips their additions.
+//! Parakeet TDT encoder and predictor weight loading.
 
 use super::runtime_contract::ParakeetTdtExecutionMetadata;
 use crate::ggml_runtime::{GgufTensorDataReadError, GgufTensorDataReader};
 use crate::models::fastconformer;
 use crate::models::fastconformer::FastConformerWeightsError;
 pub(crate) use crate::models::fastconformer::NamedTensor;
-use crate::models::fastconformer::parakeet::Parakeet;
 pub(crate) use crate::models::fastconformer::parakeet::ParakeetEncoderWeights as ParakeetTdtEncoderWeights;
 
 #[derive(Debug, thiserror::Error)]
@@ -169,7 +159,6 @@ pub(crate) fn load_parakeet_tdt_encoder_weights(
         &guard,
         metadata.n_layers,
         metadata.hidden_size,
-        Parakeet::Tdt,
     )?;
     let expected_proj = checked_expectation(
         &weights.weight.name,

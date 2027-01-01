@@ -5,17 +5,15 @@
 //! same ones `qwen::tokenizer::Qwen3AsrTokenizer` wraps) verbatim -- this is a
 //! stock GPT2-style tokenizer, no family-specific merge/byte-mapping logic.
 //!
-//! `from_source_files` (dev/test constructor, reads `vocab.json`/
-//! `merges.txt` directly from an HF source tree) and `from_gguf_metadata`
-//! (production constructor, reads the same `tokenizer.ggml.tokens`/
-//! `tokenizer.ggml.merges` keys `package_import.rs` now writes into the
-//! `.oasr` pack -- mirrors `Qwen3AsrTokenizer::from_gguf_metadata` exactly,
-//! since both wrap the same stock GPT2-BPE shape) produce byte-identical
-//! tokenizers for the same checkpoint.
-
-#![allow(dead_code)]
+//! `from_source_files` (test fixture, reads `vocab.json`/`merges.txt`
+//! directly from an HF source tree) and production `from_preflight` (reads the
+//! `tokenizer.ggml.tokens`/`tokenizer.ggml.merges` keys `package_import.rs`
+//! writes into the `.oasr` pack, mirroring `Qwen3AsrTokenizer` since both wrap
+//! the same stock GPT2-BPE shape) produce byte-identical tokenizers for the
+//! same checkpoint.
 
 use std::collections::BTreeMap;
+#[cfg(test)]
 use std::path::Path;
 
 use crate::NativeAsrError;
@@ -33,12 +31,14 @@ pub(super) const TOKENIZER_GGML_MODEL_VALUE_GPT2: &str = "gpt2";
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum GraniteSpeechTokenizerError {
+    #[cfg(test)]
     #[error("granite-speech tokenizer failed to read '{path}': {source}")]
     Read {
         path: String,
         #[source]
         source: std::io::Error,
     },
+    #[cfg(test)]
     #[error("granite-speech tokenizer failed to parse '{path}': {source}")]
     Parse {
         path: String,
@@ -60,39 +60,15 @@ pub(crate) struct GraniteSpeechTokenizer {
 
 #[derive(Debug, Clone)]
 enum TokenTable {
+    #[cfg(test)]
     Owned(Vec<Option<String>>),
     Preflight(std::sync::Arc<GgufMetadata>),
 }
 
 impl GraniteSpeechTokenizer {
-    pub(crate) fn quoted_retained_system_memory_bytes(
-        metadata: &GgufMetadata,
-    ) -> Result<u64, NativeAsrError> {
-        let tokens = required_metadata_string_array(
-            metadata,
-            TOKENIZER_GGML_TOKENS_KEY,
-            GRANITE_SPEECH_TOKENIZER_FAMILY,
-        )?;
-        let merges = required_metadata_string_array(
-            metadata,
-            TOKENIZER_GGML_MERGES_KEY,
-            GRANITE_SPEECH_TOKENIZER_FAMILY,
-        )?;
-        tokenizer_capacity_from_lengths(tokens, merges, true).map_err(|reason| {
-            NativeAsrError::UnsupportedModelPack {
-                reason: format!("granite-speech tokenizer memory quote failed: {reason}"),
-            }
-        })
-    }
-
     pub(crate) fn retained_system_memory_bytes(&self) -> Result<u64, String> {
         let mut bytes = crate::models::system_memory_owner::SystemMemoryCapacity::default();
-        if let TokenTable::Owned(table) = &self.id_to_token {
-            bytes.add_vec(table, "granite tokenizer id table")?;
-            for token in table.iter().flatten() {
-                bytes.add_string(token, "granite tokenizer id token")?;
-            }
-        }
+
         bytes.add_usize(
             self.token_to_id
                 .len()
@@ -116,10 +92,10 @@ impl GraniteSpeechTokenizer {
         Ok(bytes.finish())
     }
 
-    /// Dev/test constructor: loads `vocab.json` (token -> id) + `merges.txt`
-    /// (BPE merge rules, `#version: ...` header line skipped) directly from
-    /// an HF source checkout. See module doc for why this is not yet the
-    /// GGUF-backed path every other builtin tokenizer uses.
+    /// Test/fixture constructor: loads `vocab.json` (token -> id) +
+    /// `merges.txt` (BPE merge rules, `#version: ...` header line skipped)
+    /// directly from an HF source checkout to cross-check the GGUF pack path.
+    #[cfg(test)]
     pub(crate) fn from_source_files(
         source_root: &Path,
     ) -> Result<Self, GraniteSpeechTokenizerError> {
@@ -198,23 +174,6 @@ impl GraniteSpeechTokenizer {
         })
     }
 
-    /// Production constructor: reads `tokenizer.ggml.tokens`/
-    /// `tokenizer.ggml.merges` from a `.oasr` pack's GGUF metadata (written
-    /// by `package_import.rs`'s `granite_speech_runtime_gguf_metadata`).
-    pub(crate) fn from_gguf_metadata(metadata: &GgufMetadata) -> Result<Self, NativeAsrError> {
-        let (tokens, merges) = Self::validated_gguf_tables(metadata)?;
-        let token_to_id = build_token_to_id(tokens, GRANITE_SPEECH_TOKENIZER_FAMILY)?;
-        let id_to_token =
-            TokenTable::Owned(tokens.iter().map(|token| Some(token.clone())).collect());
-        let merge_rank = build_merge_rank(merges);
-
-        Ok(Self {
-            id_to_token,
-            token_to_id,
-            merge_rank,
-        })
-    }
-
     // The loaded model already retains and charges the dense id table.
     pub(super) fn from_preflight(
         metadata: &std::sync::Arc<GgufMetadata>,
@@ -229,7 +188,7 @@ impl GraniteSpeechTokenizer {
 
     pub(super) fn quoted_index_bytes(metadata: &GgufMetadata) -> Result<u64, String> {
         let (tokens, merges) = Self::validated_gguf_tables(metadata).map_err(|e| e.to_string())?;
-        tokenizer_capacity_from_lengths(tokens, merges, false)
+        tokenizer_capacity_from_lengths(tokens, merges)
     }
 
     // Preflight only needs to inspect the already parsed GGUF metadata. Do
@@ -299,6 +258,7 @@ impl GraniteSpeechTokenizer {
         for &token_id in token_ids {
             let index = token_id as usize;
             let token = match &self.id_to_token {
+                #[cfg(test)]
                 TokenTable::Owned(table) => table.get(index).and_then(Option::as_ref),
                 TokenTable::Preflight(metadata) => metadata
                     .get_string_array(TOKENIZER_GGML_TOKENS_KEY)
@@ -315,28 +275,8 @@ impl GraniteSpeechTokenizer {
     }
 }
 
-fn tokenizer_capacity_from_lengths(
-    tokens: &[String],
-    merges: &[String],
-    owned_table: bool,
-) -> Result<u64, String> {
+fn tokenizer_capacity_from_lengths(tokens: &[String], merges: &[String]) -> Result<u64, String> {
     let mut bytes = crate::models::system_memory_owner::SystemMemoryCapacity::default();
-    if owned_table {
-        bytes.add_usize(
-            tokens
-                .len()
-                .checked_mul(std::mem::size_of::<Option<String>>())
-                .ok_or_else(|| "granite tokenizer id table quote overflowed".to_string())?,
-            "granite tokenizer id table quote",
-        )?;
-        bytes.add_usize(
-            tokens
-                .iter()
-                .try_fold(0usize, |total, token| total.checked_add(token.len()))
-                .ok_or_else(|| "granite tokenizer id strings quote overflowed".to_string())?,
-            "granite tokenizer id strings quote",
-        )?;
-    }
     bytes.add_usize(
         tokens
             .len()

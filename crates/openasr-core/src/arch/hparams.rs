@@ -125,21 +125,6 @@ required_hparams! {
     COHERE_V2_AUDIO_WIN_LENGTH_KEY = "cohere_v2.audio.win_length",
 }
 
-// ── parakeet-ctc (FastConformer-CTC) hparam schema (goal-1) ──────────────────
-pub(crate) static PARAKEET_CTC_HPARAM_SCHEMA: &[&str] = &[
-    "parakeet.n_layers",
-    "parakeet.hidden_size",
-    "parakeet.n_heads",
-    "parakeet.head_dim",
-    "parakeet.ffn_dim",
-    "parakeet.conv_kernel",
-    "parakeet.n_mels",
-    "parakeet.subsampling_factor",
-    "parakeet.subsampling_channels",
-    "parakeet.vocab_size",
-    "ctc.blank_token_id",
-];
-
 // ── parakeet-tdt (FastConformer + Token-and-Duration Transducer) ─────────────
 pub(crate) static PARAKEET_TDT_HPARAM_SCHEMA: &[&str] = &[
     "parakeet-tdt.n_layers",
@@ -363,19 +348,6 @@ pub(crate) static MIMO_ASR_HPARAM_SCHEMA: &[&str] = &[
     "mimo.special.eostm_id",
 ];
 
-// ── wav2vec2-ctc (facebook/wav2vec2-base-960h) hparam schema ─────────────────
-pub(crate) static WAV2VEC2_CTC_HPARAM_SCHEMA: &[&str] = &[
-    "wav2vec2.n_layers",
-    "wav2vec2.hidden_size",
-    "wav2vec2.n_heads",
-    "wav2vec2.head_dim",
-    "wav2vec2.ffn_dim",
-    "wav2vec2.vocab_size",
-    "wav2vec2.num_conv_pos_embeddings",
-    "wav2vec2.num_conv_pos_embedding_groups",
-    "ctc.blank_token_id",
-];
-
 // ── X-ASR Zipformer transducer (GilgameshWind/X-ASR-zh-en) ───────────────────
 pub(crate) static XASR_ZIPFORMER_HPARAM_SCHEMA: &[&str] = &[
     "xasr.num_stacks",
@@ -478,59 +450,4 @@ pub(crate) static GRANITE_SPEECH_HPARAM_SCHEMA: &[&str] = &[
     "granite_speech.decoder.embedding_multiplier",
     "granite_speech.decoder.residual_multiplier",
     "granite_speech.decoder.logits_scaling",
-];
-
-// ── s2t (facebook/s2t-small-librispeech-asr: Speech2Text transformer enc-dec) ─
-pub(crate) const CANARY_ENCODER_LAYERS_KEY: &str = "canary.encoder.n_layers";
-pub(crate) const CANARY_DECODER_LAYERS_KEY: &str = "canary.decoder.n_layers";
-
-pub(crate) static CANARY_HPARAM_SCHEMA: &[&str] = &[
-    CANARY_ENCODER_LAYERS_KEY,
-    "canary.encoder.d_model",
-    "canary.encoder.n_heads",
-    "canary.encoder.ffn_dim",
-    "canary.encoder.conv_channels",
-    "canary.encoder.conv_kernel_size",
-    CANARY_DECODER_LAYERS_KEY,
-    "canary.decoder.d_model",
-    "canary.decoder.n_heads",
-    "canary.decoder.ffn_dim",
-    "canary.vocab_size",
-    "canary.bos_token_id",
-    "canary.pad_token_id",
-    "canary.eos_token_id",
-    "canary.unk_token_id",
-    "canary.max_source_positions",
-    "canary.max_target_positions",
-    "canary.max_generated_tokens",
-];
-
-pub(crate) static S2T_HPARAM_SCHEMA: &[&str] = &[
-    "s2t.encoder.n_layers",
-    "s2t.decoder.n_layers",
-    "s2t.d_model",
-    "s2t.encoder.n_heads",
-    "s2t.decoder.n_heads",
-    "s2t.head_dim",
-    "s2t.encoder.ffn_dim",
-    "s2t.decoder.ffn_dim",
-    "s2t.feature_dim",
-    "s2t.conv_channels",
-    "s2t.conv_kernel_size",
-    "s2t.vocab_size",
-    "s2t.bos_token_id",
-    "s2t.pad_token_id",
-    "s2t.decoder_start_token_id",
-    "s2t.eos_token_id",
-    "s2t.unk_token_id",
-    "s2t.max_source_positions",
-    "s2t.max_target_positions",
-    "s2t.max_generated_tokens",
-    "s2t.encoder_pe_rows",
-    "s2t.decoder_pe_rows",
-    "s2t.audio.sample_rate",
-    "s2t.audio.n_mels",
-    "s2t.audio.frame_length_ms",
-    "s2t.audio.frame_shift_ms",
-    "s2t.audio.fft_size",
 ];

@@ -1,6 +1,6 @@
 //! Shared HF `tokenizer.json` loading for FastConformer importers.
 //!
-//! Parakeet CTC and TDT carry the same BPE tokenizer shape: a model vocab
+//! Parakeet TDT carries a BPE tokenizer shape: a model vocab
 //! keyed by token text plus optional added tokens keyed by their final id.
 //! This module owns only that source-file schema and dense id-order projection;
 //! each importer keeps its own pack metadata and tensor conversion policy.
@@ -87,7 +87,7 @@ mod tests {
         )
         .expect("tokenizer fixture");
         assert_eq!(
-            build_vocab_tokens(&tokenizer, 2, "parakeet-ctc").expect("dense tokens"),
+            build_vocab_tokens(&tokenizer, 2, "parakeet-tdt").expect("dense tokens"),
             vec!["base".to_string(), "<blank>".to_string()]
         );
     }
@@ -98,10 +98,10 @@ mod tests {
             serde_json::from_str(r#"{"model":{"vocab":{"a":0}},"added_tokens":[]}"#)
                 .expect("tokenizer fixture");
         let error =
-            build_vocab_tokens(&tokenizer, 2, "parakeet-ctc").expect_err("missing id must fail");
+            build_vocab_tokens(&tokenizer, 2, "parakeet-tdt").expect_err("missing id must fail");
         assert_eq!(
             error.to_string(),
-            "parakeet-ctc tokenizer is missing token for id 1"
+            "parakeet-tdt tokenizer is missing token for id 1"
         );
     }
 }

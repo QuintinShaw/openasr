@@ -55,7 +55,7 @@
 //! Erring toward anonymous is about the *verdict*; it says nothing about
 //! whether the verdict may be invisible. Every gate above therefore reports
 //! why it refused, as a [`UnnamedSpeaker`] return value rather than only as an
-//! `OPENASR_DIARIZE_DEBUG` line -- see [`naming`](super::naming) for why the
+//! `OPENASR_DIAGNOSTICS=tokens` line -- see [`naming`](super::naming) for why the
 //! three refusal reasons are three different things for a user to do, and why
 //! collapsing them into a bare `SPEAKER_01` reads as a broken feature.
 //! Reporting the reason is explicitly **not** a licence to lower a gate so the
@@ -668,18 +668,20 @@ fn judge_label_evidence(
         }
         let entry =
             LabelEvidence::from_windows(evidence::judge_windows(&embeddings, &spans), scope_index);
-        log_naming_debug(format_args!(
-            "stage=voice-id-evidence label={label} scope={scope_index} planned_windows={planned_windows} embedded_windows={} kept_windows={} kept_seconds={:.2} single_voice={} min_windows={MIN_PURITY_VERDICT_WINDOWS} min_seconds={MIN_NAMING_EVIDENCE_SECONDS:.2} naming_evidence={}",
-            embeddings.len(),
-            entry.kept.len(),
-            entry.kept_seconds,
-            entry.single_voice,
-            if entry.centroid_for_naming().is_some() {
-                "accepted"
-            } else {
-                "refused"
-            },
-        ));
+        if crate::diarize::debug::diarize_debug_enabled() {
+            log_naming_debug(format_args!(
+                "stage=voice-id-evidence label={label} scope={scope_index} planned_windows={planned_windows} embedded_windows={} kept_windows={} kept_seconds={:.2} single_voice={} min_windows={MIN_PURITY_VERDICT_WINDOWS} min_seconds={MIN_NAMING_EVIDENCE_SECONDS:.2} naming_evidence={}",
+                embeddings.len(),
+                entry.kept.len(),
+                entry.kept_seconds,
+                entry.single_voice,
+                if entry.centroid_for_naming().is_some() {
+                    "accepted"
+                } else {
+                    "refused"
+                },
+            ));
+        }
         evidence.insert(label, entry);
     }
     evidence
@@ -1097,7 +1099,7 @@ fn disambiguate_labels_across_scopes(scopes: &mut [SpeakerScope<'_>]) {
     }
 }
 
-/// Trace one naming decision on stderr under the shared `OPENASR_DIARIZE_DEBUG`
+/// Trace one naming decision on stderr under `OPENASR_DIAGNOSTICS=tokens`
 /// gate.
 ///
 /// Every gate in this module is deliberately silent toward the transcript (see
@@ -1110,7 +1112,7 @@ fn log_naming_debug(fields: std::fmt::Arguments<'_>) {
     if !crate::diarize::debug::diarize_debug_enabled() {
         return;
     }
-    eprintln!("openasr_diarize_debug {fields}");
+    crate::stage_timing::log_event("openasr_diarize_debug", fields);
 }
 
 /// The samples one window names, or `None` if the scope's audio does not
@@ -1197,7 +1199,7 @@ mod tests {
         assert_eq!(segments[1].speaker_label.as_deref(), Some("SPEAKER_05"));
     }
 
-    /// The serve-batch contract: two independently decoded scopes both start
+    /// Two independently decoded scopes both start
     /// numbering at one, and those two `SPEAKER_01`s are unrelated. Splitting
     /// them apart is disambiguation's job and happens unconditionally, before
     /// this stage even looks for an embedder -- so the split survives even on
@@ -1307,7 +1309,7 @@ mod tests {
         )
     }
 
-    /// The stitch side of the serve-batch contract: two scopes decoded the same
+    /// At stitch time, two scopes may have decoded the same
     /// voice under their own numbering, and the acoustic evidence is what puts
     /// them back together.
     #[test]
@@ -1553,7 +1555,10 @@ mod tests {
                 ("OPENASR_HOME", Some(dir.path().as_os_str().to_os_string())),
                 (super::super::VOICE_ID_DB_ENV, None),
             ],
-            run,
+            || {
+                crate::prepare_user_data(dir.path()).unwrap();
+                run()
+            },
         )
     }
 

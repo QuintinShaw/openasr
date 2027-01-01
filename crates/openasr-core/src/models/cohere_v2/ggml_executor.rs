@@ -128,7 +128,6 @@ fn transcribe(
     let prepared = executor.prepared.get_or_try_insert_with(
         preflight.runtime_source(),
         PreparedRuntimeQuoteContext {
-            model_architecture: req.selected_family.model_architecture,
             metadata: preflight.metadata(),
             tensor_index: preflight.tensor_index(),
             backend: lane.backend(),
@@ -345,9 +344,6 @@ impl GgmlAsrViewExecutor for CohereV2Executor {
         }
     }
 
-    fn supports_phrase_bias(&self) -> bool {
-        true
-    }
     fn decoder_state_contract(
         &self,
         _family: &GgmlFamilyAdapterDescriptor,

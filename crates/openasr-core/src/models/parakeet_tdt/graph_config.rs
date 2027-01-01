@@ -1,10 +1,22 @@
 use crate::device::execution_route::ExecutionProvider;
+use crate::ggml_runtime::ffi::{GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_Q8_0};
 use crate::ggml_runtime::{GgmlCpuGraphBackend, GgmlCpuGraphConfig};
-pub(super) const V3_Q8_0: &str =
-    "sha256:4416134e5f4d42690ecfe6b2be8c30fcb3186eb5491434195355a1597f497454";
 
-const OPENASR_PARAKEET_TDT_RESIDENT_PREDICTOR_STATE: &str =
-    "OPENASR_PARAKEET_TDT_RESIDENT_PREDICTOR_STATE";
+pub(super) fn supports_cpu_graph(index: &crate::GgufTensorIndex) -> bool {
+    index.tensors().iter().all(|tensor| {
+        matches!(
+            tensor.ggml_type,
+            GGML_TYPE_F32 | GGML_TYPE_F16 | GGML_TYPE_Q8_0
+        )
+    })
+}
+
+pub(super) fn has_q8_encoder(index: &crate::GgufTensorIndex) -> bool {
+    index
+        .tensors()
+        .iter()
+        .any(|tensor| tensor.ggml_type == GGML_TYPE_Q8_0 && tensor.name.starts_with("enc."))
+}
 
 pub(crate) fn parakeet_tdt_encoder_graph_config(
     backend: GgmlCpuGraphBackend,
@@ -31,7 +43,7 @@ pub(super) enum TdtHeadPlan {
 impl TdtHeadPlan {
     pub(super) fn for_request(
         config: GgmlCpuGraphConfig,
-        content_id: &str,
+        q8_encoder: bool,
     ) -> Result<Self, String> {
         let trace = crate::models::native_execution_services::selection_evidence_requested();
         if trace && config.use_scheduler {
@@ -44,22 +56,20 @@ impl TdtHeadPlan {
             Ok(Self::Host)
         } else {
             Ok(Self::Graph {
-                resident: parakeet_tdt_resident_predictor_state(config, content_id),
+                resident: parakeet_tdt_resident_predictor_state(config, q8_encoder),
                 trace,
             })
         }
     }
 }
 
-fn parakeet_tdt_resident_predictor_state(config: GgmlCpuGraphConfig, content_id: &str) -> bool {
-    let raw = std::env::var(OPENASR_PARAKEET_TDT_RESIDENT_PREDICTOR_STATE).ok();
+fn parakeet_tdt_resident_predictor_state(config: GgmlCpuGraphConfig, q8_encoder: bool) -> bool {
     let preference = crate::ggml_runtime::request_backend_override();
     parakeet_tdt_resident_predictor_state_with_inputs(
         config,
         preference.as_ref(),
         crate::models::native_execution_services::current_execution_placement(),
-        raw.as_deref(),
-        content_id,
+        q8_encoder,
     )
 }
 
@@ -67,17 +77,16 @@ fn parakeet_tdt_resident_predictor_state_with_inputs(
     config: GgmlCpuGraphConfig,
     preference: Option<&crate::ggml_runtime::RequestBackendPreference>,
     placement: Option<crate::device::execution_policy::ExecutionPlacement>,
-    raw: Option<&str>,
-    content_id: &str,
+    q8_encoder: bool,
 ) -> bool {
     // A direct Metal predictor shares its submission with the next joint.
     // The standalone joint reads the resident projection after a blank.
     if config.backend == GgmlCpuGraphBackend::Metal && !config.use_scheduler {
         return true;
     }
-    // CUDA's combined submission improved the v3 Q8_0 pack, but not
-    // consistently FP16. Qualify the verified content, not a quant label.
-    let validated_discrete_gpu = matches!(
+    // CUDA's combined submission helped Q8 encoder kernels, but not
+    // consistently FP16. Use the admitted tensor layout, not a pack label.
+    matches!(
         (config.backend, config.use_scheduler, preference, placement),
         (
             GgmlCpuGraphBackend::Gpu,
@@ -85,9 +94,8 @@ fn parakeet_tdt_resident_predictor_state_with_inputs(
             Some(crate::ggml_runtime::RequestBackendPreference::Exact(route)),
             Some(crate::device::execution_policy::ExecutionPlacement::FullDevice),
         ) if route.provider == ExecutionProvider::Vulkan
-            || (route.provider == ExecutionProvider::Cuda && content_id == V3_Q8_0)
-    );
-    validated_discrete_gpu && crate::ggml_runtime::env_toggle_with_raw(None, raw, true)
+            || (route.provider == ExecutionProvider::Cuda && q8_encoder)
+    )
 }
 
 #[cfg(test)]
@@ -117,7 +125,7 @@ mod tests {
         let cpu = GgmlCpuGraphBackend::Cpu;
         let metal = GgmlCpuGraphBackend::Metal;
         let plan = |backend| {
-            TdtHeadPlan::for_request(parakeet_tdt_encoder_graph_config(backend), "fixture").unwrap()
+            TdtHeadPlan::for_request(parakeet_tdt_encoder_graph_config(backend), false).unwrap()
         };
         let receipt = crate::NativeExecutionReceiptCollector::new();
         let scope = install_execution_receipt_collector(Some(receipt.clone()));
@@ -152,11 +160,11 @@ mod tests {
         let receipt = crate::NativeExecutionReceiptCollector::new();
         let _collector = install_execution_receipt_collector(Some(receipt.clone()));
         assert!(parakeet_tdt_encoder_graph_config(gpu).use_scheduler);
-        assert!(TdtHeadPlan::for_request(parakeet_tdt_encoder_graph_config(gpu), V3_Q8_0).is_ok());
+        assert!(TdtHeadPlan::for_request(parakeet_tdt_encoder_graph_config(gpu), true).is_ok());
         receipt.enable_full_graph_trace();
         let config = parakeet_tdt_encoder_graph_config(gpu);
         assert!(config.use_scheduler);
-        assert!(TdtHeadPlan::for_request(config, V3_Q8_0).is_err());
+        assert!(TdtHeadPlan::for_request(config, true).is_err());
     }
 
     #[test]
@@ -177,56 +185,40 @@ mod tests {
             direct_gpu,
             Some(&vulkan),
             Some(ExecutionPlacement::FullDevice),
-            None,
-            "fixture",
+            false,
         ));
-        assert!(!parakeet_tdt_resident_predictor_state_with_inputs(
-            direct_gpu,
-            Some(&vulkan),
-            Some(ExecutionPlacement::FullDevice),
-            Some("0"),
-            "fixture",
-        ));
-
         assert!(!parakeet_tdt_resident_predictor_state_with_inputs(
             direct_gpu,
             Some(&exact_preference(ExecutionProvider::Hip)),
             Some(ExecutionPlacement::FullDevice),
-            None,
-            V3_Q8_0,
+            true,
         ));
         let cuda = exact_preference(ExecutionProvider::Cuda);
         assert!(parakeet_tdt_resident_predictor_state_with_inputs(
             direct_gpu,
             Some(&cuda),
             Some(ExecutionPlacement::FullDevice),
-            None,
-            V3_Q8_0,
+            true,
         ));
-        for (raw, content) in [(Some("0"), V3_Q8_0), (None, "other")] {
-            assert!(!parakeet_tdt_resident_predictor_state_with_inputs(
-                direct_gpu,
-                Some(&cuda),
-                Some(ExecutionPlacement::FullDevice),
-                raw,
-                content,
-            ));
-        }
+        assert!(!parakeet_tdt_resident_predictor_state_with_inputs(
+            direct_gpu,
+            Some(&cuda),
+            Some(ExecutionPlacement::FullDevice),
+            false,
+        ));
         let mut scheduled = direct_gpu;
         scheduled.use_scheduler = true;
         assert!(!parakeet_tdt_resident_predictor_state_with_inputs(
             scheduled,
             Some(&cuda),
             Some(ExecutionPlacement::FullDevice),
-            None,
-            V3_Q8_0,
+            true,
         ));
         assert!(!parakeet_tdt_resident_predictor_state_with_inputs(
             direct_gpu,
             Some(&cuda),
             Some(ExecutionPlacement::Hybrid),
-            None,
-            V3_Q8_0,
+            true,
         ));
     }
 
@@ -236,7 +228,7 @@ mod tests {
             GgmlCpuGraphConfig::runtime_default_for_resolved_backend(GgmlCpuGraphBackend::Metal);
         config.use_scheduler = false;
         assert!(matches!(
-            TdtHeadPlan::for_request(config, "fixture"),
+            TdtHeadPlan::for_request(config, false),
             Ok(TdtHeadPlan::Graph { resident: true, .. })
         ));
         config.use_scheduler = true;
@@ -244,8 +236,7 @@ mod tests {
             config,
             Some(&exact_preference(ExecutionProvider::Metal)),
             Some(ExecutionPlacement::Hybrid),
-            None,
-            "fixture",
+            false,
         ));
     }
 }

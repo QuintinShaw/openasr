@@ -13,6 +13,7 @@ use crate::ggml_runtime::{
     GgufRuntimeSourcePreflight, build_runtime_tensor_reader_from_preflight,
 };
 use crate::models::{
+    frame_sync_streaming_driver::{FrameSyncDecodeState, TransducerStep, TransducerStepExecutor},
     prepared_runtime_cache::PreparedRuntimeQuoteBuilder,
     system_memory_owner::SystemMemoryAllocationQuote,
 };
@@ -141,7 +142,7 @@ pub(super) struct Stream {
     history: Option<History>,
     predictor: Predictor,
     prompt: usize,
-    seen: usize,
+    decode: FrameSyncDecodeState,
     history_start: usize,
     pending_features: Vec<Vec<f32>>,
     blank_run: Vec<f32>,
@@ -160,7 +161,7 @@ impl Stream {
             sub: Subsampling::default(),
             history: None,
             predictor: Predictor::default(),
-            seen: 0,
+            decode: FrameSyncDecodeState::default(),
             history_start: 0,
             pending_features: Vec::new(),
             emitted: false,
@@ -225,18 +226,26 @@ impl Stream {
                 self.history.get_or_insert_with(History::default),
                 &a,
                 self.prompt,
-                self.seen - self.history_start,
+                self.decode.frame - self.history_start,
             )
             .map_err(|e| e.to_string())?;
         let mut labelled = false;
         let mut labels = Vec::new();
         for frame in encoded.chunks_exact(640).take(valid) {
             labels.clear();
-            Self::decode_frame(&mut self.predictor, r, frame, canceled, |id, prob| {
-                labels.push((id, prob));
-            })?;
+            let at = self.decode.frame;
+            decode_frame(
+                &mut self.decode,
+                &mut self.predictor,
+                r,
+                frame,
+                canceled,
+                |id, prob| {
+                    labels.push((id, prob));
+                },
+            )?;
             labelled |= !labels.is_empty();
-            if self.queue_prediction(&labels, active) {
+            if self.queue_prediction(at, &labels, active) {
                 // On language changes the predictor can stay blank despite
                 // sustained speech. Try only uncommitted encoder frames, with
                 // an empty label history. No acoustic frames are recomputed.
@@ -244,15 +253,15 @@ impl Stream {
                 if self.blank_run.len() == RECOVERY_FRAMES * 640 {
                     let mut alt = Predictor::default();
                     let mut replay = Vec::new();
+                    let mut retry = FrameSyncDecodeState::default();
                     for (i, stored) in self.blank_run.chunks_exact(640).enumerate() {
-                        Self::decode_frame(&mut alt, r, stored, canceled, |id, prob| {
-                            replay.push((self.seen + 1 - RECOVERY_FRAMES + i, id, prob))
+                        decode_frame(&mut retry, &mut alt, r, stored, canceled, |id, prob| {
+                            replay.push((at + 1 - RECOVERY_FRAMES + i, id, prob))
                         })?;
                     }
-                    labelled |= self.finish_predictor_retry(&r.tokens, alt, &replay)?;
+                    labelled |= self.finish_predictor_retry(at, &r.tokens, alt, &replay)?;
                 }
             }
-            self.seen += 1;
         }
         // Never replay across a label, silence, an explicit language hint
         // or a short tail. The cheaper predictor-only attempt runs first.
@@ -283,9 +292,10 @@ impl Stream {
         r: &mut Runtime,
         canceled: &dyn Fn() -> bool,
     ) -> Result<bool, String> {
-        let start = self.seen - RECOVERY_FRAMES;
+        let start = self.decode.frame - RECOVERY_FRAMES;
         let mut history = History::default();
         let mut predictor = Predictor::default();
+        let mut retry = FrameSyncDecodeState::default();
         let mut labels = Vec::new();
         for (index, features) in self.pending_features.iter().enumerate() {
             if canceled() {
@@ -297,9 +307,16 @@ impl Stream {
                 .encode(&mut history, features, self.prompt, offset)
                 .map_err(|e| e.to_string())?;
             for (i, frame) in frames.chunks_exact(640).enumerate() {
-                Self::decode_frame(&mut predictor, r, frame, canceled, |id, prob| {
-                    labels.push((start + offset + i, id, prob));
-                })?;
+                decode_frame(
+                    &mut retry,
+                    &mut predictor,
+                    r,
+                    frame,
+                    canceled,
+                    |id, prob| {
+                        labels.push((start + offset + i, id, prob));
+                    },
+                )?;
             }
         }
         let accepted = credible_recovery(&r.tokens, &labels)?;
@@ -330,7 +347,7 @@ impl Stream {
     // A lone SentencePiece space is invisible until the next piece. Defer it
     // across packets so a restart can recover speech just before the space
     // without rewriting any committed text or moving token timestamps.
-    fn queue_prediction(&mut self, labels: &[(u32, f32)], active: bool) -> bool {
+    fn queue_prediction(&mut self, frame: usize, labels: &[(u32, f32)], active: bool) -> bool {
         let eligible = active && self.emitted && self.prompt == 101;
         if eligible {
             if labels.is_empty() {
@@ -340,7 +357,7 @@ impl Stream {
                 && self.pending_boundary.is_none()
                 && !self.blank_run.is_empty()
             {
-                self.pending_boundary = Some((self.seen, *prob));
+                self.pending_boundary = Some((frame, *prob));
                 return true;
             }
         }
@@ -348,13 +365,14 @@ impl Stream {
         self.blank_run.clear();
         self.emitted |= !labels.is_empty();
         for &(id, prob) in labels {
-            self.emit(self.seen, id, prob);
+            self.emit(frame, id, prob);
         }
         false
     }
 
     fn finish_predictor_retry(
         &mut self,
+        frame: usize,
         tokens: &[String],
         alt: Predictor,
         replay: &[Label],
@@ -368,7 +386,7 @@ impl Stream {
                 self.flush_boundary();
                 // Retain exactly the trailing blanks for the ordinary retry.
                 self.blank_run
-                    .drain(..(RECOVERY_FRAMES - (self.seen - at)) * 640);
+                    .drain(..(RECOVERY_FRAMES - (frame - at)) * 640);
                 return Ok(false);
             }
         } else if !credible_recovery(tokens, replay)? {
@@ -392,30 +410,67 @@ impl Stream {
         self.pending_features.clear();
         self.emitted = false;
     }
-    fn decode_frame(
-        predictor: &mut Predictor,
-        r: &mut Runtime,
-        frame: &[f32],
-        canceled: &dyn Fn() -> bool,
-        mut emit: impl FnMut(u32, f32),
+}
+
+struct FrameDecoder<'a, F> {
+    predictor: &'a mut Predictor,
+    runtime: &'a mut Runtime,
+    encoder_frame: &'a [f32],
+    emit: F,
+}
+
+impl<F: FnMut(u32, f32)> TransducerStepExecutor for FrameDecoder<'_, F> {
+    const POLL_EACH_SYMBOL: bool = true;
+
+    fn step(&mut self, _: usize) -> Result<TransducerStep, String> {
+        let (id, probability) = self
+            .predictor
+            .next(
+                &mut self.runtime.runner,
+                &self.runtime.weights,
+                self.encoder_frame,
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(TransducerStep::rnnt(id as u32, probability, BLANK as u32))
+    }
+
+    fn accept_token(
+        &mut self,
+        _: usize,
+        id: u32,
+        probability: f32,
+        _: usize,
     ) -> Result<(), String> {
-        for _ in 0..MAX_SYMBOLS {
-            if canceled() {
-                return Err("transcription canceled".into());
-            }
-            let (label, prob) = predictor
-                .next(&mut r.runner, &r.weights, frame)
-                .map_err(|e| e.to_string())?;
-            if label == BLANK {
-                break;
-            }
-            predictor
-                .update(&mut r.runner, &r.weights, label)
-                .map_err(|e| e.to_string())?;
-            emit(label as u32, prob);
-        }
+        self.predictor
+            .update(&mut self.runtime.runner, &self.runtime.weights, id as usize)
+            .map_err(|e| e.to_string())?;
+        (self.emit)(id, probability);
         Ok(())
     }
+}
+
+fn decode_frame(
+    state: &mut FrameSyncDecodeState,
+    predictor: &mut Predictor,
+    runtime: &mut Runtime,
+    encoder_frame: &[f32],
+    canceled: &dyn Fn() -> bool,
+    emit: impl FnMut(u32, f32),
+) -> Result<(), String> {
+    state
+        .decode(
+            1,
+            MAX_SYMBOLS,
+            &mut FrameDecoder {
+                predictor,
+                runtime,
+                encoder_frame,
+                emit,
+            },
+            canceled,
+            |_| {},
+        )
+        .map_err(|e| e.to_string())
 }
 
 // Exclude low-level dither and isolated impulses. At least two independent
@@ -474,13 +529,11 @@ mod tests {
     }
     fn pending_space() -> Stream {
         let mut s = Stream::new(None).unwrap();
-        assert!(!s.queue_prediction(&[(3, 0.9)], true));
+        assert!(!s.queue_prediction(0, &[(3, 0.9)], true));
         s.blank_run.resize(10 * 640, 1.);
-        s.seen = 11;
-        assert!(s.queue_prediction(&[(WORD_BOUNDARY, 0.6)], true));
+        assert!(s.queue_prediction(11, &[(WORD_BOUNDARY, 0.6)], true));
         assert_eq!(s.ids, [3]);
         s.blank_run.resize(RECOVERY_FRAMES * 640, 2.);
-        s.seen = RECOVERY_FRAMES;
         s
     }
 
@@ -497,7 +550,7 @@ mod tests {
             let mut replay = [9, 9, 12, 15, 18].map(|f| (f, 3, 0.9));
             replay[0].1 = WORD_BOUNDARY;
             assert!(
-                s.finish_predictor_retry(&tokens, Predictor::default(), &replay)
+                s.finish_predictor_retry(RECOVERY_FRAMES, &tokens, Predictor::default(), &replay)
                     .unwrap()
             );
             s.flush_boundary();
@@ -523,7 +576,7 @@ mod tests {
             let mut replay = vec![(start, id, 0.8)];
             replay.extend(frames.map(|f| (f, 3, 0.9)));
             assert!(
-                !s.finish_predictor_retry(&tokens, Predictor::default(), &replay)
+                !s.finish_predictor_retry(RECOVERY_FRAMES, &tokens, Predictor::default(), &replay)
                     .unwrap()
             );
             assert_eq!(s.blank_run, vec![2.; 13 * 640]);
@@ -537,11 +590,11 @@ mod tests {
     #[test]
     fn deferred_space_flushes_before_speech_or_silence_but_not_after_split() {
         let mut s = pending_space();
-        assert!(!s.queue_prediction(&[(3, 0.7)], true));
+        assert!(!s.queue_prediction(RECOVERY_FRAMES, &[(3, 0.7)], true));
         assert_eq!(s.ids, [3, 2, 3]);
         assert_eq!(s.frames, [0, 11, 24]);
         let mut s = pending_space();
-        assert!(!s.queue_prediction(&[], false));
+        assert!(!s.queue_prediction(RECOVERY_FRAMES, &[], false));
         assert_eq!(s.ids, [3, 2]);
         assert!(s.blank_run.is_empty());
         let mut s = pending_space();
@@ -551,7 +604,7 @@ mod tests {
         let mut s = Stream::new(Some("en")).unwrap();
         s.emitted = true;
         s.blank_run.resize(640, 0.);
-        assert!(!s.queue_prediction(&[(WORD_BOUNDARY, 0.8)], true));
+        assert!(!s.queue_prediction(0, &[(WORD_BOUNDARY, 0.8)], true));
         assert_eq!(s.ids, [WORD_BOUNDARY]);
     }
 
@@ -573,13 +626,13 @@ mod tests {
         let mut stream = Stream::new(None).unwrap();
         stream.blank_run.resize(640, 0.);
         stream.pending_features.push(vec![0.; 4352 * WINDOW_FRAMES]);
-        stream.seen = 4;
+        stream.decode.frame = 4;
         stream.history_start = 2;
         stream.emitted = true;
         stream.clear_uncommitted_frames();
         assert!(stream.blank_run.is_empty() && !stream.emitted);
         assert!(stream.pending_features.is_empty());
         assert_eq!(stream.history_start, 2);
-        assert_eq!(stream.seen, 4);
+        assert_eq!(stream.decode.frame, 4);
     }
 }

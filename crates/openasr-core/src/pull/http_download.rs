@@ -96,9 +96,7 @@ pub(super) struct ParsedContentRange {
     total: Option<u64>,
 }
 
-/// Shared by the model-pack single-stream resume path and the backend-pack
-/// downloader ([`super::backend_download::download_backend_file`]): only needs the expected total
-/// size, so it takes that directly rather than a whole `&PullTarget`.
+/// Check that a single-stream resume response covers the requested suffix.
 pub(super) fn resume_content_range_matches(
     expected_size_bytes: u64,
     response: &DownloadResponse,

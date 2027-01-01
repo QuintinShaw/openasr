@@ -23,8 +23,6 @@
 //! golden dumped from the real feature extractor) lives in `parity`'s
 //! `granite_speech_frontend_parity`.
 
-#![allow(dead_code)]
-
 use crate::models::audio_frontend::mel::{FilterbankConfig, MelPointOrder, MelScale, filterbank};
 use crate::models::audio_frontend::{PadMode, StftFramer, hann_window_centered};
 

@@ -1,21 +1,12 @@
+use crate::ggml_runtime::{GgufRuntimeSourcePreflight, build_runtime_tensor_reader_from_preflight};
 #[cfg(test)]
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
-use std::time::{Duration, Instant};
+use std::sync::Arc;
 
-use crate::ggml_runtime::{
-    GgmlCpuGraphBackend, GgufMetadata, GgufRuntimeSourcePreflight, GgufTensorDataReader,
-    build_runtime_tensor_reader_from_preflight,
-};
-use crate::models::native_execution_services::session::{
-    SessionCheckout, SessionPool, SessionPoolLimits,
-};
-use crate::models::native_execution_services::{ExecutionLaneKey, install_resolved_execution_lane};
-use crate::models::runtime_cache_coordinator::PackContentKey;
-use crate::models::system_memory_owner::{
-    SystemMemoryAllocationOutcome, SystemMemoryAllocationQuote,
-    SystemMemoryAllocationTransactionError, SystemMemoryOwner, SystemMemoryOwnerError,
-};
+use crate::models::frame_sync_streaming_driver::FrameSyncDecodeState;
+
+use crate::ggml_runtime::{GgmlCpuGraphBackend, GgufMetadata, GgufTensorDataReader};
+use crate::models::system_memory_owner::{SystemMemoryAllocationQuote, SystemMemoryOwnerError};
 
 use super::decoder::XasrDecoder;
 use super::device_head_graph::XasrDeviceHead;
@@ -25,9 +16,8 @@ use super::encoder_graph::{
 };
 use super::encoder_weights::{XasrEncoderWeights, load_xasr_encoder_weights};
 use super::frontend::{XASR_FINAL_FLUSH_TAIL_PAD_SAMPLES, XasrFbankFeatures, XasrFbankFrontend};
-use super::graph_config::{
-    xasr_zipformer_encoder_graph_config, xasr_zipformer_speculative_blank_batch,
-};
+#[cfg(test)]
+use super::graph_config::xasr_zipformer_encoder_graph_config;
 use super::greedy::{
     DEFAULT_MAX_SYMBOLS_PER_FRAME, DecodeError, XasrGreedyDecodeResult,
     greedy_decode_frames_incremental, greedy_decode_frames_incremental_with_backend,
@@ -40,9 +30,6 @@ use super::tokenizer::XasrZipformerTokenizer;
 use super::weights::{load_xasr_decoder_weights, load_xasr_joiner_weights};
 
 const XASR_ZIPFORMER_STREAMING_WARMUP_FRAMES: usize = 13;
-const XASR_PROFILE_ENV: &str = "OPENASR_XASR_PROFILE";
-const XASR_RUNTIME_ACTOR_CACHE_MAX_IDLE_ENTRIES: usize = 4;
-const XASR_RUNTIME_ACTOR_MAX_INSTANCES_PER_KEY: usize = 4;
 
 /// The CPU host joiner has no ggml output read to bind to a token. Strict
 /// trace requests must execute the graph on the same CPU, never relabel a
@@ -54,7 +41,7 @@ pub(super) enum XasrHeadPlan {
 }
 
 impl XasrHeadPlan {
-    fn for_request(backend: GgmlCpuGraphBackend, speculative_blank_batch: bool) -> Self {
+    pub(super) fn for_request(backend: GgmlCpuGraphBackend, speculative_blank_batch: bool) -> Self {
         if backend == GgmlCpuGraphBackend::Cpu
             && !crate::models::native_execution_services::selection_evidence_requested()
         {
@@ -67,18 +54,6 @@ impl XasrHeadPlan {
     }
 }
 
-/// Freeze both the pack content and the exact joiner before admission.
-pub(super) type XasrRuntimeActorKey = (
-    PackContentKey,
-    ExecutionLaneKey,
-    XasrHeadPlan,
-    crate::StrongFileIdentity,
-);
-pub(super) type XasrRuntimeActorPool =
-    SessionPool<XasrRuntimeActorKey, XasrZipformerPreparedRuntime>;
-pub(super) type XasrRuntimeActor =
-    SessionCheckout<XasrRuntimeActorKey, XasrZipformerPreparedRuntime>;
-
 enum XasrPreparedDecodeBackend {
     Host(Arc<XasrHostDecodeBackend>),
     Device(Box<XasrDeviceHead>),
@@ -89,7 +64,7 @@ struct XasrHostDecodeBackend {
     joiner: XasrJoiner,
 }
 
-// These model-lifetime values are immutable even while two CPU actors decode.
+/// Immutable CPU data shared by all file and streaming sessions for a pack.
 pub(super) struct XasrCpuWeights {
     metadata: Arc<XasrZipformerExecutionMetadata>,
     tokenizer: Arc<XasrZipformerTokenizer>,
@@ -99,13 +74,12 @@ pub(super) struct XasrCpuWeights {
 }
 
 impl XasrCpuWeights {
-    pub(super) fn load(preflight: &GgufRuntimeSourcePreflight) -> Result<Self, String> {
-        let reader = build_runtime_tensor_reader_from_preflight(preflight)
+    pub(super) fn load(proof: &GgufRuntimeSourcePreflight) -> Result<Self, String> {
+        let reader =
+            build_runtime_tensor_reader_from_preflight(proof).map_err(|error| error.to_string())?;
+        let metadata = parse_xasr_zipformer_execution_metadata(proof.metadata())
             .map_err(|error| error.to_string())?;
-        let metadata = parse_xasr_zipformer_execution_metadata(preflight.metadata())
-            .map_err(|error| error.to_string())?;
-        let tokenizer =
-            XasrZipformerTokenizer::from_metadata(preflight.metadata(), metadata.blank_id)?;
+        let tokenizer = XasrZipformerTokenizer::from_metadata(proof.metadata(), metadata.blank_id)?;
         let encoder =
             load_xasr_encoder_weights(&reader, &metadata).map_err(|error| error.to_string())?;
         let (head, head_bytes) = XasrHostDecodeBackend::load(&reader, &metadata)?;
@@ -159,7 +133,7 @@ pub(super) struct XasrZipformerPreparedRuntime {
     tokenizer: Arc<XasrZipformerTokenizer>,
     encoder: XasrZipformerEncoderGraph,
     decode_backend: XasrPreparedDecodeBackend,
-    retained_system_memory_bytes: u64,
+    pub(super) retained_system_memory_bytes: u64,
 }
 
 impl std::fmt::Debug for XasrZipformerPreparedRuntime {
@@ -191,11 +165,6 @@ pub(super) struct HopDecodeOutcome {
     /// False once the loop's break conditions are met and no hop was decoded;
     /// callers stop iterating when this is false.
     pub processed: bool,
-    /// This hop's greedy decode time, so the multi-hop
-    /// [`XasrZipformerPreparedRuntime::decode_available_chunks`] caller can keep
-    /// logging the same aggregate `greedy` profile line it did before the loop
-    /// body was split into this single-step entry point.
-    greedy_elapsed: Duration,
 }
 
 impl HopDecodeOutcome {
@@ -203,7 +172,6 @@ impl HopDecodeOutcome {
         Self {
             new_tokens: 0,
             processed: false,
-            greedy_elapsed: Duration::ZERO,
         }
     }
 }
@@ -219,8 +187,7 @@ pub(super) struct XasrChunkedDecodeState {
     emitted_frames: Vec<usize>,
     /// Joiner softmax probability of each emission, parallel to `emitted`.
     emitted_probabilities: Vec<f32>,
-    encoder_frames: usize,
-    chunk_index: usize,
+    search: FrameSyncDecodeState,
 }
 
 impl XasrChunkedDecodeState {
@@ -233,8 +200,7 @@ impl XasrChunkedDecodeState {
             emitted: Vec::new(),
             emitted_frames: Vec::new(),
             emitted_probabilities: Vec::new(),
-            encoder_frames: 0,
-            chunk_index: 0,
+            search: FrameSyncDecodeState::default(),
         }
     }
 
@@ -281,116 +247,6 @@ impl XasrChunkedDecodeState {
         debug_assert!(dropped_frames <= self.feature_cursor);
         self.feature_cursor = self.feature_cursor.saturating_sub(dropped_frames);
     }
-}
-
-#[cfg(test)]
-pub(super) fn new_runtime_actor_pool() -> XasrRuntimeActorPool {
-    runtime_actor_pool(true)
-}
-
-pub(super) fn runtime_actor_pool(retain_idle: bool) -> XasrRuntimeActorPool {
-    let max_committed_requested_bytes =
-        crate::host::host_available_memory_bytes().unwrap_or(u64::MAX);
-    SessionPool::new(
-        "openasr-xasr-runtime-owner",
-        SessionPoolLimits::new(
-            if retain_idle {
-                XASR_RUNTIME_ACTOR_CACHE_MAX_IDLE_ENTRIES
-            } else {
-                0
-            },
-            max_committed_requested_bytes,
-            XASR_RUNTIME_ACTOR_MAX_INSTANCES_PER_KEY,
-        ),
-    )
-}
-
-struct XasrRuntimeCheckoutPlan {
-    key: XasrRuntimeActorKey,
-    graph_config: crate::ggml_runtime::GgmlCpuGraphConfig,
-}
-
-fn plan_prepared_runtime_checkout(
-    preflight: &GgufRuntimeSourcePreflight,
-    resolved_backend: GgmlCpuGraphBackend,
-    execution_lane: &ExecutionLaneKey,
-) -> Result<XasrRuntimeCheckoutPlan, String> {
-    if execution_lane.backend() != resolved_backend {
-        return Err("xasr runtime lane disagrees with the resolved backend".to_string());
-    }
-    let _lane = install_resolved_execution_lane(execution_lane.clone());
-    let graph_config = xasr_zipformer_encoder_graph_config(resolved_backend);
-    let backend = graph_config.backend;
-    if backend != resolved_backend {
-        return Err("xasr graph configuration changed the candidate-resolved backend".to_string());
-    }
-    let stage_lane = execution_lane.for_stage(backend, execution_lane.placement());
-    let speculative_blank_batch = xasr_zipformer_speculative_blank_batch(backend);
-    Ok(XasrRuntimeCheckoutPlan {
-        key: (
-            PackContentKey::for_runtime_source(&preflight.runtime_source),
-            stage_lane,
-            XasrHeadPlan::for_request(backend, speculative_blank_batch),
-            preflight.runtime_source().strong_file_identity(),
-        ),
-        graph_config,
-    })
-}
-
-pub(super) fn checkout_prepared_runtime(
-    pool: &XasrRuntimeActorPool,
-    preflight: &GgufRuntimeSourcePreflight,
-    resolved_backend: GgmlCpuGraphBackend,
-    execution_lane: &ExecutionLaneKey,
-) -> Result<XasrRuntimeActor, String> {
-    let plan = plan_prepared_runtime_checkout(preflight, resolved_backend, execution_lane)?;
-    let _lane = install_resolved_execution_lane(execution_lane.clone());
-    let head = plan.key.2;
-    let graph_config = plan.graph_config;
-    let preflight = preflight.clone();
-    let pack_content_id = preflight.runtime_source.content_id().to_string();
-    let checkout_profile = xasr_profile_start();
-    let result = pool.checkout_or_try_build_with(
-        plan.key,
-        move || {
-            let reader = build_runtime_tensor_reader_from_preflight(&preflight)
-                .map_err(|error| error.to_string())?;
-            let quote = xasr_runtime_system_memory_quote(
-                &preflight.metadata,
-                reader.tensor_index(),
-                &pack_content_id,
-                head,
-            )
-            .map_err(|error| error.to_string())?;
-            Ok((
-                quote.retained_bytes,
-                (preflight, reader, quote, graph_config, head),
-            ))
-        },
-        |(preflight, reader, quote, graph_config, head)| {
-            match SystemMemoryOwner::try_allocate_transaction(quote, || {
-                let runtime = XasrZipformerPreparedRuntime::from_reader_metadata_with_graph_config(
-                    &reader,
-                    &preflight.metadata,
-                    graph_config,
-                    head,
-                )?;
-                let retained = runtime.retained_system_memory_bytes;
-                Ok(SystemMemoryAllocationOutcome::new(
-                    runtime, retained, retained,
-                ))
-            }) {
-                Ok(owner) => Ok(owner),
-                Err(SystemMemoryAllocationTransactionError::Allocation(reason)) => Err(reason),
-                Err(SystemMemoryAllocationTransactionError::Capacity(error)) => {
-                    Err(error.to_string())
-                }
-            }
-        },
-        |error| error.to_string(),
-    );
-    xasr_profile_log("runtime_checkout", checkout_profile, format_args!(""));
-    result
 }
 
 pub(super) fn xasr_runtime_system_memory_quote(
@@ -551,38 +407,11 @@ pub(super) fn xasr_runtime_system_memory_quote(
 }
 
 impl XasrZipformerPreparedRuntime {
-    pub(super) fn from_reader_metadata(
-        reader: &GgufTensorDataReader,
-        gguf_metadata: &GgufMetadata,
-        backend: GgmlCpuGraphBackend,
-    ) -> Result<Self, String> {
-        let speculative_blank_batch = xasr_zipformer_speculative_blank_batch(backend);
-        Self::from_reader_metadata_with_speculation(
-            reader,
-            gguf_metadata,
-            backend,
-            speculative_blank_batch,
-        )
-    }
-
-    fn from_reader_metadata_with_speculation(
-        reader: &GgufTensorDataReader,
-        gguf_metadata: &GgufMetadata,
-        backend: GgmlCpuGraphBackend,
-        speculative_blank_batch: bool,
-    ) -> Result<Self, String> {
-        let graph_config = xasr_zipformer_encoder_graph_config(backend);
-        Self::from_reader_metadata_with_graph_config(
-            reader,
-            gguf_metadata,
-            graph_config,
-            XasrHeadPlan::for_request(backend, speculative_blank_batch),
-        )
-    }
-
     pub(super) fn from_cpu_weights(
         weights: &XasrCpuWeights,
+        proof: &GgufRuntimeSourcePreflight,
         graph_config: crate::ggml_runtime::GgmlCpuGraphConfig,
+        head: XasrHeadPlan,
     ) -> Result<Self, String> {
         let encoder = XasrZipformerEncoderGraph::new_ggml_cpu_full_encoder(
             Arc::clone(&weights.metadata),
@@ -590,17 +419,32 @@ impl XasrZipformerPreparedRuntime {
             graph_config,
         )
         .map_err(|error| error.to_string())?;
+        let decode_backend = match head {
+            XasrHeadPlan::Host => XasrPreparedDecodeBackend::Host(Arc::clone(&weights.head)),
+            XasrHeadPlan::Graph {
+                speculative_blank_batch,
+            } => {
+                let reader = build_runtime_tensor_reader_from_preflight(proof)
+                    .map_err(|error| error.to_string())?;
+                XasrPreparedDecodeBackend::Device(Box::new(XasrDeviceHead::new(
+                    &reader,
+                    &weights.metadata,
+                    graph_config.backend,
+                    speculative_blank_batch,
+                )?))
+            }
+        };
         Ok(Self {
             metadata: Arc::clone(&weights.metadata),
             tokenizer: Arc::clone(&weights.tokenizer),
             encoder,
-            decode_backend: XasrPreparedDecodeBackend::Host(Arc::clone(&weights.head)),
-            // Shared model data and lazy native graph allocations have separate leases.
+            decode_backend,
+            // The model owns the shared data; native allocations own their leases.
             retained_system_memory_bytes: 0,
         })
     }
 
-    fn from_reader_metadata_with_graph_config(
+    pub(super) fn from_reader_metadata_with_graph_config(
         reader: &GgufTensorDataReader,
         gguf_metadata: &GgufMetadata,
         graph_config: crate::ggml_runtime::GgmlCpuGraphConfig,
@@ -610,10 +454,8 @@ impl XasrZipformerPreparedRuntime {
             parse_xasr_zipformer_execution_metadata(gguf_metadata).map_err(|e| e.to_string())?;
         let tokenizer = XasrZipformerTokenizer::from_metadata(gguf_metadata, metadata.blank_id)?;
         let backend = graph_config.backend;
-        let weights_profile = xasr_profile_start();
         let encoder_weights =
             load_xasr_encoder_weights(reader, &metadata).map_err(|e| e.to_string())?;
-        xasr_profile_log("encoder_weights", weights_profile, format_args!(""));
         let mut retained = crate::models::system_memory_owner::SystemMemoryCapacity::default();
         retained.add(metadata.retained_system_memory_bytes()?, "xasr metadata")?;
         retained.add(tokenizer.retained_system_memory_bytes()?, "xasr tokenizer")?;
@@ -637,10 +479,8 @@ impl XasrZipformerPreparedRuntime {
             XasrHeadPlan::Graph {
                 speculative_blank_batch,
             } => {
-                let head_profile = xasr_profile_start();
                 let device =
                     XasrDeviceHead::new(reader, &metadata, backend, speculative_blank_batch)?;
-                xasr_profile_log("device_head_init", head_profile, format_args!(""));
                 retained.add(
                     device.retained_system_memory_bytes(),
                     "xasr device predictor and joiner",
@@ -658,19 +498,7 @@ impl XasrZipformerPreparedRuntime {
         })
     }
 
-    pub(super) fn transcribe(
-        &mut self,
-        samples: &[f32],
-        is_canceled: &dyn Fn() -> bool,
-        decode_work_progress: Option<&crate::api::backend::WorkProgressObserver>,
-    ) -> Result<XasrGreedyDecodeResult, String> {
-        let features = Self::prepare_features(samples)?;
-        self.transcribe_features(&features, is_canceled, decode_work_progress)
-            .map_err(|e| e.to_string())
-    }
-
     pub(super) fn prepare_features(samples: &[f32]) -> Result<XasrFbankFeatures, String> {
-        let fbank_profile = xasr_profile_start();
         let frontend = XasrFbankFrontend::new();
         // Batch decode is one shot, so the whole input is the final flush:
         // append the tail padding here (the streaming path adds the same
@@ -685,16 +513,9 @@ impl XasrZipformerPreparedRuntime {
             padded = buffer;
             padded.as_slice()
         };
-        let features = frontend
+        frontend
             .features_from_samples(samples)
-            .map_err(|e| e.to_string())?;
-        xasr_profile_log(
-            "fbank",
-            fbank_profile,
-            format_args!("samples={} frames={}", samples.len(), features.n_frames),
-        );
-
-        Ok(features)
+            .map_err(|e| e.to_string())
     }
 
     pub(super) fn transcribe_features(
@@ -703,7 +524,6 @@ impl XasrZipformerPreparedRuntime {
         is_canceled: &dyn Fn() -> bool,
         decode_work_progress: Option<&crate::api::backend::WorkProgressObserver>,
     ) -> Result<XasrGreedyDecodeResult, DecodeError> {
-        let total_profile = xasr_profile_start();
         let mut state = self.new_decode_state();
         self.decode_available_chunks(
             &mut state,
@@ -713,19 +533,11 @@ impl XasrZipformerPreparedRuntime {
             decode_work_progress,
         )?;
         let text = self.decode_text(state.emitted_token_ids())?;
-        xasr_profile_log(
-            "decode_total",
-            total_profile,
-            format_args!(
-                "chunks={} encoder_frames={}",
-                state.chunk_index, state.encoder_frames
-            ),
-        );
         Ok(XasrGreedyDecodeResult {
             token_ids: state.emitted,
             emit_frames: state.emitted_frames,
             emit_probabilities: state.emitted_probabilities,
-            encoder_frames: state.encoder_frames,
+            encoder_frames: state.search.frame,
             text,
         })
     }
@@ -756,7 +568,7 @@ impl XasrZipformerPreparedRuntime {
     /// process-lifetime resident graph -- see `encoder_graph_runner_init` in
     /// `encoder_graph.rs`) has already been initialized. Lets a warm-up test
     /// assert the expensive first-encode cost already happened, instead of
-    /// scraping `OPENASR_XASR_PROFILE` log lines.
+    /// relying on timing.
     #[cfg(test)]
     pub(super) fn encoder_runner_is_initialized(&self) -> bool {
         self.encoder.full_encoder_runner_is_initialized()
@@ -771,8 +583,6 @@ impl XasrZipformerPreparedRuntime {
         decode_work_progress: Option<&crate::api::backend::WorkProgressObserver>,
     ) -> Result<usize, DecodeError> {
         let mut new_tokens = 0usize;
-        let mut greedy_elapsed = Duration::ZERO;
-        let mut processed_chunks = 0usize;
 
         loop {
             let outcome = self.decode_next_chunk(state, features, final_flush, is_canceled)?;
@@ -782,10 +592,6 @@ impl XasrZipformerPreparedRuntime {
             new_tokens = new_tokens
                 .checked_add(outcome.new_tokens)
                 .ok_or_else(|| "xasr emitted token count overflows".to_string())?;
-            greedy_elapsed += outcome.greedy_elapsed;
-            processed_chunks = processed_chunks
-                .checked_add(1)
-                .ok_or_else(|| "xasr processed chunk count overflows".to_string())?;
             if let Some(observer) = decode_work_progress {
                 observer.report(
                     state.feature_cursor.min(features.n_frames),
@@ -794,13 +600,6 @@ impl XasrZipformerPreparedRuntime {
             }
         }
 
-        if processed_chunks > 0 {
-            xasr_profile_log_duration(
-                "greedy",
-                greedy_elapsed,
-                format_args!("chunks={processed_chunks} new_tokens={new_tokens}"),
-            );
-        }
         Ok(new_tokens)
     }
 
@@ -863,7 +662,6 @@ impl XasrZipformerPreparedRuntime {
             )?,
         )
         .map_err(|e| e.to_string())?;
-        let chunk_profile = xasr_profile_start();
         let chunk = self
             .encoder
             .encode_streaming_chunk_from_features(&input, state.encoder_state.as_ref())
@@ -874,27 +672,7 @@ impl XasrZipformerPreparedRuntime {
                 } => DecodeError::Canceled,
                 other => DecodeError::Failed(other.to_string()),
             })?;
-        xasr_profile_log(
-            "encoder_chunk",
-            chunk_profile,
-            format_args!(
-                "chunk={} cursor={} real_frames={} padded_frames={} output_frames={}",
-                state.chunk_index,
-                state.feature_cursor,
-                real_chunk_frames,
-                chunk_input_frames,
-                chunk.output.frames
-            ),
-        );
 
-        // The chunk's emissions index encoder frames from the offset the
-        // stream had before this chunk's output was appended.
-        let chunk_frame_offset = state.encoder_frames;
-        state.encoder_frames = state
-            .encoder_frames
-            .checked_add(chunk.output.frames)
-            .ok_or_else(|| "xasr encoder frame count overflows".to_string())?;
-        let greedy_profile = xasr_profile_start();
         let emitted = match &mut self.decode_backend {
             XasrPreparedDecodeBackend::Host(host) => greedy_decode_frames_incremental(
                 &chunk.output.rows,
@@ -908,7 +686,7 @@ impl XasrZipformerPreparedRuntime {
                 &mut state.emitted,
                 &mut state.emitted_frames,
                 &mut state.emitted_probabilities,
-                chunk_frame_offset,
+                &mut state.search,
                 is_canceled,
             )?,
             XasrPreparedDecodeBackend::Device(device) => {
@@ -923,13 +701,11 @@ impl XasrZipformerPreparedRuntime {
                     &mut state.emitted,
                     &mut state.emitted_frames,
                     &mut state.emitted_probabilities,
-                    chunk_frame_offset,
+                    &mut state.search,
                     is_canceled,
                 )?
             }
         };
-        let greedy_elapsed =
-            greedy_profile.map_or(Duration::ZERO, |started_at| started_at.elapsed());
         state.encoder_state = Some(chunk.state);
         let advance = chunk_hop.min(remaining);
         state.feature_cursor = state
@@ -937,15 +713,10 @@ impl XasrZipformerPreparedRuntime {
             .checked_add(advance)
             .ok_or_else(|| "xasr chunk cursor overflows".to_string())?;
         state.first_chunk = false;
-        state.chunk_index = state
-            .chunk_index
-            .checked_add(1)
-            .ok_or_else(|| "xasr chunk index overflows".to_string())?;
 
         Ok(HopDecodeOutcome {
             new_tokens: emitted,
             processed: true,
-            greedy_elapsed,
         })
     }
 
@@ -1014,124 +785,15 @@ fn feature_chunk_rows(
     Ok(rows)
 }
 
-fn xasr_profile_enabled() -> bool {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| env_truthy(XASR_PROFILE_ENV))
-}
-
-fn env_truthy(name: &str) -> bool {
-    std::env::var_os(name)
-        .and_then(|value| value.into_string().ok())
-        .is_some_and(|value| {
-            let value = value.trim();
-            !value.is_empty()
-                && !value.eq_ignore_ascii_case("0")
-                && !value.eq_ignore_ascii_case("false")
-        })
-}
-
-fn xasr_profile_start() -> Option<Instant> {
-    xasr_profile_enabled().then(Instant::now)
-}
-
-fn xasr_profile_log(stage: &str, started_at: Option<Instant>, detail: std::fmt::Arguments<'_>) {
-    if let Some(started_at) = started_at {
-        xasr_profile_log_duration(stage, started_at.elapsed(), detail);
-    }
-}
-
-fn xasr_profile_log_duration(stage: &str, elapsed: Duration, detail: std::fmt::Arguments<'_>) {
-    if xasr_profile_enabled() {
-        eprintln!(
-            "openasr_xasr_profile stage={stage} elapsed_ms={:.3} {detail}",
-            elapsed.as_secs_f64() * 1000.0
-        );
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn exact_gpu_lane(
-        provider: crate::device::execution_route::ExecutionProvider,
-        stable_id: &str,
-        physical_id: &str,
-    ) -> ExecutionLaneKey {
-        let candidate = crate::device::execution_policy::ExecutionCandidate {
-            device: crate::device::execution_policy::ExecutionDeviceSnapshot {
-                route: crate::device::execution_route::ResolvedExecutionRoute {
-                    provider,
-                    stable_id: stable_id.to_string(),
-                    registry_ordinal: 0,
-                    kind: crate::device::execution_route::RouteDeviceKind::Accelerated,
-                    addressability:
-                        crate::device::execution_route::DeviceAddressability::ExactlyAddressable {
-                            physical_key: crate::device::execution_route::PhysicalResourceKey::new(
-                                physical_id,
-                            )
-                            .expect("physical test id"),
-                        },
-                },
-                ggml_kind: crate::ggml_runtime::GgmlBackendKind::Gpu,
-                memory: None,
-                buffer_alignment: None,
-            },
-            placement: crate::device::execution_policy::ExecutionPlacement::FullDevice,
-        };
-        ExecutionLaneKey::from_candidate(&candidate, GgmlCpuGraphBackend::Gpu)
-            .expect("exact test lane")
-    }
-
-    #[test]
-    fn checkout_plan_uses_request_lane_instead_of_ambient_tls_lane() {
-        let requested = exact_gpu_lane(
-            crate::device::execution_route::ExecutionProvider::Cuda,
-            "CUDA1",
-            "0000:02:00.0",
-        );
-        let ambient = exact_gpu_lane(
-            crate::device::execution_route::ExecutionProvider::Vulkan,
-            "Vulkan0",
-            "0000:03:00.0",
-        );
-        let _ambient = install_resolved_execution_lane(ambient.clone());
-        assert_eq!(
-            crate::models::native_execution_services::current_execution_lane(),
-            Some(ambient.clone())
-        );
-
-        let preflight = crate::models::runtime_preflight::leaked_tiny_runtime_source_preflight();
-        let plan = plan_prepared_runtime_checkout(&preflight, GgmlCpuGraphBackend::Gpu, &requested)
-            .expect("request lane must plan without ambient re-resolution");
-
-        assert_eq!(
-            plan.key.1,
-            requested.for_stage(
-                GgmlCpuGraphBackend::Gpu,
-                crate::device::execution_policy::ExecutionPlacement::FullDevice,
-            )
-        );
-        assert_ne!(plan.key.1, ambient);
-        assert_eq!(
-            crate::models::native_execution_services::current_execution_lane(),
-            Some(ambient)
-        );
-    }
-
     #[test]
     fn strict_cpu_trace_never_reuses_a_host_joiner() {
-        use crate::models::native_execution_services::{
-            current_execution_lane_key, install_execution_receipt_collector,
-        };
-        let preflight = crate::models::runtime_preflight::leaked_tiny_runtime_source_preflight();
+        use crate::models::native_execution_services::install_execution_receipt_collector;
         let backend = GgmlCpuGraphBackend::Cpu;
-        let lane = current_execution_lane_key(backend);
-        let key = || {
-            plan_prepared_runtime_checkout(&preflight, backend, &lane)
-                .unwrap()
-                .key
-        };
+        let key = || XasrHeadPlan::for_request(backend, false);
         let normal = key();
         let receipt = crate::NativeExecutionReceiptCollector::new();
         let _scope = install_execution_receipt_collector(Some(receipt.clone()));
@@ -1152,53 +814,6 @@ mod tests {
         assert_eq!(traced, key());
         drop(_scope);
         assert_eq!(normal, key());
-    }
-
-    fn xasr_test_pack_or_skip(file_name: &str) -> Option<PathBuf> {
-        let pack = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../tmp/xasr-test/out")
-            .join(file_name);
-        if pack.exists() {
-            Some(pack)
-        } else {
-            eprintln!("skipping: xasr pack absent at {}", pack.display());
-            None
-        }
-    }
-
-    #[test]
-    #[ignore = "host-local: requires the X-ASR fp16 pack under tmp/xasr-test/out"]
-    fn idle_unload_clears_the_pool_and_the_next_checkout_rebuilds_cleanly() {
-        let Some(pack) = xasr_test_pack_or_skip("xasr-zh-en-onnx-fp16.oasr") else {
-            return;
-        };
-
-        let resolved_backend = crate::ggml_runtime::GgmlCpuGraphConfig::runtime_default().backend;
-        let preflight = crate::ggml_runtime::load_runtime_source_metadata_and_tensor_index(&pack)
-            .expect("runtime preflight");
-        let pool = new_runtime_actor_pool();
-        let execution_lane =
-            crate::models::native_execution_services::current_execution_lane_key(resolved_backend);
-        let runtime =
-            checkout_prepared_runtime(&pool, &preflight, resolved_backend, &execution_lane)
-                .expect("first checkout must build");
-        drop(runtime);
-        assert_eq!(pool.usage_for_test().0, 1);
-
-        pool.clear();
-        assert_eq!(pool.usage_for_test(), (0, 0));
-
-        let rebuilt =
-            checkout_prepared_runtime(&pool, &preflight, resolved_backend, &execution_lane)
-                .expect("checkout after clear must rebuild");
-        let samples = (0..16_000)
-            .map(|i| (2.0 * std::f32::consts::PI * 440.0 * i as f32 / 16_000.0).sin() * 0.05)
-            .collect::<Vec<_>>();
-        let result = rebuilt
-            .call_mut(move |runtime| runtime.transcribe(&samples, &|| false, None))
-            .expect("rebuilt actor must remain live")
-            .expect("rebuilt runtime must decode");
-        assert!(result.text.is_char_boundary(result.text.len()));
     }
 
     #[test]
@@ -1250,11 +865,12 @@ mod tests {
             .expect("X-ASR resident pack preflight");
         let reader = build_runtime_tensor_reader_from_preflight(&preflight)
             .expect("X-ASR resident pack reader");
-        let mut runtime = XasrZipformerPreparedRuntime::from_reader_metadata_with_speculation(
+        let backend = GgmlCpuGraphBackend::Gpu;
+        let mut runtime = XasrZipformerPreparedRuntime::from_reader_metadata_with_graph_config(
             &reader,
             &preflight.metadata,
-            GgmlCpuGraphBackend::Gpu,
-            true,
+            xasr_zipformer_encoder_graph_config(backend),
+            XasrHeadPlan::for_request(backend, true),
         )
         .expect("X-ASR exact resident runtime");
         let wav = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/jfk.wav");
@@ -1265,8 +881,10 @@ mod tests {
         )
         .expect("JFK fixture should load");
 
+        let features = XasrZipformerPreparedRuntime::prepare_features(&samples)
+            .expect("first X-ASR resident features");
         let first = runtime
-            .transcribe(&samples, &|| false, None)
+            .transcribe_features(&features, &|| false, None)
             .expect("first X-ASR resident request");
         let first_state = runtime
             .encoder
@@ -1284,8 +902,10 @@ mod tests {
             .encoder
             .embed_persistent_graph_for_test()
             .expect("encoder-embed persistent graph must be observable");
+        let features = XasrZipformerPreparedRuntime::prepare_features(&samples)
+            .expect("second X-ASR resident features");
         let second = runtime
-            .transcribe(&samples, &|| false, None)
+            .transcribe_features(&features, &|| false, None)
             .expect("second X-ASR resident request");
         let second_state = runtime
             .encoder

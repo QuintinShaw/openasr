@@ -300,16 +300,12 @@ pub(crate) fn build_dolphin_multilingual_decode_prefix(
 
 /// The exact set of Chinese-dialect recognition codes the `dolphin-cn-dialect-*`
 /// pack family can actually select via a `<REGION>` prompt token -- i.e. the
-/// domain of `dolphin_region_token_for_code` above. Distinct from (and a
-/// strict subset of) the model-agnostic `REGISTERED_DIALECT_CODES` in
-/// `crate::models::language`, which is now a cross-family typo-guard union:
-/// FireRedASR2 (`firered-aed`) and Qwen3-ASR (`qwen`) also advertise
-/// registered dialect codes for their own benchmark-verified recognition
-/// coverage (see the generated family descriptor/inventory), not a selectable
-/// prompt, so the global registry has grown codes this family's
-/// vocab has no `<REGION>` token for. This module's producer-side import
-/// guard and tests pin against THIS list, not the global one, so a future
-/// cross-family dialect addition can never make Dolphin's own picker
+/// domain of `dolphin_region_token_for_code` above. It is a strict subset of
+/// the catalog's cross-family dialect codes: FireRedASR2 (`firered-aed`) and
+/// Qwen3-ASR (`qwen`) also advertise benchmark-verified recognition coverage
+/// for dialects whose prompts this family's vocab has no `<REGION>` token for.
+/// This module's producer-side import guard and tests pin against THIS list so
+/// a future cross-family dialect addition can never make Dolphin's own picker
 /// advertise a region it cannot honor. Kept sorted + de-duplicated; pinned to
 /// `dolphin_region_token_for_code` by a test below.
 pub(crate) const DOLPHIN_CN_DIALECT_CODES: &[&str] = &[
@@ -331,10 +327,10 @@ pub(crate) const DOLPHIN_CN_DIALECT_CODES: &[&str] = &[
 /// The 40 codes `dolphin-small`/`dolphin-base` advertise as their catalog
 /// `languages` override (see `tooling/publish-model/models-core.toml`), kept
 /// in sync by hand with that TOML list -- there is no single Rust source of
-/// truth for a per-model catalog `languages` override, unlike the family-wide
-/// `REGISTERED_DIALECT_CODES`. Used both by the importer's producer-side
-/// guard (`assert_every_advertised_multilingual_code_resolves`) and this
-/// module's own tests.
+/// truth for a per-model catalog `languages` override. Used both by the
+/// importer's producer-side guard
+/// (`assert_every_advertised_multilingual_code_resolves`) and this module's
+/// own tests.
 pub(crate) const DOLPHIN_MULTILINGUAL_CATALOG_LANGUAGES: &[&str] = &[
     "ar", "az", "ba", "bn", "fa", "fil", "gu", "hi", "id", "ja", "jv", "kab", "kk", "km", "ko",
     "ks", "ky", "lo", "mn", "mr", "ms", "my", "ne", "or", "pa", "ps", "ru", "si", "su", "ta", "te",
@@ -499,21 +495,11 @@ mod tests {
     }
 
     #[test]
-    fn dolphin_cn_dialect_codes_are_a_sorted_registered_subset() {
-        // DOLPHIN_CN_DIALECT_CODES must itself be sorted + de-duplicated, and
-        // every code it lists must also be a member of the model-agnostic
-        // `REGISTERED_DIALECT_CODES` (this family's codes are a subset of the
-        // global registry, never codes the global typo-guard doesn't know).
+    fn dolphin_cn_dialect_codes_are_sorted_and_unique() {
         let mut sorted = DOLPHIN_CN_DIALECT_CODES.to_vec();
         sorted.sort_unstable();
         sorted.dedup();
         assert_eq!(sorted.as_slice(), DOLPHIN_CN_DIALECT_CODES);
-        for &code in DOLPHIN_CN_DIALECT_CODES {
-            assert!(
-                crate::models::language::REGISTERED_DIALECT_CODES.contains(&code),
-                "'{code}' is in DOLPHIN_CN_DIALECT_CODES but not the global REGISTERED_DIALECT_CODES"
-            );
-        }
     }
 
     #[test]
@@ -522,8 +508,8 @@ mod tests {
         // that token must exist in the real special-token block -- otherwise the
         // picker would advertise a code the executor cannot honor. Pinned against
         // `DOLPHIN_CN_DIALECT_CODES` (this family's own capability), not the
-        // model-agnostic `REGISTERED_DIALECT_CODES` union -- see that constant's
-        // doc comment for why the two lists diverge.
+        // wider catalog dialect code set -- see that constant's doc comment
+        // for why the lists diverge.
         let vocab = dolphin_special_vocab();
         for &code in DOLPHIN_CN_DIALECT_CODES {
             let region = dolphin_region_token_for_code(code)

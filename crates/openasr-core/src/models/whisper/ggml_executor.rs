@@ -20,7 +20,6 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
-use std::time::Instant;
 
 use thiserror::Error;
 
@@ -30,34 +29,28 @@ use crate::device::execution_route::ExecutionProvider;
 use crate::ggml_runtime::{
     GgmlCpuGraphBackend, GgmlCpuGraphBuilder, GgmlCpuGraphConfig, GgmlCpuGraphError,
     GgmlCpuGraphRunner, GgmlCpuTensor, GgmlDecodeReuseMode, GgmlLoadedTensor,
-    GgmlLoadedWeightBindingIdentity, GgmlLoadedWeightContext, GgmlSelectionEvidenceRef,
-    GgmlStaticTensor, GgmlStaticTensorArena, GgufRuntimeSourcePreflight, HostF16Bits,
-    HostTensorBytes, RequestBackendPreference, request_backend_override,
+    GgmlLoadedWeightContext, GgmlSelectionEvidenceRef, GgmlStaticTensor, GgmlStaticTensorArena,
+    GgufRuntimeSourcePreflight, HostF16Bits, HostTensorBytes, RequestBackendPreference,
+    request_backend_override,
 };
 use crate::models::ggml_asr_executor::{GgmlAsrCarryContext, OfflineBatching, OfflineWeightKey};
 use crate::models::incremental_streaming_driver::{
     STREAMING_PARTIAL_TUNING_WHISPER_SEQ2SEQ, build_seq2seq_streaming_session,
 };
-use crate::models::native_execution_services::session::Stage;
+use crate::models::model_executor::{ModelExecutor, ModelStages, ViewCpu};
+use crate::models::native_execution_services::current_execution_placement;
 use crate::models::native_execution_services::session::{
-    SessionCheckout, SessionError, SessionPool, SessionPoolLimits, call_session_async,
-};
-use crate::models::native_execution_services::{
-    ExecutionLaneKey, current_execution_lane_key, current_execution_placement,
+    LoadedModel, SessionError, SessionPoolLimits, SessionRequest,
 };
 use crate::models::prepared_runtime_cache::{
-    HostNeutralPreparedRuntime, PreparedRuntimeCache, PreparedRuntimeHandle,
-    PreparedRuntimeQuoteBuilder, PreparedRuntimeQuoteContext, SystemMemoryMaterialization,
+    HostNeutralPreparedRuntime, PreparedRuntimeQuoteBuilder, PreparedRuntimeQuoteContext,
+    SystemMemoryMaterialization,
 };
-use crate::models::runtime_cache_coordinator::{PackContentKey, canonical_runtime_cache_path};
 use crate::models::runtime_contract::MetadataContractError;
 use crate::models::runtime_preflight::build_runtime_tensor_reader_from_preflight;
-#[cfg(test)]
-use crate::models::seq2seq_decoder_state::Seq2SeqStateAxis;
-use crate::models::seq2seq_decoder_state::{Seq2SeqDecoderState, Seq2SeqResidentCapacity};
-use crate::models::system_memory_owner::SystemMemoryOwner;
+use crate::models::seq2seq_decoder_state::Seq2SeqDecoderState;
+use crate::models::system_memory_owner::{SystemMemoryAllocationQuote, SystemMemoryOwnerError};
 
-mod cpu;
 use crate::models::tokenizer_component_registry::materialize_builtin_tokenizer_for_architecture;
 use crate::nn::attn::{
     AttentionHeadLayout, AttentionReshapeSteps, AttentionValueMergeSteps,
@@ -67,33 +60,18 @@ use crate::nn::attn::{
 use crate::nn::conv::{
     Conv1dParams, ConvActivation, ConvBlockSteps, apply_conv_1d_bias_activation,
 };
+use crate::nn::decoder::seq2seq_session::{Seq2SeqDecodeSession, Seq2SeqDecoder};
 use crate::nn::decoder::{Seq2SeqReusableDecodeGraph, reusable_decode_graph_supported};
 use crate::nn::half::{f16_bits_to_f32, f32_to_f16_bits};
 use crate::nn::norm::{AffineLayerNormSteps, apply_affine_layer_norm};
 use crate::{
     GgmlAsrExecutionError, GgmlAsrExecutionOptions, GgmlAsrExecutionResult,
     GgmlAsrExecutionViewRequest, GgmlAsrPreparedAudioView, GgmlAsrStreamingExecutor,
-    GgmlAsrStreamingSessionRequest, GgmlAsrViewExecutor, GgmlFamilyAdapterDescriptor,
-    GgmlRuntimeSource, GgufMetadata, GgufTensorDataReader, GgufTensorIndex, NativeAsrSession,
-    Segment, Transcription, WHISPER_GGML_ADAPTER_ID,
+    GgmlAsrStreamingSessionRequest, GgmlAsrViewExecutor, GgmlFamilyAdapterDescriptor, GgufMetadata,
+    GgufTensorDataReader, GgufTensorIndex, NativeAsrSession, Segment, Transcription,
+    WHISPER_GGML_ADAPTER_ID,
 };
-#[cfg(test)]
-use crate::{GgufTensorIndexReadError, read_gguf_tensor_index_from_runtime_source};
 
-use super::batched_decode::{
-    WhisperServeBatchEngineRegistry, WhisperServeBatchJob, shutdown_whisper_serve_batch_engines,
-    submit_whisper_serve_batch_job, whisper_serve_batch_config_from_server_policy,
-    whisper_serve_batch_decode_config,
-};
-#[cfg(test)]
-use super::capacity::WHISPER_MAX_GENERATED_TOKENS as WHISPER_DEFAULT_DECODE_MAX_GENERATED_TOKENS_CAP;
-use super::execution_policy::{
-    whisper_decoder_cross_flash_attention_enabled, whisper_decoder_self_flash_attention_enabled,
-    whisper_encoder_flash_attention_enabled, whisper_parallel_encoder_and_decoder_static_enabled,
-};
-use super::execution_trace::{
-    OPENASR_WHISPER_GGML_TRACE_ENV, WHISPER_GGML_TRACE_DECODE_STEP_INTERVAL, WhisperGgmlTrace,
-};
 use super::ggml_decoder_graph::{
     WhisperDecoderExecutionTensorCache, WhisperDecoderGraphExecutionConfig,
     WhisperDecoderGraphExecutionError, WhisperDecoderGraphExecutionInput,
@@ -141,8 +119,6 @@ use super::mel::{
     WHISPER_CHANNELS, WHISPER_SAMPLE_RATE_HZ, whisper_mel_features_from_prepared_audio_v0,
 };
 use super::runtime_contract::{WhisperGgmlExecutionMetadata, validate_whisper_execution_metadata};
-#[cfg(test)]
-use super::tokenizer::WhisperPrefixSpec;
 use super::{
     WHISPER_LONGFORM_PROMPT_TOKEN_TAIL_LIMIT,
     greedy_decode::{greedy_decode_message, run_whisper_greedy_decode_loop},
@@ -159,9 +135,7 @@ use crate::models::decode_token_history::{
     build_longform_token_history_carry, context_window_budget,
 };
 use crate::models::seq2seq_greedy_decode::{
-    Seq2SeqGreedyDecodeError, Seq2SeqGreedyDecodeResult, Seq2SeqGreedyDecodeStepExecutor,
-    Seq2SeqGreedyDecodeStepInput, Seq2SeqGreedyDecodeStepLogitsOutput,
-    Seq2SeqGreedyDecodeStopReason,
+    Seq2SeqGreedyDecodeError, Seq2SeqGreedyDecodeStepLogitsOutput, Seq2SeqGreedyDecodeStopReason,
 };
 use crate::models::seq2seq_word_timestamps::{
     Seq2SeqTokenTime, seq2seq_word_timestamps_from_generated_tokens,
@@ -176,55 +150,7 @@ const WHISPER_STREAMING_EXECUTOR_ID: &str = "whisper-ggml-snapshot-streaming-exe
 /// (`<|sot|> <|en|> <|transcribe|> <|notimestamps|>`). `.en` checkpoints
 /// (vocab == this value) keep the bare `<|sot|> <|notimestamps|>` prompt.
 pub(crate) const WHISPER_ENGLISH_ONLY_MAX_VOCAB_SIZE: usize = 51_864;
-const WHISPER_DECODER_PERSISTENT_SESSION_POOL_CAPACITY: usize = 8;
-const WHISPER_RUNTIME_ACTOR_MAX_IDLE_ENTRIES: usize = 8;
-const WHISPER_ENCODER_RUNTIME_ACTOR_MAX_INSTANCES_PER_KEY: usize = 2;
-const WHISPER_DECODER_RUNTIME_ACTOR_MAX_INSTANCES_PER_KEY: usize =
-    WHISPER_DECODER_PERSISTENT_SESSION_POOL_CAPACITY;
-const OPENASR_WHISPER_DISABLE_UNIFIED_GPU_RUNTIME: &str =
-    "OPENASR_WHISPER_DISABLE_UNIFIED_GPU_RUNTIME";
-const OPENASR_WHISPER_ENABLE_UNIFIED_GPU_RUNTIME: &str =
-    "OPENASR_WHISPER_ENABLE_UNIFIED_GPU_RUNTIME";
-const OPENASR_WHISPER_DISABLE_GPU_LOADED_F16_WEIGHTS: &str =
-    "OPENASR_WHISPER_DISABLE_GPU_LOADED_F16_WEIGHTS";
 const WHISPER_ENCODER_LAYER_NORM_EPSILON: f32 = 1.0e-5;
-
-fn whisper_can_use_serve_batch(
-    reuse_mode: GgmlDecodeReuseMode,
-    request_options: &GgmlAsrExecutionOptions,
-    backend: GgmlCpuGraphBackend,
-) -> bool {
-    // The batch decoder neither probes language nor collects alignment heads.
-    // Enabling Metal graph reuse must not change either request contract.
-    reusable_decode_graph_supported(reuse_mode)
-        && (backend != GgmlCpuGraphBackend::Metal
-            || (request_options
-                .language
-                .as_deref()
-                .is_some_and(|s| !s.trim().is_empty())
-                && whisper_word_timestamp_mode(request_options)
-                    != WhisperWordTimestampMode::CrossAttention))
-}
-
-/// Only offline, non-batched requests can keep both stages on one owner.
-fn whisper_should_checkout_unified_owner(
-    skip_serve_batch: bool,
-    will_use_serve_batch: bool,
-    unified_enabled: bool,
-) -> bool {
-    !skip_serve_batch && !will_use_serve_batch && unified_enabled
-}
-
-// The CUDA pack binding is thread-local. Retaining short split sessions
-// would pin separate encoder and decoder copies alongside the unified owner.
-fn whisper_retain_sessions(
-    reuse_requested: bool,
-    backend: GgmlCpuGraphBackend,
-    longform: bool,
-    unified_owner: bool,
-) -> bool {
-    reuse_requested && (backend != GgmlCpuGraphBackend::Gpu || longform || unified_owner)
-}
 
 #[derive(Debug, Error)]
 pub enum WhisperGgmlExecutorError {
@@ -241,9 +167,6 @@ pub enum WhisperGgmlExecutorError {
     MelFeatureInputPreparationFailed { reason: String },
     #[error("whisper ggml executor mel feature extraction failed: {reason}")]
     MelFeatureExtractionFailed { reason: String },
-    #[cfg(test)]
-    #[error("whisper ggml executor could not read GGUF tensor index: {source}")]
-    TensorIndexRead { source: GgufTensorIndexReadError },
     #[error("whisper ggml executor tensor materialization failed: {reason}")]
     TensorMaterializationFailed { reason: String },
     #[error("whisper ggml executor missing required GGUF tensor '{name}'")]
@@ -281,24 +204,14 @@ pub enum WhisperGgmlExecutorError {
     DecoderGraphUnsupported { reason: String },
     #[error("whisper ggml executor decoder graph execution failed: {reason}")]
     DecoderGraphExecutionFailed { reason: String },
-    #[error(
-        "whisper ggml executor decoder loop reached max_generated_tokens={max_generated_tokens} before EOT"
-    )]
-    DecoderNoEotBeforeMaxTokens { max_generated_tokens: usize },
     #[error("whisper ggml executor decoder token->text decode failed: {reason}")]
     DecoderInvalidTokenDecode { reason: String },
     #[error("whisper ggml executor {stage} runtime ownership failed: {reason}")]
     RuntimeOwnershipFailed { stage: &'static str, reason: String },
-    /// Carries a transient serve-batch failure (queue full / owner gone / reply
-    /// timeout) through to the `execute` trait boundary so it can become a
-    /// retryable HTTP status instead of a generic 500.
-    #[error("{reason}")]
-    ServeBatchUnavailable { reason: String, retryable: bool },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct WhisperGgmlTensorBinding {
-    tensor_storage_bytes: Option<u64>,
     bindings: WhisperGgufTensorBindings,
 }
 
@@ -437,7 +350,7 @@ pub(super) struct WhisperExecutionOutput {
 struct WhisperEncoderPersistentStaticSession {
     // Field order is load-bearing: resident arenas and loaded bindings must
     // release their backend buffers before the runner releases the backend.
-    resident_weights: Option<WhisperEncoderResidentWeightCache>,
+    resident_weights: WhisperEncoderResidentWeightCache,
     runner: GgmlCpuGraphRunner,
     graph_config: GgmlCpuGraphConfig,
     loaded_f16_weight_mode: WhisperLoadedF16WeightMode,
@@ -455,15 +368,6 @@ impl WhisperEncoderPersistentStaticSession {
                 },
             )
     }
-
-    fn loaded_weight_binding_identity(&self) -> Option<GgmlLoadedWeightBindingIdentity> {
-        self.resident_weights.as_ref().and_then(|weights| {
-            weights
-                ._loaded
-                .as_ref()
-                .map(|loaded| self.runner.loaded_weight_binding_identity(loaded))
-        })
-    }
 }
 
 struct WhisperDecoderPersistentStaticSession {
@@ -476,6 +380,8 @@ struct WhisperDecoderPersistentStaticSession {
     graph_config: GgmlCpuGraphConfig,
     loaded_f16_weight_mode: WhisperLoadedF16WeightMode,
     plan: WhisperDecoderGraphPlan,
+    // The allocation survives request-state replacement; KV strides use it.
+    resident_capacity: crate::models::seq2seq_decoder_state::Seq2SeqResidentCapacity,
     decoder_state: Seq2SeqDecoderState,
 }
 
@@ -485,50 +391,13 @@ enum WhisperLoadedF16WeightMode {
     LoadedView,
 }
 
-/// These actors keep the prepared owner alive. Scope them to the same opened
-/// file as the host views, even when another file has an identical digest.
-type WhisperEncoderPersistentSessionKey = (
-    PackContentKey,
-    crate::StrongFileIdentity,
-    ExecutionLaneKey,
-    WhisperLoadedF16WeightMode,
-);
-type WhisperDecoderPersistentSessionKey = (
-    PackContentKey,
-    crate::StrongFileIdentity,
-    ExecutionLaneKey,
-    Seq2SeqResidentCapacity,
-    WhisperLoadedF16WeightMode,
-);
-type WhisperUnifiedPersistentSessionKey = (
-    PackContentKey,
-    crate::StrongFileIdentity,
-    ExecutionLaneKey,
-    Seq2SeqResidentCapacity,
-    WhisperLoadedF16WeightMode,
-);
-
-type WhisperEncoderRuntimePool =
-    SessionPool<WhisperEncoderPersistentSessionKey, WhisperEncoderRuntimeActorState>;
-type WhisperDecoderRuntimePool =
-    SessionPool<WhisperDecoderPersistentSessionKey, WhisperDecoderRuntimeActorState>;
-type WhisperUnifiedRuntimePool =
-    SessionPool<WhisperUnifiedPersistentSessionKey, WhisperUnifiedRuntimeActorState>;
-type WhisperEncoderRuntimeActor =
-    SessionCheckout<WhisperEncoderPersistentSessionKey, WhisperEncoderRuntimeActorState>;
-type WhisperDecoderRuntimeActor =
-    SessionCheckout<WhisperDecoderPersistentSessionKey, WhisperDecoderRuntimeActorState>;
-type WhisperUnifiedRuntimeActor =
-    SessionCheckout<WhisperUnifiedPersistentSessionKey, WhisperUnifiedRuntimeActorState>;
-
 const WHISPER_DECODER_GRAPH_RUNNER_ID: &str = "whisper-decoder-graph-ggml-v0";
 const WHISPER_ENCODER_PRELUDE_RUNNER_ID: &str = "whisper-cpu-encoder-prelude-ggml-v0";
 
-struct WhisperEncoderRuntimeActorState {
+struct WhisperEncoderStage {
     prelude: Option<WhisperEncoderPreludeCachedRuntime>,
     session: Option<WhisperEncoderPersistentStaticSession>,
-    runner: Arc<dyn WhisperEncoderGraphRunner>,
-    _prepared_owner: PreparedRuntimeHandle<WhisperPreparedRuntime>,
+    runner: WhisperCpuEncoderGraphComputeRunnerV0,
 }
 
 /// Owner-thread resident Whisper encoder prelude.
@@ -777,22 +646,6 @@ impl WhisperEncoderPreludeCachedRuntime {
                 },
             )?;
 
-        if std::env::var_os("OPENASR_WHISPER_GGML_TRACE_PRELUDE").is_some() {
-            let conv2_probe = graph
-                .compute_output_f32(conv2, plan.output_frames * plan.output_hidden_size)
-                .map_err(
-                    |error| WhisperGgmlExecutorError::EncoderPreludeExecutionFailed {
-                        reason: format!("encoder prelude conv2 probe compute failed: {error}"),
-                    },
-                )?;
-            emit_tensor_probe_trace(
-                "prelude_probe",
-                "conv2_transposed",
-                &conv2_probe,
-                plan.output_frames,
-                plan.output_hidden_size,
-            );
-        }
         let output_hidden_f32 = graph
             .compute_output_f32(prelude_output, plan.output_frames * plan.output_hidden_size)
             .map_err(
@@ -809,87 +662,54 @@ impl WhisperEncoderPreludeCachedRuntime {
     }
 }
 
-struct WhisperDecoderRuntimeActorState {
+struct WhisperDecoderStage {
     session: Option<WhisperDecoderPersistentStaticSession>,
-    _prepared_owner: PreparedRuntimeHandle<WhisperPreparedRuntime>,
 }
 
-struct WhisperUnifiedRuntimeActorState {
-    encoder: WhisperEncoderRuntimeActorState,
-    decoder: WhisperDecoderRuntimeActorState,
-}
-
-enum WhisperEncoderResultDelivery {
-    Ready(Result<WhisperEncoderGraphSeamResult, WhisperGgmlExecutorError>),
-    Pending(
-        std::sync::mpsc::Receiver<Result<WhisperEncoderGraphSeamResult, WhisperGgmlExecutorError>>,
-    ),
-}
-
-impl WhisperEncoderResultDelivery {
-    fn receive(self) -> Result<WhisperEncoderGraphSeamResult, WhisperGgmlExecutorError> {
-        match self {
-            Self::Ready(result) => result,
-            Self::Pending(receiver) => {
-                receiver
-                    .recv()
-                    .map_err(|_| WhisperGgmlExecutorError::RuntimeOwnershipFailed {
-                        stage: "decoder",
-                        reason: "encoder result channel closed before delivery".to_string(),
-                    })?
-            }
-        }
-    }
-}
-
-struct WhisperDecoderActorJob {
+struct WhisperDecodeRequest {
     runtime_preflight: GgufRuntimeSourcePreflight,
-    prepared: PreparedRuntimeHandle<WhisperPreparedRuntime>,
     prelude_plan: WhisperEncoderPreludePlan,
     initial_prompt_tokens: Vec<u32>,
     request_options: GgmlAsrExecutionOptions,
-    trace: WhisperGgmlTrace,
     prelude_result: WhisperEncoderPreludeOutput,
     decoder_state: Seq2SeqDecoderState,
     audio_duration: f32,
-    allow_persistent_session_reuse: bool,
     graph_config: GgmlCpuGraphConfig,
     reuse_mode: GgmlDecodeReuseMode,
     loaded_f16_weight_mode: WhisperLoadedF16WeightMode,
     control: Arc<crate::api::backend::TranscriptionControl>,
     decode_work_progress: Option<crate::api::backend::WorkProgressObserver>,
     unstable_decode_text: Option<crate::api::backend::UnstableDecodeTextObserver>,
-    expected_loaded_weight_binding: Option<GgmlLoadedWeightBindingIdentity>,
 }
 
-impl WhisperDecoderActorJob {
+impl WhisperDecodeRequest {
     fn run(
         self,
-        state: &mut WhisperDecoderRuntimeActorState,
-        encoder_delivery: WhisperEncoderResultDelivery,
+        state: &mut WhisperDecoderStage,
+        prepared: &WhisperPreparedRuntime,
+        encoder_result: WhisperEncoderGraphSeamResult,
     ) -> Result<WhisperExecutionOutput, WhisperGgmlExecutorError> {
         let result = (|| {
             let graph_config = self.graph_config;
-            let needs_build = !self.allow_persistent_session_reuse
-                || state.session.as_ref().is_none_or(|session| {
-                    !decoder_persistent_session_matches_runtime(
-                        session,
-                        &self.prepared.execution,
-                        &self.prelude_plan,
-                        self.initial_prompt_tokens.len(),
-                        self.decoder_state,
-                        graph_config,
-                        self.loaded_f16_weight_mode,
-                    )
-                });
-            if needs_build {
-                state.session = Some(build_whisper_decoder_persistent_static_session(
-                    &self.runtime_preflight,
-                    &self.prepared,
+            let needs_build = state.session.as_ref().is_none_or(|session| {
+                !decoder_persistent_session_matches_runtime(
+                    session,
+                    &prepared.execution,
                     &self.prelude_plan,
                     self.initial_prompt_tokens.len(),
                     self.decoder_state,
-                    &self.trace,
+                    graph_config,
+                    self.loaded_f16_weight_mode,
+                )
+            });
+            if needs_build {
+                state.session = None;
+                state.session = Some(build_whisper_decoder_persistent_static_session(
+                    &self.runtime_preflight,
+                    prepared,
+                    &self.prelude_plan,
+                    self.initial_prompt_tokens.len(),
+                    self.decoder_state,
                     graph_config,
                     self.loaded_f16_weight_mode,
                 )?);
@@ -903,105 +723,33 @@ impl WhisperDecoderActorJob {
             // The allocation is keyed by resident capacity, but each request
             // must use its own validated logical schedule, even on a cache hit.
             session.decoder_state = self.decoder_state;
-            if let Some(expected) = self.expected_loaded_weight_binding {
-                let actual = session
-                    .cache
-                    .loaded_weight_binding_identity(&session.runner)
-                    .ok_or_else(|| WhisperGgmlExecutorError::RuntimeOwnershipFailed {
-                        stage: "unified-runtime",
-                        reason: "unified Whisper decoder did not retain a loaded pack binding"
-                            .to_string(),
-                    })?;
-                if actual != expected {
-                    return Err(WhisperGgmlExecutorError::RuntimeOwnershipFailed {
-                        stage: "unified-runtime",
-                        reason: "unified Whisper encoder and decoder did not coalesce their pack-wide loaded-weight binding"
-                            .to_string(),
-                    });
-                }
-            }
-
-            // Build the cross-cache graph while the encoder actor computes its
-            // hidden state. The prepared stage borrows this actor's runner and
-            // therefore never crosses an owner-thread boundary.
-            let prepared_stage = if session
-                .cache
-                .supports_cross_attention_for_plan(&session.plan)
-            {
-                Some(
-                    self.trace
-                        .run_stage("decoder_persistent_cache_prepare", || {
-                            session
-                                .cache
-                                .prepare_cross_attention_stage(&mut session.runner, &session.plan)
-                        })
-                        .map_err(
-                            |error| WhisperGgmlExecutorError::DecoderGraphExecutionFailed {
-                                reason: error.to_string(),
-                            },
-                        )?,
-                )
-            } else {
-                None
-            };
-
-            let encoder_result = encoder_delivery.receive()?;
             let actual_encoder_frames = match &encoder_result {
                 WhisperEncoderGraphSeamResult::GraphExecuted { output_frames, .. } => {
                     *output_frames
                 }
             };
             validate_whisper_decoder_state(
-                &self.prepared.execution,
+                &prepared.execution,
                 self.decoder_state,
                 actual_encoder_frames,
             )?;
 
-            let mut decoder_persistent_cache_populated = false;
-            if let Some(prepared_stage) = prepared_stage {
-                let encoder_hidden_f32 = match &encoder_result {
-                    WhisperEncoderGraphSeamResult::GraphExecuted {
-                        output_hidden_f32, ..
-                    } => output_hidden_f32.as_slice(),
-                };
-                self.trace
-                    .run_stage("decoder_persistent_cache", || {
-                        session.cache.populate_cross_attention_stage_with_prepared(
-                            prepared_stage,
-                            &session.plan,
-                            encoder_hidden_f32,
-                            WhisperDecoderHiddenStateLayout::SequenceHidden,
-                        )
-                    })
-                    .map_err(
-                        |error| WhisperGgmlExecutorError::DecoderGraphExecutionFailed {
-                            reason: error.to_string(),
-                        },
-                    )?;
-                decoder_persistent_cache_populated = true;
-            }
-
             run_whisper_decode_loop(
-                &self.prepared.execution,
+                &prepared.execution,
                 session,
-                &self.prepared.decoder_weights,
-                (
-                    &self.prepared.tokenizer,
-                    self.initial_prompt_tokens.as_slice(),
-                ),
+                &prepared.decoder_weights,
+                (&prepared.tokenizer, self.initial_prompt_tokens.as_slice()),
                 &self.request_options,
                 &self.prelude_result,
                 &encoder_result,
                 self.audio_duration,
-                decoder_persistent_cache_populated,
-                &self.trace,
                 &self.control,
                 self.decode_work_progress.as_ref(),
                 self.unstable_decode_text.as_ref(),
                 self.reuse_mode,
             )
         })();
-        if result.is_err() || !self.allow_persistent_session_reuse {
+        if result.is_err() {
             // Never return partial KV or a failed compute to the idle pool.
             state.session = None;
         } else if let Some(session) = state.session.as_mut() {
@@ -1180,8 +928,6 @@ struct WhisperDecoderStepLogits {
     logits: Vec<f32>,
     greedy_token_hint: Option<u32>,
     last_token_cross_attention_frame_probs: Option<Vec<f32>>,
-    decoder_graph_run_ms: u128,
-    logits_ms: u128,
     compute_evidence: Option<GgmlSelectionEvidenceRef>,
 }
 
@@ -1189,28 +935,6 @@ struct WhisperDecoderStepLogits {
 struct WhisperGeneratedTokenAlignment {
     token_id: u32,
     frame_probs: Vec<f32>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum WhisperDecoderStepPlanCacheStatus {
-    Hit,
-    Miss,
-}
-
-impl WhisperDecoderStepPlanCacheStatus {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Hit => "hit",
-            Self::Miss => "miss",
-        }
-    }
-}
-
-#[derive(Debug, Clone)]
-struct WhisperDecoderStepPlanLookup {
-    plan: Arc<WhisperDecoderGraphPlan>,
-    plan_cache_status: WhisperDecoderStepPlanCacheStatus,
-    plan_build_ms: u128,
 }
 
 impl WhisperEncoderGraphRunner for WhisperCpuEncoderGraphComputeRunnerV0 {
@@ -1232,7 +956,7 @@ impl WhisperEncoderGraphRunner for WhisperCpuEncoderGraphComputeRunnerV0 {
             input.plan,
             input.encoder_hidden_input_f32,
             &mut session.runner,
-            session.resident_weights.as_ref(),
+            Some(&session.resident_weights),
         )
     }
 }
@@ -1291,7 +1015,6 @@ fn run_encoder_graph_with_runner(
         });
     }
 
-    let graph_build_start = Instant::now();
     let encoder_tensor_index = build_encoder_tensor_index(encoder_weights);
     let mut graph = runner.start_graph();
     let mut uploads: Vec<WhisperEncoderGraphUpload<'_>> = Vec::new();
@@ -1310,10 +1033,6 @@ fn run_encoder_graph_with_runner(
         encoder_hidden_input_f32,
         "encoder_hidden_input",
     ));
-    let trace_encoder_layer0 =
-        std::env::var_os("OPENASR_WHISPER_GGML_TRACE_ENCODER_LAYER0").is_some();
-    let mut probe_tensors: Vec<(&'static str, GgmlCpuTensor<'_>)> = Vec::new();
-
     let mut state = hidden;
     for layer_plan in &plan.layers {
         let layer_weights = encoder_weights
@@ -1334,9 +1053,7 @@ fn run_encoder_graph_with_runner(
             WHISPER_ENCODER_LAYER_NORM_EPSILON,
             &layer_plan.self_attn_norm,
         )?;
-        if trace_encoder_layer0 && layer_plan.layer_idx == 0 {
-            probe_tensors.push(("layer0_attn_norm", attn_norm));
-        }
+
         let mut q = apply_encoder_linear_projection(
             &mut graph,
             &mut uploads,
@@ -1354,9 +1071,7 @@ fn run_encoder_graph_with_runner(
             layer_plan.self_attn_q.output_dim,
             "encoder_self_attn_q_bias",
         )?;
-        if trace_encoder_layer0 && layer_plan.layer_idx == 0 {
-            probe_tensors.push(("layer0_q", q));
-        }
+
         let k = apply_encoder_linear_projection(
             &mut graph,
             &mut uploads,
@@ -1385,8 +1100,7 @@ fn run_encoder_graph_with_runner(
 
         let head_dim = plan.output_hidden_size / execution.encoder_attention_heads;
         let attention_scale = 1.0f32 / (head_dim as f32).sqrt();
-        let use_flash_attention = whisper_encoder_flash_attention_enabled()
-            && graph.supports_flash_attn_ext_head_dim(head_dim);
+        let use_flash_attention = graph.supports_flash_attn_ext_head_dim(head_dim);
         let attn_context = if use_flash_attention {
             let use_strided_views = graph_config.backend.is_gpu_class();
             let q = reshape_encoder_projection_to_heads_for_flash(
@@ -1567,33 +1281,10 @@ fn run_encoder_graph_with_runner(
     graph
         .set_output(state)
         .map_err(|error| map_encoder_graph_error("ggml_set_output(state)", error))?;
-    let graph_build_ms = graph_build_start.elapsed().as_millis();
-    let buffer_alloc_start = Instant::now();
     graph
         .prepare_outputs_for_upload(&[state])
         .map_err(|error| map_encoder_graph_error("ggml_prepare_outputs_for_upload", error))?;
-    let buffer_alloc_ms = buffer_alloc_start.elapsed().as_millis();
-    let tensor_set_start = Instant::now();
-    let upload_stats = upload_encoder_graph_inputs(&mut graph, uploads)?;
-    let tensor_set_ms = tensor_set_start.elapsed().as_millis();
-    let upload_ms = buffer_alloc_ms.saturating_add(tensor_set_ms);
-    for (event, tensor) in probe_tensors {
-        let probe = graph
-            .compute_output_f32(tensor, plan.output_frames * plan.output_hidden_size)
-            .map_err(
-                |error| WhisperGgmlExecutorError::EncoderGraphExecutionFailed {
-                    reason: format!("encoder graph probe '{event}' compute failed: {error}"),
-                },
-            )?;
-        emit_tensor_probe_trace(
-            "encoder_layer0_probe",
-            event,
-            &probe,
-            plan.output_frames,
-            plan.output_hidden_size,
-        );
-    }
-    let compute_start = Instant::now();
+    upload_encoder_graph_inputs(&mut graph, uploads)?;
     let hidden_by_seq = graph
         .compute_output_f32(state, plan.output_frames * plan.output_hidden_size)
         .map_err(
@@ -1601,18 +1292,6 @@ fn run_encoder_graph_with_runner(
                 reason: format!("encoder graph compute failed: {error}"),
             },
         )?;
-    let compute_ms = compute_start.elapsed().as_millis();
-    emit_encoder_graph_detail_trace(
-        upload_stats.count,
-        upload_stats.bytes,
-        graph_build_ms,
-        upload_ms,
-        buffer_alloc_ms,
-        tensor_set_ms,
-        compute_ms,
-        graph_build_start.elapsed().as_millis(),
-    );
-
     Ok(WhisperEncoderGraphSeamResult::GraphExecuted {
         runner_id,
         layer_count: plan.layers.len(),
@@ -1725,7 +1404,6 @@ struct WhisperEncoderResidentWeightCache {
     // into and must outlive the graph.
     _loaded: Option<GgmlLoadedWeightContext>,
     loaded_tensors_by_name: HashMap<String, GgmlLoadedTensor>,
-    upload_stats: WhisperEncoderGraphUploadStats,
 }
 
 type EncoderWeightUpload = PersistentTensorUpload<Vec<f32>>;
@@ -2538,12 +2216,7 @@ fn build_encoder_resident_weight_cache(
         "resident_final_norm",
     )?;
 
-    let mut stats = WhisperEncoderGraphUploadStats {
-        count: uploads.len(),
-        bytes: 0,
-    };
     for upload in uploads {
-        stats.bytes = stats.bytes.saturating_add(upload.bytes());
         upload
             .upload(&mut arena)
             .map_err(|(_, error)| map_encoder_graph_error(ENCODER_WEIGHT, error))?;
@@ -2554,7 +2227,6 @@ fn build_encoder_resident_weight_cache(
         tensors_by_name,
         _loaded: loaded_weights,
         loaded_tensors_by_name,
-        upload_stats: stats,
     })
 }
 
@@ -2719,54 +2391,6 @@ fn add_resident_encoder_linear(
     };
     uploads.push(upload);
     Ok(())
-}
-
-fn emit_encoder_graph_detail_trace(
-    upload_count: usize,
-    upload_bytes: usize,
-    graph_build_ms: u128,
-    upload_ms: u128,
-    buffer_alloc_ms: u128,
-    tensor_set_ms: u128,
-    compute_ms: u128,
-    total_ms: u128,
-) {
-    if std::env::var_os(OPENASR_WHISPER_GGML_TRACE_ENV).is_none() {
-        return;
-    }
-    eprintln!(
-        "openasr_whisper_ggml_trace stage=encoder_graph event=detail status=ok upload_count={upload_count} upload_bytes={upload_bytes} graph_build_ms={graph_build_ms} upload_ms={upload_ms} buffer_alloc_ms={buffer_alloc_ms} tensor_set_ms={tensor_set_ms} compute_ms={compute_ms} total_ms={total_ms}"
-    );
-}
-
-fn emit_encoder_resident_weight_trace(upload_count: usize, upload_bytes: usize, total_ms: u128) {
-    if std::env::var_os(OPENASR_WHISPER_GGML_TRACE_ENV).is_none() {
-        return;
-    }
-    eprintln!(
-        "openasr_whisper_ggml_trace stage=encoder_resident_weights event=detail status=ok upload_count={upload_count} upload_bytes={upload_bytes} total_ms={total_ms}"
-    );
-}
-
-fn emit_encoder_resident_weight_cache_reuse_trace() {
-    if std::env::var_os(OPENASR_WHISPER_GGML_TRACE_ENV).is_none() {
-        return;
-    }
-    eprintln!(
-        "openasr_whisper_ggml_trace stage=encoder_resident_weights event=detail status=reused upload_count=0 upload_bytes=0 total_ms=0"
-    );
-}
-
-fn whisper_encoder_resident_weights_enabled() -> bool {
-    // Keep the opt-out as a correctness/perf escape hatch while resident
-    // encoder weights are the default fast path.
-    !matches!(
-        std::env::var("OPENASR_WHISPER_GGML_RESIDENT_ENCODER_WEIGHTS")
-            .ok()
-            .as_deref()
-            .map(str::trim),
-        Some("0") | Some("false") | Some("FALSE") | Some("no") | Some("off")
-    )
 }
 
 fn apply_encoder_affine_layer_norm<'a>(
@@ -3039,22 +2663,6 @@ fn transpose_linear_weight_output_input_to_input_output_u16(
     Ok(transposed)
 }
 
-fn transpose_sequence_hidden_to_hidden_sequence(
-    input: &[f32],
-    frames: usize,
-    hidden: usize,
-) -> Vec<f32> {
-    let mut output = vec![0.0f32; input.len()];
-    for frame_idx in 0..frames {
-        for hidden_idx in 0..hidden {
-            let src = frame_idx * hidden + hidden_idx;
-            let dst = hidden_idx * frames + frame_idx;
-            output[dst] = input[src];
-        }
-    }
-    output
-}
-
 impl WhisperMelFeatureInputProvider for WhisperMelFeatureInputProviderFrontendV0 {
     fn provider_id(&self) -> &'static str {
         "whisper-mel-feature-input-frontend-v0"
@@ -3172,7 +2780,6 @@ fn run_whisper_decoder_step_ggml_v0(
         });
     }
 
-    let graph_run_start = Instant::now();
     let output = run_whisper_decoder_greedy_step_with_cache_and_runner_ggml_v0(
         graph_runner,
         persistent_weights,
@@ -3192,8 +2799,6 @@ fn run_whisper_decoder_step_ggml_v0(
             error,
         )
     })?;
-    let decoder_graph_run_ms = graph_run_start.elapsed().as_millis();
-    let logits_start = Instant::now();
     if output.logits.len() != execution.vocab_size {
         return Err(WhisperGgmlExecutorError::DecoderGraphExecutionFailed {
             reason: format!(
@@ -3208,8 +2813,6 @@ fn run_whisper_decoder_step_ggml_v0(
         logits: output.logits,
         greedy_token_hint: Some(output.greedy_token),
         last_token_cross_attention_frame_probs: output.last_token_cross_attention_frame_probs,
-        decoder_graph_run_ms,
-        logits_ms: logits_start.elapsed().as_millis(),
         compute_evidence: output.compute_evidence,
     })
 }
@@ -3230,16 +2833,7 @@ fn load_whisper_tokenizer(
 }
 
 #[derive(Clone)]
-pub(crate) struct WhisperGgmlExecutor {
-    mel_feature_input_provider: Arc<dyn WhisperMelFeatureInputProvider>,
-    encoder_graph_runner: Arc<dyn WhisperEncoderGraphRunner>,
-    runtime_cache_by_path: PreparedRuntimeCache<WhisperPreparedRuntime>,
-    serve_batch_engines: WhisperServeBatchEngineRegistry,
-    encoder_runtimes: Arc<WhisperEncoderRuntimePool>,
-    decoder_runtimes: Arc<WhisperDecoderRuntimePool>,
-    unified_runtimes: Arc<WhisperUnifiedRuntimePool>,
-    cpu: Arc<cpu::Cache>,
-}
+pub(crate) struct WhisperGgmlExecutor(Arc<ModelExecutor<WhisperStages>>);
 
 impl std::fmt::Debug for WhisperGgmlExecutor {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -3250,82 +2844,123 @@ impl std::fmt::Debug for WhisperGgmlExecutor {
 
 impl Default for WhisperGgmlExecutor {
     fn default() -> Self {
-        let max_committed_requested_bytes =
-            crate::host::host_available_memory_bytes().unwrap_or(u64::MAX);
-        let encoder_limits = SessionPoolLimits::new(
-            WHISPER_RUNTIME_ACTOR_MAX_IDLE_ENTRIES,
-            max_committed_requested_bytes,
-            WHISPER_ENCODER_RUNTIME_ACTOR_MAX_INSTANCES_PER_KEY,
-        );
-        let decoder_limits = SessionPoolLimits::new(
-            WHISPER_RUNTIME_ACTOR_MAX_IDLE_ENTRIES,
-            max_committed_requested_bytes,
-            WHISPER_DECODER_RUNTIME_ACTOR_MAX_INSTANCES_PER_KEY,
-        );
-        Self {
-            mel_feature_input_provider: Arc::new(WhisperMelFeatureInputProviderFrontendV0),
-            encoder_graph_runner: Arc::new(WhisperCpuEncoderGraphComputeRunnerV0),
-            runtime_cache_by_path: PreparedRuntimeCache::default(),
-            serve_batch_engines: WhisperServeBatchEngineRegistry::default(),
-            encoder_runtimes: Arc::new(SessionPool::new(
-                "openasr-whisper-encoder-owner",
-                encoder_limits,
-            )),
-            decoder_runtimes: Arc::new(SessionPool::new(
-                "openasr-whisper-decoder-owner",
-                decoder_limits,
-            )),
-            cpu: Arc::new(cpu::Cache::new(encoder_limits)),
-            unified_runtimes: Arc::new(SessionPool::new(
-                "openasr-whisper-unified-owner",
-                encoder_limits,
-            )),
+        let bytes = crate::host::host_available_memory_bytes().unwrap_or(u64::MAX);
+        Self(Arc::new(ModelExecutor::new(
+            "openasr-whisper-owner",
+            SessionPoolLimits::new(8, bytes, 2),
+        )))
+    }
+}
+
+impl From<SessionError> for WhisperGgmlExecutorError {
+    fn from(error: SessionError) -> Self {
+        Self::RuntimeOwnershipFailed {
+            stage: "seq2seq",
+            reason: error.to_string(),
         }
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct WhisperUnifiedRuntimeGeometry {
-    decoder_layers: usize,
-    decoder_hidden_size: usize,
-    tensor_storage_bytes: Option<u64>,
-}
+impl HostNeutralPreparedRuntime for LoadedModel<WhisperPreparedRuntime> {
+    const RETAINS_SOURCE_MAPPING: bool = true;
 
-const WHISPER_CUDA_UNIFIED_MIN_TENSOR_STORAGE_BYTES: u64 = 1_536 * 1024 * 1024;
-
-impl WhisperUnifiedRuntimeGeometry {
-    fn from_runtime(runtime: &WhisperPreparedRuntime) -> Self {
-        Self {
-            decoder_layers: runtime.execution.decoder_layers,
-            decoder_hidden_size: runtime.execution.decoder_hidden_size,
-            tensor_storage_bytes: runtime.tensor_binding.tensor_storage_bytes,
-        }
-    }
-
-    fn favors_cuda_unified_runtime(self) -> bool {
-        // The trusted GGUF execution contract distinguishes the measured
-        // large geometry (32 x 1280) from medium (24 x 1024). Within that
-        // geometry, sharing one sufficiently large pack binding reduces both
-        // latency and device high-water, while the compact q4 tensor payload
-        // remains faster with parallel split owners. Keep all three measured
-        // physical facts in the policy: no model ID, quant tag, or device name
-        // participates, and an overflowed payload sum stays conservative.
-        self.decoder_layers >= 32
-            && self.decoder_hidden_size >= 1280
-            && self
-                .tensor_storage_bytes
-                .is_some_and(|bytes| bytes >= WHISPER_CUDA_UNIFIED_MIN_TENSOR_STORAGE_BYTES)
+    fn system_memory_quote(
+        context: PreparedRuntimeQuoteContext<'_>,
+        id: &str,
+    ) -> Result<SystemMemoryAllocationQuote, SystemMemoryOwnerError> {
+        let prepared = WhisperPreparedRuntime::system_memory_quote(context, id)?;
+        let capacity =
+            |reason| SystemMemoryOwnerError::capacity_failure("whisper model binding", reason);
+        let proof =
+            Self::binding_bytes(context.metadata, context.tensor_index, id).map_err(capacity)?;
+        let total = |bytes: u64| {
+            bytes
+                .checked_add(proof)
+                .ok_or_else(|| capacity("model size overflow".into()))
+        };
+        SystemMemoryAllocationQuote::new(
+            format!("whisper-model:{id}"),
+            total(prepared.peak_bytes)?,
+            total(prepared.retained_bytes)?,
+        )
     }
 }
 
-fn prefer_shared_cuda_weights(
-    unified_enabled: bool,
-    provider: Option<ExecutionProvider>,
-    geometry: WhisperUnifiedRuntimeGeometry,
-) -> bool {
-    unified_enabled
-        && provider == Some(ExecutionProvider::Cuda)
-        && geometry.favors_cuda_unified_runtime()
+impl SystemMemoryMaterialization for LoadedModel<WhisperPreparedRuntime> {
+    fn retained_system_memory_bytes(&self) -> Result<u64, String> {
+        let proof = &self.preflight;
+        Self::binding_bytes(
+            proof.metadata(),
+            proof.tensor_index(),
+            proof.runtime_source().content_id(),
+        )?
+        .checked_add(self.weights.retained_system_memory_bytes()?)
+        .ok_or_else(|| "whisper model size overflow".into())
+    }
+}
+
+struct WhisperStages {
+    discrete_device: bool,
+}
+
+impl ModelStages for WhisperStages {
+    type ModelData = WhisperPreparedRuntime;
+    type Encoder = WhisperEncoderStage;
+    type Decoder = WhisperDecoderStage;
+    type Error = WhisperGgmlExecutorError;
+
+    fn load_model(
+        proof: &GgufRuntimeSourcePreflight,
+        _: GgmlCpuGraphBackend,
+    ) -> Result<Self::ModelData, Self::Error> {
+        build_whisper_prepared_runtime(proof)
+    }
+
+    fn build_encoder(
+        &self,
+        _: &LoadedModel<Self::ModelData>,
+    ) -> Result<Self::Encoder, Self::Error> {
+        Ok(WhisperEncoderStage {
+            prelude: None,
+            session: None,
+            runner: WhisperCpuEncoderGraphComputeRunnerV0,
+        })
+    }
+
+    fn build_decoder(
+        &self,
+        _: &LoadedModel<Self::ModelData>,
+    ) -> Result<Self::Decoder, Self::Error> {
+        Ok(WhisperDecoderStage { session: None })
+    }
+
+    fn decoder_quote(
+        &self,
+        model: &LoadedModel<Self::ModelData>,
+    ) -> Result<SystemMemoryAllocationQuote, Self::Error> {
+        let proof = &model.preflight;
+        // The native runners admit their buffers when the first shapes are known.
+        let bytes = (size_of::<WhisperEncoderStage>() + size_of::<WhisperDecoderStage>()) as u64;
+        SystemMemoryAllocationQuote::new(
+            format!("whisper-stages:{}", proof.runtime_source().content_id()),
+            bytes,
+            bytes,
+        )
+        .map_err(|error| {
+            SessionError::PoolFailure {
+                reason: error.to_string(),
+            }
+            .into()
+        })
+    }
+
+    fn decoder_bytes(_: &Self::Decoder) -> Result<u64, String> {
+        Ok((size_of::<WhisperEncoderStage>() + size_of::<WhisperDecoderStage>()) as u64)
+    }
+
+    fn max_sessions(&self) -> usize {
+        if self.discrete_device { 1 } else { 2 }
+    }
 }
 
 fn whisper_loaded_f16_weight_mode(
@@ -3335,14 +2970,11 @@ fn whisper_loaded_f16_weight_mode(
     encoder: GgmlCpuGraphConfig,
     decoder: GgmlCpuGraphConfig,
     tensor_types: impl Iterator<Item = i32>,
-    disable_gpu_raw: Option<&str>,
 ) -> WhisperLoadedF16WeightMode {
     use crate::ggml_runtime::{GGML_TYPE_F16, GGML_TYPE_F32};
     use WhisperLoadedF16WeightMode::{ArenaCopy, LoadedView};
 
-    let direct_device = placement == Some(ExecutionPlacement::FullDevice)
-        && !encoder.use_scheduler
-        && crate::ggml_runtime::env_toggle_with_raw(disable_gpu_raw, None, true);
+    let direct_device = placement == Some(ExecutionPlacement::FullDevice) && !encoder.use_scheduler;
     if backend != encoder.backend {
         return ArenaCopy;
     }
@@ -3385,186 +3017,8 @@ fn whisper_loaded_f16_weight_mode(
     if has_f16 { LoadedView } else { ArenaCopy }
 }
 
-fn whisper_unified_runtime_enabled_with_override(
-    backend: GgmlCpuGraphBackend,
-    backend_preference: Option<&RequestBackendPreference>,
-    placement: Option<ExecutionPlacement>,
-    encoder_config: GgmlCpuGraphConfig,
-    decoder_config: GgmlCpuGraphConfig,
-    geometry: WhisperUnifiedRuntimeGeometry,
-    allow_persistent_session_reuse: bool,
-    disable_raw: Option<&str>,
-    enable_raw: Option<&str>,
-) -> bool {
-    let exact_provider = crate::ggml_runtime::proven_discrete_gpu_provider(backend_preference);
-    let default_enabled = matches!(exact_provider, Some(ExecutionProvider::Vulkan))
-        || (matches!(
-            exact_provider,
-            Some(ExecutionProvider::Cuda | ExecutionProvider::Hip)
-        ) && (allow_persistent_session_reuse || geometry.favors_cuda_unified_runtime()));
-    let enabled =
-        crate::ggml_runtime::env_toggle_with_raw(disable_raw, enable_raw, default_enabled);
-    enabled
-        && backend == GgmlCpuGraphBackend::Gpu
-        && encoder_config.backend == GgmlCpuGraphBackend::Gpu
-        && decoder_config.backend == GgmlCpuGraphBackend::Gpu
-        && !encoder_config.use_scheduler
-        && !decoder_config.use_scheduler
-        && placement == Some(ExecutionPlacement::FullDevice)
-        && crate::ggml_runtime::exact_discrete_gpu_unified_owner_is_proven(backend_preference)
-}
-
-fn whisper_unified_runtime_enabled(
-    backend: GgmlCpuGraphBackend,
-    decoder_placement_policy: WhisperDecoderPlacementPolicy,
-    runtime: &WhisperPreparedRuntime,
-    allow_persistent_session_reuse: bool,
-) -> bool {
-    whisper_unified_runtime_enabled_with_override(
-        backend,
-        request_backend_override().as_ref(),
-        current_execution_placement(),
-        whisper_encoder_graph_config(backend),
-        whisper_decoder_graph_config(backend, decoder_placement_policy),
-        WhisperUnifiedRuntimeGeometry::from_runtime(runtime),
-        allow_persistent_session_reuse,
-        std::env::var(OPENASR_WHISPER_DISABLE_UNIFIED_GPU_RUNTIME)
-            .ok()
-            .as_deref(),
-        std::env::var(OPENASR_WHISPER_ENABLE_UNIFIED_GPU_RUNTIME)
-            .ok()
-            .as_deref(),
-    )
-}
-
-fn map_whisper_actor_error(stage: &'static str, error: SessionError) -> WhisperGgmlExecutorError {
-    WhisperGgmlExecutorError::RuntimeOwnershipFailed {
-        stage,
-        reason: error.to_string(),
-    }
-}
-
-fn checkout_whisper_encoder_runtime(
-    pool: &WhisperEncoderRuntimePool,
-    runtime_source: &GgmlRuntimeSource,
-    prepared: PreparedRuntimeHandle<WhisperPreparedRuntime>,
-    runner: Arc<dyn WhisperEncoderGraphRunner>,
-    backend: GgmlCpuGraphBackend,
-    loaded_f16_weight_mode: WhisperLoadedF16WeightMode,
-) -> Result<WhisperEncoderRuntimeActor, WhisperGgmlExecutorError> {
-    let key = (
-        PackContentKey::for_runtime_source(runtime_source),
-        runtime_source.strong_file_identity(),
-        current_execution_lane_key(whisper_encoder_graph_config(backend).backend),
-        loaded_f16_weight_mode,
-    );
-    pool.checkout_or_try_build_with(
-        key,
-        move || Ok((0, (prepared, runner))),
-        move |(prepared, runner)| {
-            // The actor state has no separately retained host payload to quote.
-            // Any cached prelude metadata context owns its exact SystemMemory
-            // lease, and its static backend arena owns a broker-admitted native
-            // allocation, so charging either here would double-account it.
-            Ok(SystemMemoryOwner::without_allocation(
-                WhisperEncoderRuntimeActorState {
-                    prelude: None,
-                    session: None,
-                    runner,
-                    _prepared_owner: prepared,
-                },
-            ))
-        },
-        |error| map_whisper_actor_error("encoder", error),
-    )
-}
-
-fn checkout_whisper_decoder_runtime(
-    pool: &WhisperDecoderRuntimePool,
-    runtime_source: &GgmlRuntimeSource,
-    prepared: PreparedRuntimeHandle<WhisperPreparedRuntime>,
-    decoder_state: Seq2SeqDecoderState,
-    backend: GgmlCpuGraphBackend,
-    decoder_placement_policy: WhisperDecoderPlacementPolicy,
-    loaded_f16_weight_mode: WhisperLoadedF16WeightMode,
-) -> Result<WhisperDecoderRuntimeActor, WhisperGgmlExecutorError> {
-    let key = (
-        PackContentKey::for_runtime_source(runtime_source),
-        runtime_source.strong_file_identity(),
-        current_execution_lane_key(
-            whisper_decoder_graph_config(backend, decoder_placement_policy).backend,
-        ),
-        decoder_state.resident_capacity(),
-        loaded_f16_weight_mode,
-    );
-    pool.checkout_or_try_build_with(
-        key,
-        move || Ok((0, prepared)),
-        move |prepared| {
-            Ok(SystemMemoryOwner::without_allocation(
-                WhisperDecoderRuntimeActorState {
-                    session: None,
-                    _prepared_owner: prepared,
-                },
-            ))
-        },
-        |error| map_whisper_actor_error("decoder", error),
-    )
-}
-
-impl WhisperUnifiedRuntimeActorState {
-    fn new(
-        prepared: PreparedRuntimeHandle<WhisperPreparedRuntime>,
-        runner: Arc<dyn WhisperEncoderGraphRunner>,
-    ) -> Self {
-        Self {
-            encoder: WhisperEncoderRuntimeActorState {
-                prelude: None,
-                session: None,
-                runner,
-                _prepared_owner: Arc::clone(&prepared),
-            },
-            decoder: WhisperDecoderRuntimeActorState {
-                session: None,
-                _prepared_owner: prepared,
-            },
-        }
-    }
-}
-
-fn checkout_whisper_unified_runtime(
-    pool: &WhisperUnifiedRuntimePool,
-    runtime_source: &GgmlRuntimeSource,
-    prepared: PreparedRuntimeHandle<WhisperPreparedRuntime>,
-    runner: Arc<dyn WhisperEncoderGraphRunner>,
-    decoder_state: Seq2SeqDecoderState,
-    backend: GgmlCpuGraphBackend,
-    decoder_placement_policy: WhisperDecoderPlacementPolicy,
-    loaded_f16_weight_mode: WhisperLoadedF16WeightMode,
-) -> Result<WhisperUnifiedRuntimeActor, WhisperGgmlExecutorError> {
-    let key = (
-        PackContentKey::for_runtime_source(runtime_source),
-        runtime_source.strong_file_identity(),
-        current_execution_lane_key(
-            whisper_decoder_graph_config(backend, decoder_placement_policy).backend,
-        ),
-        decoder_state.resident_capacity(),
-        loaded_f16_weight_mode,
-    );
-    pool.checkout_or_try_build_with(
-        key,
-        move || Ok((0, (prepared, runner))),
-        move |(prepared, runner)| {
-            Ok(SystemMemoryOwner::without_allocation(
-                WhisperUnifiedRuntimeActorState::new(prepared, runner),
-            ))
-        },
-        |error| map_whisper_actor_error("unified-runtime", error),
-    )
-}
-
 fn run_whisper_encoder_prelude_state(
-    state: &mut WhisperEncoderRuntimeActorState,
+    state: &mut WhisperEncoderStage,
     prepared: &WhisperPreparedRuntime,
     plan: &WhisperEncoderPreludePlan,
     mel_input: &WhisperMelFeatureInput,
@@ -3591,195 +3045,81 @@ fn run_whisper_encoder_prelude_state(
         .run(mel_input)
 }
 
-fn run_whisper_encoder_prelude_actor(
-    actor: &WhisperEncoderRuntimeActor,
-    prepared: PreparedRuntimeHandle<WhisperPreparedRuntime>,
-    plan: WhisperEncoderPreludePlan,
+fn run_whisper_encoder_stage(
+    state: &mut WhisperEncoderStage,
+    prepared: &WhisperPreparedRuntime,
+    proof: &GgufRuntimeSourcePreflight,
     mel_input: WhisperMelFeatureInput,
-    backend: GgmlCpuGraphBackend,
-) -> Result<WhisperEncoderPreludeOutput, WhisperGgmlExecutorError> {
-    actor
-        .call_mut_fallible(move |state| {
-            run_whisper_encoder_prelude_state(state, prepared.as_ref(), &plan, &mel_input, backend)
-        })
-        .map_err(|error| map_whisper_actor_error("encoder_prelude", error))?
-}
-
-enum UnifiedOwner {
-    Cpu(cpu::Lease),
-    Actor(WhisperUnifiedRuntimeActor),
-}
-
-fn run_whisper_encoder_prelude_unified(
-    actor: &UnifiedOwner,
-    prepared: PreparedRuntimeHandle<WhisperPreparedRuntime>,
-    plan: WhisperEncoderPreludePlan,
-    mel_input: WhisperMelFeatureInput,
-    backend: GgmlCpuGraphBackend,
-) -> Result<WhisperEncoderPreludeOutput, WhisperGgmlExecutorError> {
-    let run = move |state: &mut WhisperUnifiedRuntimeActorState| {
-        run_whisper_encoder_prelude_state(
-            &mut state.encoder,
-            prepared.as_ref(),
-            &plan,
-            &mel_input,
-            backend,
-        )
-    };
-    match actor {
-        UnifiedOwner::Cpu(session) => {
-            session.run(Stage::Encoder, move |state| run(&mut state.graphs))
-        }
-        UnifiedOwner::Actor(actor) => actor.call_mut_fallible(run),
-    }
-    .map_err(|error| map_whisper_actor_error("unified-prelude", error))?
-}
-
-struct WhisperEncoderActorJob {
-    runtime_preflight: GgufRuntimeSourcePreflight,
-    prepared: PreparedRuntimeHandle<WhisperPreparedRuntime>,
-    plan: WhisperEncoderGraphPlan,
-    encoder_hidden_input: Vec<f32>,
-    allow_persistent_session_reuse: bool,
-    backend: GgmlCpuGraphBackend,
-    loaded_f16_weight_mode: WhisperLoadedF16WeightMode,
-    trace: WhisperGgmlTrace,
-}
-
-fn run_whisper_encoder_actor(
-    actor: WhisperEncoderRuntimeActor,
-    job: WhisperEncoderActorJob,
-) -> Result<WhisperEncoderGraphSeamResult, WhisperGgmlExecutorError> {
-    let drop_session_after_run = !job.allow_persistent_session_reuse;
-    actor
-        .call_mut(move |state| run_whisper_encoder_state(state, job, drop_session_after_run))
-        .map_err(|error| map_whisper_actor_error("encoder", error))?
-}
-
-fn run_whisper_encoder_state(
-    state: &mut WhisperEncoderRuntimeActorState,
-    job: WhisperEncoderActorJob,
-    drop_session_after_run: bool,
-) -> Result<WhisperEncoderGraphSeamResult, WhisperGgmlExecutorError> {
-    let WhisperEncoderActorJob {
-        runtime_preflight,
-        prepared,
-        plan,
-        encoder_hidden_input,
-        allow_persistent_session_reuse,
-        backend,
-        loaded_f16_weight_mode,
-        trace,
-    } = job;
+    decoder_state: Seq2SeqDecoderState,
+    graph_config: GgmlCpuGraphConfig,
+    mode: WhisperLoadedF16WeightMode,
+) -> Result<
+    (
+        WhisperEncoderPreludePlan,
+        WhisperEncoderPreludeOutput,
+        WhisperEncoderGraphSeamResult,
+    ),
+    WhisperGgmlExecutorError,
+> {
     let execution = &prepared.execution;
-    let graph_config = whisper_encoder_graph_config(backend);
-    let can_reuse = allow_persistent_session_reuse
-        && state.session.as_ref().is_some_and(|session| {
-            encoder_persistent_session_matches_runtime(
-                session,
-                execution,
-                &plan,
-                graph_config,
-                loaded_f16_weight_mode,
-            )
-        });
-    if !can_reuse {
+    let prelude_plan = build_whisper_encoder_prelude_plan(
+        &prepared.tensor_binding.bindings,
+        infer_encoder_prelude_input_shape_from_mel_input(&mel_input)?,
+        execution.encoder_hidden_size,
+        execution.encoder_mels_count,
+    )
+    .map_err(map_prelude_plan_error)?;
+    validate_whisper_decoder_state(execution, decoder_state, prelude_plan.output_frames)?;
+    let mut prelude = run_whisper_encoder_prelude_state(
+        state,
+        prepared,
+        &prelude_plan,
+        &mel_input,
+        graph_config.backend,
+    )?;
+    let plan = build_whisper_encoder_graph_plan(
+        WhisperEncoderGraphMetadata {
+            encoder_layers: execution.encoder_layers,
+            encoder_hidden_size: execution.encoder_hidden_size,
+        },
+        &prepared.encoder_binding,
+        &prepared.encoder_materialization,
+        WhisperEncoderGraphInputShape {
+            frames: prelude_plan.output_frames,
+            hidden_size: prelude_plan.output_hidden_size,
+        },
+    )
+    .map_err(map_encoder_graph_plan_error)?;
+    if state.session.as_ref().is_none_or(|session| {
+        !encoder_persistent_session_matches_runtime(session, execution, &plan, graph_config, mode)
+    }) {
+        state.session = None;
         state.session = Some(build_whisper_encoder_persistent_static_session(
-            &runtime_preflight,
+            proof,
             execution,
             &prepared.encoder_weights,
             &plan,
             graph_config,
-            loaded_f16_weight_mode,
+            mode,
         )?);
-    } else {
-        emit_encoder_resident_weight_cache_reuse_trace();
     }
-    let session =
-        state
-            .session
-            .as_mut()
-            .ok_or_else(|| WhisperGgmlExecutorError::RuntimeOwnershipFailed {
-                stage: "encoder",
-                reason: "actor session was not initialized".to_string(),
-            })?;
-    let result = trace.run_stage("encoder_run", || {
-        run_encoder_graph_seam(
-            WhisperEncoderGraphInput {
-                execution,
-                encoder_weights: &prepared.encoder_weights,
-                plan: &plan,
-                encoder_hidden_input_f32: &encoder_hidden_input,
-                backend,
-            },
-            session,
-            state.runner.as_ref(),
-        )
-    });
-    let release_result = if allow_persistent_session_reuse {
-        session.release_transient_compute_memory()
-    } else {
-        Ok(())
-    };
-    if drop_session_after_run {
-        // Drop request-scoped weights on their owner thread. Unified execution
-        // defers this until the decoder has upgraded the same weak binding.
-        state.session = None;
-    }
-    match (result, release_result) {
-        (Ok(output), Ok(())) => Ok(output),
-        (Err(error), _) => Err(error),
-        (Ok(_), Err(error)) => Err(error),
-    }
-}
-
-impl WhisperGgmlExecutor {
-    fn prepared_runtime_for_preflight(
-        &self,
-        preflight: &crate::GgufRuntimeSourcePreflight,
-        backend: GgmlCpuGraphBackend,
-    ) -> Result<PreparedRuntimeHandle<WhisperPreparedRuntime>, WhisperGgmlExecutorError> {
-        self.runtime_cache_by_path.get_or_try_insert_with(
-            &preflight.runtime_source,
-            PreparedRuntimeQuoteContext {
-                model_architecture: crate::WHISPER_GGML_ARCHITECTURE_ID,
-                metadata: &preflight.metadata,
-                tensor_index: &preflight.tensor_index,
-                backend,
-            },
-            || build_whisper_prepared_runtime(preflight),
-            whisper_runtime_cache_slot_unavailable,
-            |error| WhisperGgmlExecutorError::TensorMaterializationFailed {
-                reason: error.to_string(),
-            },
-        )
-    }
-
-    /// Evicts exactly `pack_content_id`'s cached prepared runtime, releasing
-    /// resident state left over from a since-replaced pack without touching
-    /// any other content identity. Reached through
-    /// [`crate::NativeExecutionServices::evict_prepared_runtime_content_id`].
-    pub(crate) fn evict_prepared_runtime_content_id(&self, pack_content_id: &str) {
-        self.encoder_runtimes.clear();
-        self.decoder_runtimes.clear();
-        self.unified_runtimes.clear();
-        self.cpu.evict(pack_content_id);
-        self.runtime_cache_by_path.evict_content_id(pack_content_id);
-        shutdown_whisper_serve_batch_engines(&self.serve_batch_engines);
-    }
-}
-
-// Covers both a genuinely poisoned slot mutex (a prior caller panicked while
-// holding it -- extremely unlikely, see `PreparedRuntimeCache::get_or_try_insert_with`)
-// and a build attempt that panicked and was caught (mutex stays unpoisoned,
-// slot stays empty, retryable). Either way the cache could not deliver a
-// prepared runtime for this attempt; the caller's next request retries clean.
-fn whisper_runtime_cache_slot_unavailable() -> WhisperGgmlExecutorError {
-    WhisperGgmlExecutorError::TensorMaterializationFailed {
-        reason:
-            "whisper runtime cache slot unavailable (poisoned lock or a caught build panic); retry"
-                .to_string(),
-    }
+    let session = state.session.as_mut().expect("initialized encoder session");
+    let encoder_hidden_input = std::mem::take(&mut prelude.output_hidden_f32);
+    let result = run_encoder_graph_seam(
+        WhisperEncoderGraphInput {
+            execution,
+            encoder_weights: &prepared.encoder_weights,
+            plan: &plan,
+            encoder_hidden_input_f32: &encoder_hidden_input,
+            backend: graph_config.backend,
+        },
+        session,
+        &state.runner,
+    );
+    let released = session.release_transient_compute_memory();
+    let encoded = result?;
+    released?;
+    Ok((prelude_plan, prelude, encoded))
 }
 
 impl GgmlAsrViewExecutor for WhisperGgmlExecutor {
@@ -3792,15 +3132,11 @@ impl GgmlAsrViewExecutor for WhisperGgmlExecutor {
     }
 
     fn evict_prepared_runtime_content_id(&self, pack_content_id: &str) {
-        WhisperGgmlExecutor::evict_prepared_runtime_content_id(self, pack_content_id);
+        self.0.evict(pack_content_id);
     }
 
     fn executor_id(&self) -> &'static str {
         crate::arch::WHISPER_EXECUTOR_COMPONENT_ID
-    }
-
-    fn supports_phrase_bias(&self) -> bool {
-        true
     }
 
     fn decoder_state_contract(
@@ -3816,46 +3152,15 @@ impl GgmlAsrViewExecutor for WhisperGgmlExecutor {
         )
     }
 
-    fn replan_streaming_decoder_state(
-        &self,
-        selected_family: &GgmlFamilyAdapterDescriptor,
-        input: &crate::models::ggml_asr_executor::GgmlAsrDecoderStatePlanningInput<'_>,
-    ) -> Result<crate::models::ggml_asr_executor::GgmlAsrDecoderState, GgmlAsrExecutionError> {
-        if let Some(prepared) = self
-            .runtime_cache_by_path
-            .ready(&input.preflight.runtime_source)
-        {
-            let plan = super::capacity::plan_whisper_decoder_state_with_prepared_runtime(
-                input,
-                prepared.as_ref(),
-            )?;
-            return Ok(
-                crate::models::ggml_asr_executor::GgmlAsrDecoderState::planned(
-                    plan,
-                    input.envelope,
-                ),
-            );
-        }
-        self.decoder_state_contract(selected_family)?
-            .plan(input)
-            .map_err(Into::into)
-    }
-
     fn execute_view(
         &self,
         request: &GgmlAsrExecutionViewRequest,
     ) -> Result<GgmlAsrExecutionResult, GgmlAsrExecutionError> {
-        // Offline decode: batch worker allowed.
         self.execute_whisper_inner(request, false)
     }
 
     fn unload_idle_state(&self) {
-        shutdown_whisper_serve_batch_engines(&self.serve_batch_engines);
-        self.encoder_runtimes.clear();
-        self.decoder_runtimes.clear();
-        self.unified_runtimes.clear();
-        self.cpu.clear();
-        self.runtime_cache_by_path.clear();
+        self.0.clear();
     }
 }
 
@@ -3872,7 +3177,7 @@ impl WhisperGgmlExecutor {
     fn execute_whisper_inner(
         &self,
         request: &GgmlAsrExecutionViewRequest,
-        skip_serve_batch: bool,
+        streaming: bool,
     ) -> Result<GgmlAsrExecutionResult, GgmlAsrExecutionError> {
         let decoder_state = Seq2SeqDecoderState::from_request_state(
             &request.decoder_state,
@@ -3883,69 +3188,118 @@ impl WhisperGgmlExecutor {
             adapter_id: request.selected_family.adapter_id,
             reason: error.to_string(),
         })?;
-        let preflight = request.runtime_source_preflight();
-        // Short clips on qualified direct lanes use the same bounded sessions
-        // as long-form windows. Constrained placements retain request teardown.
-        let backend = request.resolved_runtime.backend();
-        let reuse_runtime_state = request.request_options.longform_mode_enabled()
-            || (current_execution_placement() == Some(ExecutionPlacement::FullDevice)
-                && reusable_decode_graph_supported(request.resolved_runtime.reuse_mode())
-                && (backend == GgmlCpuGraphBackend::Metal
-                    || (backend == GgmlCpuGraphBackend::Gpu
-                        && crate::ggml_runtime::proven_discrete_gpu_provider(
-                            request_backend_override().as_ref(),
-                        ) == Some(ExecutionProvider::Cuda))));
-        let failed = |error: WhisperGgmlExecutorError| GgmlAsrExecutionError::ExecutorFailed {
-            executor_id: GgmlAsrViewExecutor::executor_id(self),
-            adapter_id: request.selected_family.adapter_id,
-            reason: error.to_string(),
-        };
-        let cpu = if skip_serve_batch {
-            None
+        if request.selected_family.adapter_id != WHISPER_GGML_ADAPTER_ID {
+            return Err(request
+                .executor_error(GgmlAsrViewExecutor::executor_id(self))(
+                WhisperGgmlExecutorError::AdapterMismatch {
+                    expected: WHISPER_GGML_ADAPTER_ID,
+                    found: request.selected_family.adapter_id.into(),
+                },
+            ));
+        }
+        let failed = request.executor_error(GgmlAsrViewExecutor::executor_id(self));
+        let proof = request.runtime_source_preflight();
+        let execution = validate_whisper_execution_metadata(proof.metadata())
+            .map_err(map_metadata_contract_error)
+            .map_err(&failed)?;
+        let resolved = request.resolved_runtime;
+        let backend = resolved.backend();
+        let placement = current_execution_placement();
+        let preference = request_backend_override();
+        let encoder_config = whisper_encoder_graph_config(backend);
+        let mut decoder_config =
+            whisper_decoder_graph_config(backend, WhisperDecoderPlacementPolicy::resolve());
+        let mode = whisper_loaded_f16_weight_mode(
+            backend,
+            preference.as_ref(),
+            placement,
+            encoder_config,
+            decoder_config,
+            proof
+                .tensor_index()
+                .tensors()
+                .iter()
+                .map(|tensor| tensor.ggml_type),
+        );
+        let reuse_mode = resolved.reuse_mode();
+        let configs = [encoder_config, decoder_config];
+        let shared_team = SessionRequest::default_cpu_team(backend, configs, reuse_mode);
+        if shared_team
+            && small_float_cpu_decoder(
+                decoder_config,
+                mode,
+                (execution.decoder_layers, execution.decoder_hidden_size),
+            )
+            && whisper_word_timestamp_mode(&request.request_options)
+                != WhisperWordTimestampMode::CrossAttention
+        {
+            decoder_config.use_scheduler = false;
+        }
+        let cpu = if streaming {
+            ViewCpu::Live(shared_team.then_some(configs))
         } else {
-            self.cpu.prepare(request).map_err(failed)?
+            ViewCpu::File([encoder_config, decoder_config])
         };
-        let (preflight, prepared_runtime) = match &cpu {
-            Some(pending) => (
-                pending.model.binding.preflight.clone(),
-                Arc::clone(&pending.model.prepared),
-            ),
-            None => (
-                preflight.clone(),
-                self.prepared_runtime_for_preflight(preflight, request.resolved_runtime.backend())
-                    .map_err(failed)?,
+        let stages = WhisperStages {
+            discrete_device: crate::ggml_runtime::exact_discrete_gpu_unified_owner_is_proven(
+                preference.as_ref(),
             ),
         };
-        let output = execute_whisper_with_prepared_runtime(
-            &request.selected_family,
-            &preflight,
-            &request.prepared_audio,
-            prepared_runtime,
-            decoder_state,
-            &request.request_options,
-            &self.serve_batch_engines,
-            &self.encoder_runtimes,
-            &self.decoder_runtimes,
-            &self.unified_runtimes,
-            cpu,
-            self.mel_feature_input_provider.as_ref(),
-            Arc::clone(&self.encoder_graph_runner),
-            reuse_runtime_state,
-            skip_serve_batch,
-            &request.execution_context,
-            request.resolved_runtime.backend(),
-            request.resolved_runtime.reuse_mode(),
-        )
-        .map_err(|error| match error {
-            WhisperGgmlExecutorError::ServeBatchUnavailable { reason, retryable } => {
-                GgmlAsrExecutionError::ServeBatchUnavailable { reason, retryable }
-            }
-            error => GgmlAsrExecutionError::ExecutorFailed {
-                executor_id: GgmlAsrViewExecutor::executor_id(self),
-                adapter_id: request.selected_family.adapter_id,
-                reason: error.to_string(),
-            },
-        })?;
+        let context = Arc::clone(&request.execution_context);
+        let options = request.request_options.clone();
+        let duration = audio_duration_seconds(&request.prepared_audio);
+        let (encoder_proof, decoder_proof) = (proof.clone(), proof.clone());
+        let output = self
+            .0
+            .execute(
+                request,
+                stages,
+                cpu,
+                false,
+                || {
+                    prepare_mel_feature_input_seam(
+                        &WhisperMelFeatureInputProviderFrontendV0,
+                        &execution,
+                        &request.prepared_audio,
+                    )
+                },
+                move |encoder, prepared, mel| {
+                    run_whisper_encoder_stage(
+                        encoder,
+                        prepared,
+                        &encoder_proof,
+                        mel,
+                        decoder_state,
+                        encoder_config,
+                        mode,
+                    )
+                },
+                move |decoder, prepared, (prelude_plan, prelude_result, encoded)| {
+                    let initial_prompt_tokens = build_whisper_initial_prompt_tokens(
+                        &prepared.execution,
+                        &prepared.tokenizer,
+                        &options,
+                        None,
+                    )?;
+                    WhisperDecodeRequest {
+                        runtime_preflight: decoder_proof,
+                        prelude_plan,
+                        prelude_result,
+                        initial_prompt_tokens,
+                        request_options: options,
+                        decoder_state,
+                        audio_duration: duration,
+                        graph_config: decoder_config,
+                        reuse_mode,
+                        loaded_f16_weight_mode: mode,
+                        control: Arc::clone(&context.control),
+                        decode_work_progress: context.decode_work_progress_observer().cloned(),
+                        unstable_decode_text: context.unstable_decode_text_observer().cloned(),
+                    }
+                    .run(decoder, prepared, encoded)
+                },
+            )
+            .map_err(failed)?;
 
         let stop_reason = output.stop_reason;
         Ok(GgmlAsrExecutionResult {
@@ -4141,26 +3495,15 @@ fn build_whisper_encoder_persistent_static_session(
             reason: format!("could not initialize ggml cpu graph runner: {error}"),
         }
     })?;
-    let resident_weights = if whisper_encoder_resident_weights_enabled() {
-        let resident_start = Instant::now();
-        let encoder_tensor_index = build_encoder_tensor_index(encoder_weights);
-        let cache = build_encoder_resident_weight_cache(
-            &runner,
-            &encoder_tensor_index,
-            encoder_weights,
-            plan,
-            runtime_preflight,
-            loaded_f16_weight_mode,
-        )?;
-        emit_encoder_resident_weight_trace(
-            cache.upload_stats.count,
-            cache.upload_stats.bytes,
-            resident_start.elapsed().as_millis(),
-        );
-        Some(cache)
-    } else {
-        None
-    };
+    let encoder_tensor_index = build_encoder_tensor_index(encoder_weights);
+    let resident_weights = build_encoder_resident_weight_cache(
+        &runner,
+        &encoder_tensor_index,
+        encoder_weights,
+        plan,
+        runtime_preflight,
+        loaded_f16_weight_mode,
+    )?;
     Ok(WhisperEncoderPersistentStaticSession {
         runner,
         resident_weights,
@@ -4193,7 +3536,10 @@ fn decoder_persistent_session_matches_runtime(
             .is_some_and(|required| required <= decoder_state.self_attention.logical_positions);
     session.graph_config == graph_config
         && session.loaded_f16_weight_mode == loaded_f16_weight_mode
-        && session.decoder_state.resident_capacity() == decoder_state.resident_capacity()
+        && session.resident_capacity.self_attention_positions
+            >= decoder_state.self_attention.resident_positions
+        && session.resident_capacity.cross_attention_positions
+            >= decoder_state.cross_attention.resident_positions
         && session.plan.input_shape.encoder_frames == prelude_plan.output_frames
         && session.plan.input_shape.hidden_size == execution.encoder_hidden_size
         && session.plan.layers.len() == execution.decoder_layers
@@ -4269,7 +3615,6 @@ fn build_whisper_decoder_persistent_static_session(
     prelude_plan: &WhisperEncoderPreludePlan,
     initial_prompt_token_count: usize,
     decoder_state: Seq2SeqDecoderState,
-    trace: &WhisperGgmlTrace,
     graph_config: GgmlCpuGraphConfig,
     loaded_f16_weight_mode: WhisperLoadedF16WeightMode,
 ) -> Result<WhisperDecoderPersistentStaticSession, WhisperGgmlExecutorError> {
@@ -4285,37 +3630,28 @@ fn build_whisper_decoder_persistent_static_session(
             reason: format!("could not initialize static decoder cache runner: {error}"),
         }
     })?;
-    let cache = trace
-        .run_stage("decoder_persistent_cache_static", || {
-            let mut persistent_weight_tensor_cache = WhisperDecoderExecutionTensorCache::default();
-            match loaded_f16_weight_mode {
-                WhisperLoadedF16WeightMode::ArenaCopy => {
-                    WhisperDecoderPersistentWeightCache::build_static_stage(
-                        &mut runner,
-                        &plan,
-                        &runtime.decoder_weights.tensor_source,
-                        &mut persistent_weight_tensor_cache,
-                        decoder_state.self_attention.resident_positions,
-                        runtime_preflight,
-                    )
-                }
-                WhisperLoadedF16WeightMode::LoadedView => {
-                    WhisperDecoderPersistentWeightCache::build_static_stage_with_loaded_f16_views(
-                        &mut runner,
-                        &plan,
-                        &runtime.decoder_weights.tensor_source,
-                        &mut persistent_weight_tensor_cache,
-                        decoder_state.self_attention.resident_positions,
-                        runtime_preflight,
-                    )
-                }
-            }
-        })
-        .map_err(
-            |error| WhisperGgmlExecutorError::DecoderGraphExecutionFailed {
-                reason: error.to_string(),
-            },
-        )?;
+    let mut tensors = WhisperDecoderExecutionTensorCache::default();
+    let build = match loaded_f16_weight_mode {
+        WhisperLoadedF16WeightMode::ArenaCopy => {
+            WhisperDecoderPersistentWeightCache::build_static_stage
+        }
+        WhisperLoadedF16WeightMode::LoadedView => {
+            WhisperDecoderPersistentWeightCache::build_static_stage_with_loaded_f16_views
+        }
+    };
+    let cache = build(
+        &mut runner,
+        &plan,
+        &runtime.decoder_weights.tensor_source,
+        &mut tensors,
+        decoder_state.self_attention.resident_positions,
+        runtime_preflight,
+    )
+    .map_err(
+        |error| WhisperGgmlExecutorError::DecoderGraphExecutionFailed {
+            reason: error.to_string(),
+        },
+    )?;
     Ok(WhisperDecoderPersistentStaticSession {
         runner,
         cache,
@@ -4324,554 +3660,9 @@ fn build_whisper_decoder_persistent_static_session(
         graph_config,
         loaded_f16_weight_mode,
         plan,
+        resident_capacity: decoder_state.resident_capacity(),
         decoder_state,
     })
-}
-
-#[allow(clippy::too_many_arguments)]
-fn execute_whisper_with_prepared_runtime(
-    adapter: &GgmlFamilyAdapterDescriptor,
-    preflight: &GgufRuntimeSourcePreflight,
-    prepared_audio: &GgmlAsrPreparedAudioView,
-    prepared_owner: PreparedRuntimeHandle<WhisperPreparedRuntime>,
-    decoder_state: Seq2SeqDecoderState,
-    request_options: &GgmlAsrExecutionOptions,
-    serve_batch_engines: &WhisperServeBatchEngineRegistry,
-    encoder_runtimes: &WhisperEncoderRuntimePool,
-    decoder_runtimes: &WhisperDecoderRuntimePool,
-    unified_runtimes: &WhisperUnifiedRuntimePool,
-    cpu: Option<cpu::Pending<'_>>,
-    mel_feature_input_provider: &dyn WhisperMelFeatureInputProvider,
-    encoder_graph_runner: Arc<dyn WhisperEncoderGraphRunner>,
-    reuse_requested: bool,
-    skip_serve_batch: bool,
-    execution_context: &std::sync::Arc<crate::RequestExecutionContext>,
-    resolved_backend: GgmlCpuGraphBackend,
-    reuse_mode: GgmlDecodeReuseMode,
-) -> Result<WhisperExecutionOutput, WhisperGgmlExecutorError> {
-    let runtime_source = &preflight.runtime_source;
-    let runtime = prepared_owner.as_ref();
-    let trace = WhisperGgmlTrace::from_env();
-    if adapter.adapter_id != WHISPER_GGML_ADAPTER_ID {
-        return Err(WhisperGgmlExecutorError::AdapterMismatch {
-            expected: WHISPER_GGML_ADAPTER_ID,
-            found: adapter.adapter_id.to_string(),
-        });
-    }
-    let initial_prompt_tokens = build_whisper_initial_prompt_tokens(
-        &runtime.execution,
-        &runtime.tokenizer,
-        request_options,
-        None,
-    )?;
-    let mel_input = std::thread::scope(|scope| {
-        let mel_trace = trace.clone();
-        let mel_execution = &runtime.execution;
-        let mel_prepared_audio = prepared_audio;
-        let mel_handle = scope.spawn(move || {
-            mel_trace.run_stage("mel", || {
-                prepare_mel_feature_input_seam(
-                    mel_feature_input_provider,
-                    mel_execution,
-                    mel_prepared_audio,
-                )
-            })
-        });
-        mel_handle.join().map_err(|_| {
-            WhisperGgmlExecutorError::MelFeatureInputPreparationFailed {
-                reason: "mel feature preparation worker panicked".to_string(),
-            }
-        })?
-    })?;
-    let prelude_input_shape = infer_encoder_prelude_input_shape_from_mel_input(&mel_input)?;
-    let prelude_plan = trace.run_stage("prelude_plan", || {
-        build_whisper_encoder_prelude_plan(
-            &runtime.tensor_binding.bindings,
-            prelude_input_shape,
-            runtime.execution.encoder_hidden_size,
-            runtime.execution.encoder_mels_count,
-        )
-        .map_err(map_prelude_plan_error)
-    })?;
-    validate_whisper_decoder_state(
-        &runtime.execution,
-        decoder_state,
-        prelude_plan.output_frames,
-    )?;
-    // Resolve once on the submitting request thread, while the typed Exact
-    // route is still installed. Decoder actors and serve-batch owners execute
-    // on separate threads and must consume this snapshot rather than infer a
-    // provider from their generic Gpu backend.
-    let decoder_placement_policy = WhisperDecoderPlacementPolicy::resolve();
-    let decoder_graph_config =
-        whisper_decoder_graph_config(resolved_backend, decoder_placement_policy);
-    let loaded_f16_weight_mode = whisper_loaded_f16_weight_mode(
-        resolved_backend,
-        request_backend_override().as_ref(),
-        current_execution_placement(),
-        whisper_encoder_graph_config(resolved_backend),
-        decoder_graph_config,
-        preflight
-            .tensor_index()
-            .tensors()
-            .iter()
-            .map(|t| t.ggml_type),
-        std::env::var(OPENASR_WHISPER_DISABLE_GPU_LOADED_F16_WEIGHTS)
-            .ok()
-            .as_deref(),
-    );
-    let unified_enabled = whisper_unified_runtime_enabled(
-        resolved_backend,
-        decoder_placement_policy,
-        runtime,
-        reuse_requested,
-    );
-    // A serve-batch worker loads its own pack alongside the encoder and
-    // allocates a separate decoder arena. For large CUDA requests, keep
-    // both stages on the same verified owner before either loads weights.
-    let serve_batch_config =
-        whisper_serve_batch_config_from_server_policy(request_options.serve_batch).filter(|_| {
-            !prefer_shared_cuda_weights(
-                unified_enabled,
-                crate::ggml_runtime::proven_discrete_gpu_provider(
-                    request_backend_override().as_ref(),
-                ),
-                WhisperUnifiedRuntimeGeometry::from_runtime(runtime),
-            )
-        });
-    let can_use_serve_batch = !skip_serve_batch
-        && !decoder_graph_config.use_scheduler
-        && whisper_can_use_serve_batch(reuse_mode, request_options, resolved_backend);
-    let will_use_serve_batch = serve_batch_config.is_some() && can_use_serve_batch;
-    let shared_cpu = small_float_cpu_decoder(
-        decoder_graph_config,
-        loaded_f16_weight_mode,
-        (
-            runtime.execution.decoder_layers,
-            runtime.execution.decoder_hidden_size,
-        ),
-    ) && whisper_word_timestamp_mode(request_options)
-        != WhisperWordTimestampMode::CrossAttention
-        && crate::models::native_execution_services::session::SessionRequest::cpu_stages(
-            resolved_backend,
-            whisper_encoder_graph_config(resolved_backend),
-            decoder_graph_config,
-            reuse_mode,
-        )
-        .is_some()
-        && !super::execution_policy::parallel_static_overridden();
-    let use_unified_owner = whisper_should_checkout_unified_owner(
-        skip_serve_batch,
-        will_use_serve_batch,
-        unified_enabled || shared_cpu,
-    );
-    // Unified GPU ownership must install the only TLS Vulkan context on the
-    // combined owner thread. Checking out the encoder-only actor first would
-    // leave a second pinned backend alive after that checkout is dropped.
-    let unified_actor = if let Some(pending) = cpu {
-        Some(UnifiedOwner::Cpu(pending.checkout(
-            &execution_context.control,
-            Arc::clone(&encoder_graph_runner),
-            decoder_state,
-            decoder_graph_config,
-            loaded_f16_weight_mode,
-            reuse_mode,
-        )?))
-    } else if use_unified_owner {
-        Some(UnifiedOwner::Actor(checkout_whisper_unified_runtime(
-            unified_runtimes,
-            runtime_source,
-            Arc::clone(&prepared_owner),
-            Arc::clone(&encoder_graph_runner),
-            decoder_state,
-            resolved_backend,
-            decoder_placement_policy,
-            loaded_f16_weight_mode,
-        )?))
-    } else {
-        None
-    };
-    let allow_persistent_session_reuse = whisper_retain_sessions(
-        reuse_requested,
-        resolved_backend,
-        request_options.longform_mode_enabled(),
-        unified_actor.is_some(),
-    );
-    let encoder_actor = if unified_actor.is_some() {
-        None
-    } else {
-        Some(checkout_whisper_encoder_runtime(
-            encoder_runtimes,
-            runtime_source,
-            Arc::clone(&prepared_owner),
-            Arc::clone(&encoder_graph_runner),
-            resolved_backend,
-            loaded_f16_weight_mode,
-        )?)
-    };
-    let mut prelude_result = trace.run_stage("prelude_run", || {
-        if let Some(unified_actor) = unified_actor.as_ref() {
-            run_whisper_encoder_prelude_unified(
-                unified_actor,
-                Arc::clone(&prepared_owner),
-                prelude_plan.clone(),
-                mel_input,
-                resolved_backend,
-            )
-        } else {
-            run_whisper_encoder_prelude_actor(
-                encoder_actor.as_ref().ok_or_else(|| {
-                    WhisperGgmlExecutorError::RuntimeOwnershipFailed {
-                        stage: "encoder_prelude",
-                        reason: "split Whisper path is missing the encoder owner".to_string(),
-                    }
-                })?,
-                Arc::clone(&prepared_owner),
-                prelude_plan.clone(),
-                mel_input,
-                resolved_backend,
-            )
-        }
-    })?;
-    if std::env::var_os("OPENASR_WHISPER_GGML_TRACE_PRELUDE").is_some() {
-        let WhisperEncoderPreludeOutput {
-            output_frames,
-            output_hidden_size,
-            output_hidden_f32,
-            ..
-        } = &prelude_result;
-        emit_tensor_probe_trace(
-            "prelude_probe",
-            "post_pos",
-            output_hidden_f32,
-            *output_frames,
-            *output_hidden_size,
-        );
-    }
-    let encoder_plan = trace.run_stage("encoder_plan", || {
-        build_whisper_encoder_graph_plan(
-            WhisperEncoderGraphMetadata {
-                encoder_layers: runtime.execution.encoder_layers,
-                encoder_hidden_size: runtime.execution.encoder_hidden_size,
-            },
-            &runtime.encoder_binding,
-            &runtime.encoder_materialization,
-            WhisperEncoderGraphInputShape {
-                frames: prelude_plan.output_frames,
-                hidden_size: prelude_plan.output_hidden_size,
-            },
-        )
-        .map_err(map_encoder_graph_plan_error)
-    })?;
-    // The single CPU owner consumes this buffer exactly once. The decoder
-    // needs only the prelude dimensions and runner ID for diagnostics.
-    let WhisperEncoderPreludeOutput {
-        output_hidden_f32, ..
-    } = &mut prelude_result;
-    let prelude_hidden_output = if matches!(unified_actor, Some(UnifiedOwner::Cpu(_))) {
-        std::mem::take(output_hidden_f32)
-    } else {
-        output_hidden_f32.clone()
-    };
-    let encoder_job = WhisperEncoderActorJob {
-        runtime_preflight: preflight.clone(),
-        prepared: Arc::clone(&prepared_owner),
-        plan: encoder_plan,
-        encoder_hidden_input: prelude_hidden_output,
-        allow_persistent_session_reuse,
-        backend: resolved_backend,
-        loaded_f16_weight_mode,
-        trace: trace.clone(),
-    };
-    let audio_duration = audio_duration_seconds(prepared_audio);
-    if let Some(serve_batch_config) = serve_batch_config.filter(|_| can_use_serve_batch) {
-        let encoder_actor =
-            encoder_actor.ok_or_else(|| WhisperGgmlExecutorError::RuntimeOwnershipFailed {
-                stage: "encoder",
-                reason: "serve-batch Whisper path is missing the encoder owner".to_string(),
-            })?;
-        let encoder_result = run_whisper_encoder_actor(encoder_actor, encoder_job)?;
-        let WhisperEncoderGraphSeamResult::GraphExecuted {
-            output_frames,
-            output_hidden_size,
-            output_hidden_f32,
-            ..
-        } = encoder_result;
-        validate_whisper_decoder_state(&runtime.execution, decoder_state, output_frames)?;
-        emit_encoder_hidden_probe_trace(&output_hidden_f32, output_frames, output_hidden_size);
-        let eot_token_id = runtime
-            .tokenizer
-            .end_of_text_token_id()
-            .unwrap_or(runtime.execution.eos_token_id);
-        let max_generated_tokens = decode_generated_token_step_cap(
-            runtime.execution.max_target_positions,
-            initial_prompt_tokens.len(),
-        )?;
-        validate_whisper_self_kv_schedule(
-            decoder_state,
-            initial_prompt_tokens.len(),
-            max_generated_tokens,
-        )?;
-        let decode_config = whisper_serve_batch_decode_config(
-            initial_prompt_tokens,
-            eot_token_id,
-            runtime.execution.vocab_size,
-            max_generated_tokens,
-            &runtime.tokenizer,
-            request_options.phrase_bias.as_ref(),
-        )
-        .map_err(
-            |error| WhisperGgmlExecutorError::DecoderGraphExecutionFailed {
-                reason: error.to_string(),
-            },
-        )?;
-        return submit_whisper_serve_batch_job(
-            serve_batch_engines,
-            serve_batch_config,
-            WhisperServeBatchJob {
-                runtime_cache_path: canonical_runtime_cache_path(runtime_source.path()),
-                runtime_preflight: preflight.clone(),
-                build_identity:
-                    crate::models::ggml_asr_executor::serve_batch_build_identity_for_request(
-                        request_options,
-                        "whisper",
-                        decoder_graph_config.backend,
-                        runtime_source,
-                    ),
-                backend: decoder_graph_config.backend,
-                uses_scheduler: decoder_graph_config.use_scheduler,
-                reuse_mode,
-                execution: runtime.execution.clone(),
-                decoder_weights: runtime.decoder_weights.clone(),
-                tokenizer: runtime.tokenizer.clone(),
-                decoder_state,
-                encoder_frames: output_frames,
-                encoder_hidden_size: output_hidden_size,
-                encoder_hidden_f32: output_hidden_f32,
-                decode_config,
-                word_timestamps: request_options.word_timestamps,
-                audio_duration_seconds: audio_duration_seconds(prepared_audio),
-                carry_prompt_seed_token_ids: build_whisper_carry_prompt_seed_token_ids(
-                    &runtime.tokenizer,
-                    request_options,
-                )?,
-                execution_context: std::sync::Arc::clone(execution_context),
-            },
-        )
-        .map_err(|error| match error.unavailable_retryable() {
-            Some(retryable) => WhisperGgmlExecutorError::ServeBatchUnavailable {
-                reason: error.to_string(),
-                retryable,
-            },
-            None => WhisperGgmlExecutorError::DecoderGraphExecutionFailed {
-                reason: error.to_string(),
-            },
-        });
-    }
-    let decoder_job_for_config = |graph_config| WhisperDecoderActorJob {
-        runtime_preflight: preflight.clone(),
-        prepared: Arc::clone(&prepared_owner),
-        prelude_plan,
-        initial_prompt_tokens,
-        request_options: request_options.clone(),
-        trace,
-        prelude_result,
-        decoder_state,
-        audio_duration,
-        allow_persistent_session_reuse,
-        graph_config,
-        reuse_mode,
-        loaded_f16_weight_mode,
-        control: Arc::clone(&execution_context.control),
-        decode_work_progress: execution_context.decode_work_progress_observer().cloned(),
-        unstable_decode_text: execution_context.unstable_decode_text_observer().cloned(),
-        expected_loaded_weight_binding: None,
-    };
-    if let Some(owner) = unified_actor {
-        let mut graph_config = decoder_graph_config;
-        if shared_cpu {
-            // Only the decoder benefits from the direct grow-to-fit step
-            // buffer. Keep the wide encoder on its liveness allocator.
-            graph_config.use_scheduler = false;
-        }
-        let mut decoder_job = decoder_job_for_config(graph_config);
-        let unified_actor = match owner {
-            UnifiedOwner::Actor(actor) => actor,
-            UnifiedOwner::Cpu(session) => {
-                let encoded = session
-                    .run(Stage::Encoder, move |state| {
-                        run_whisper_encoder_state(
-                            &mut state.graphs.encoder,
-                            encoder_job,
-                            !allow_persistent_session_reuse,
-                        )
-                    })
-                    .map_err(|error| map_whisper_actor_error("cpu-encoder", error))??;
-                return session
-                    .run(Stage::Decoder, move |state| {
-                        decoder_job.run(
-                            &mut state.graphs.decoder,
-                            WhisperEncoderResultDelivery::Ready(Ok(encoded)),
-                        )
-                    })
-                    .map_err(|error| map_whisper_actor_error("cpu-decoder", error))?;
-            }
-        };
-        return unified_actor
-            .call_mut_fallible(move |state| {
-                // GPU sessions must coalesce on one TLS weight slot. CPU
-                // runners share the owner thread, not a backend or binding;
-                // keep the CPU prelude cached as on the split path.
-                if !shared_cpu {
-                    state.encoder.prelude = None;
-                }
-                let encoder_needs_build = !shared_cpu && state.encoder.session.is_none();
-                if encoder_needs_build {
-                    state.decoder.session = None;
-                }
-                let encoder_result = run_whisper_encoder_state(
-                    &mut state.encoder,
-                    encoder_job,
-                    shared_cpu && !allow_persistent_session_reuse,
-                )?;
-                if encoder_needs_build {
-                    let binding = state
-                        .encoder
-                        .session
-                        .as_ref()
-                        .and_then(
-                            WhisperEncoderPersistentStaticSession::loaded_weight_binding_identity,
-                        )
-                        .ok_or_else(|| WhisperGgmlExecutorError::RuntimeOwnershipFailed {
-                            stage: "unified-runtime",
-                            reason: "unified Whisper encoder did not retain a loaded pack binding"
-                                .to_string(),
-                        })?;
-                    decoder_job.expected_loaded_weight_binding = Some(binding);
-                }
-                let result = decoder_job.run(
-                    &mut state.decoder,
-                    WhisperEncoderResultDelivery::Ready(Ok(encoder_result)),
-                );
-                if !allow_persistent_session_reuse {
-                    state.encoder.session = None;
-                }
-                result
-            })
-            .map_err(|error| map_whisper_actor_error("unified-runtime", error))?;
-    }
-
-    let encoder_actor =
-        encoder_actor.ok_or_else(|| WhisperGgmlExecutorError::RuntimeOwnershipFailed {
-            stage: "encoder",
-            reason: "split Whisper path is missing the encoder owner".to_string(),
-        })?;
-    let decoder_actor = checkout_whisper_decoder_runtime(
-        decoder_runtimes,
-        runtime_source,
-        Arc::clone(&prepared_owner),
-        decoder_state,
-        resolved_backend,
-        decoder_placement_policy,
-        loaded_f16_weight_mode,
-    )?;
-
-    let decoder_job = decoder_job_for_config(decoder_graph_config);
-    let run_encoder = || run_whisper_encoder_actor(encoder_actor, encoder_job);
-
-    if whisper_parallel_encoder_and_decoder_static_enabled(
-        resolved_backend,
-        allow_persistent_session_reuse,
-    ) {
-        let (encoder_tx, encoder_rx) = std::sync::mpsc::sync_channel(1);
-        let pending_decoder = call_session_async(decoder_actor, move |state| {
-            decoder_job.run(state, WhisperEncoderResultDelivery::Pending(encoder_rx))
-        })
-        .map_err(|error| map_whisper_actor_error("decoder", error))?;
-        // The decoder actor is now constructing its static session/cross-cache
-        // graph while this thread drives the independent encoder actor.
-        let encoder_outcome = run_encoder();
-        let _ = encoder_tx.send(encoder_outcome);
-        pending_decoder
-            .join()
-            .map_err(|error| map_whisper_actor_error("decoder", error))?
-    } else {
-        let encoder_result = run_encoder()?;
-        decoder_actor
-            .call_mut(move |state| {
-                decoder_job.run(
-                    state,
-                    WhisperEncoderResultDelivery::Ready(Ok(encoder_result)),
-                )
-            })
-            .map_err(|error| map_whisper_actor_error("decoder", error))?
-    }
-}
-
-#[cfg(test)]
-fn whisper_decoder_state_for_execution(
-    execution: &WhisperGgmlExecutionMetadata,
-) -> Seq2SeqDecoderState {
-    let cross_resident =
-        persistent_cross_attention_layer_stride_frames(execution.encoder_context_length);
-    let self_positions = execution.max_target_positions - 1;
-    Seq2SeqDecoderState {
-        self_attention: Seq2SeqStateAxis {
-            logical_positions: self_positions,
-            resident_positions: self_positions,
-            hard_position_cap: execution.max_target_positions,
-        },
-        cross_attention: Seq2SeqStateAxis {
-            logical_positions: execution.encoder_context_length,
-            resident_positions: cross_resident,
-            hard_position_cap: cross_resident,
-        },
-    }
-}
-
-#[cfg(test)]
-fn execute_whisper_ggml_non_streaming_cpu(
-    adapter: &GgmlFamilyAdapterDescriptor,
-    runtime_source: &GgmlRuntimeSource,
-    metadata: &GgufMetadata,
-    tensor_index: &GgufTensorIndex,
-    prepared_audio: &GgmlAsrPreparedAudioView,
-    mel_feature_input_provider: &dyn WhisperMelFeatureInputProvider,
-    encoder_graph_runner: Arc<dyn WhisperEncoderGraphRunner>,
-) -> Result<String, WhisperGgmlExecutorError> {
-    let preflight = GgufRuntimeSourcePreflight {
-        runtime_source: runtime_source.clone(),
-        metadata: Arc::new(metadata.clone()),
-        tensor_index: Arc::new(tensor_index.clone()),
-    };
-    let runtime = build_whisper_prepared_runtime(&preflight)?;
-    let decoder_state = whisper_decoder_state_for_execution(&runtime.execution);
-    let prepared_owner = Arc::new(SystemMemoryOwner::without_allocation(runtime));
-    let executor = WhisperGgmlExecutor::default();
-    let serve_batch_engines = WhisperServeBatchEngineRegistry::default();
-    execute_whisper_with_prepared_runtime(
-        adapter,
-        &preflight,
-        prepared_audio,
-        prepared_owner,
-        decoder_state,
-        &GgmlAsrExecutionOptions::default(),
-        &serve_batch_engines,
-        &executor.encoder_runtimes,
-        &executor.decoder_runtimes,
-        &executor.unified_runtimes,
-        None,
-        mel_feature_input_provider,
-        encoder_graph_runner,
-        false,
-        false,
-        &std::sync::Arc::new(crate::RequestExecutionContext::uncancellable(
-            "test-only non-streaming CPU decode helper",
-        )),
-        GgmlCpuGraphBackend::Cpu,
-        GgmlDecodeReuseMode::FreshGraph,
-    )
-    .map(|output| output.text)
 }
 
 fn prepare_mel_feature_input_seam(
@@ -4910,14 +3701,6 @@ fn infer_encoder_prelude_input_shape_from_mel_input(
     })
 }
 
-#[cfg(test)]
-fn load_whisper_tensor_index(
-    runtime_source: &GgmlRuntimeSource,
-) -> Result<GgufTensorIndex, WhisperGgmlExecutorError> {
-    read_gguf_tensor_index_from_runtime_source(runtime_source)
-        .map_err(|source| WhisperGgmlExecutorError::TensorIndexRead { source })
-}
-
 fn bind_whisper_required_tensors(
     tensor_index: &GgufTensorIndex,
     execution: &WhisperGgmlExecutionMetadata,
@@ -4938,14 +3721,7 @@ fn bind_whisper_required_tensors(
         tensor_index,
     )
     .map_err(map_tensor_binding_error)?;
-    let tensor_storage_bytes = tensor_index
-        .tensors()
-        .iter()
-        .try_fold(0_u64, |bytes, tensor| bytes.checked_add(tensor.size_bytes));
-    Ok(WhisperGgmlTensorBinding {
-        tensor_storage_bytes,
-        bindings,
-    })
+    Ok(WhisperGgmlTensorBinding { bindings })
 }
 
 fn materialize_whisper_encoder_weights_from_reader(
@@ -5407,48 +4183,6 @@ impl WhisperDecoderStepPlanCacheBase {
     }
 }
 
-fn emit_encoder_hidden_probe_trace(encoder_hidden: &[f32], frames: usize, hidden: usize) {
-    if std::env::var_os("OPENASR_WHISPER_GGML_TRACE_ENCODER").is_none() {
-        return;
-    }
-    emit_tensor_probe_trace("encoder_probe", "hidden", encoder_hidden, frames, hidden);
-}
-
-fn emit_tensor_probe_trace(
-    stage: &str,
-    event: &str,
-    sequence_hidden: &[f32],
-    frames: usize,
-    hidden: usize,
-) {
-    let sequence_items = sequence_hidden
-        .iter()
-        .take(12)
-        .map(|value| format!("{value:.6}"))
-        .collect::<Vec<_>>()
-        .join(",");
-    let hidden_by_seq =
-        transpose_sequence_hidden_to_hidden_sequence(sequence_hidden, frames, hidden);
-    let hidden_items = hidden_by_seq
-        .iter()
-        .take(12)
-        .map(|value| format!("{value:.6}"))
-        .collect::<Vec<_>>()
-        .join(",");
-    let (min, max, sum_abs) = hidden_by_seq.iter().copied().fold(
-        (f32::INFINITY, f32::NEG_INFINITY, 0.0_f32),
-        |(min, max, sum_abs), value| (min.min(value), max.max(value), sum_abs + value.abs()),
-    );
-    let mean_abs = if hidden_by_seq.is_empty() {
-        0.0
-    } else {
-        sum_abs / hidden_by_seq.len() as f32
-    };
-    eprintln!(
-        "openasr_whisper_ggml_trace stage={stage} event={event} status=ok frames={frames} hidden={hidden} first_sequence_major={sequence_items} first_hidden_major={hidden_items} min={min:.6} max={max:.6} mean_abs={mean_abs:.6}"
-    );
-}
-
 fn decode_generated_token_step_cap(
     max_target_positions: usize,
     initial_prompt_len: usize,
@@ -5501,8 +4235,7 @@ enum WhisperWordTimestampMode {
     CrossAttention,
     /// Word timestamps forced on solely as diarization anchors: keep the
     /// decode path byte-identical to a non-diarized run and derive word
-    /// anchors post hoc from the generated tokens (the same path the whisper
-    /// serve-batch decode always uses).
+    /// anchors post hoc from the generated tokens.
     PostHocAnchors,
 }
 
@@ -5523,15 +4256,11 @@ fn whisper_word_timestamp_mode(
 /// alter the decode path; diarization-forced anchors must leave both flags
 /// exactly as a request without word timestamps would.
 fn whisper_decoder_cross_attention_flags(
-    cross_flash_attention_enabled: bool,
     request_options: &GgmlAsrExecutionOptions,
 ) -> (bool, bool) {
     let collect_cross_attention =
         whisper_word_timestamp_mode(request_options) == WhisperWordTimestampMode::CrossAttention;
-    (
-        cross_flash_attention_enabled && !collect_cross_attention,
-        collect_cross_attention,
-    )
+    (!collect_cross_attention, collect_cross_attention)
 }
 
 fn whisper_cross_attention_word_timestamps(
@@ -5644,9 +4373,6 @@ struct WhisperGreedyDecodeStepRunnerAdapter<'a> {
     incremental_threads: Option<usize>,
     execution: &'a WhisperGgmlExecutionMetadata,
     decoder_weights: &'a WhisperDecoderWeightSeam,
-    trace: &'a WhisperGgmlTrace,
-    decode_loop_start: Instant,
-    decode_steps_completed: usize,
     plan_cache_base: WhisperDecoderStepPlanCacheBase,
     decoder_graph_config: WhisperDecoderGraphExecutionConfig,
     decoder_persistent_weights: &'a WhisperDecoderPersistentWeightCache,
@@ -5665,109 +4391,44 @@ struct WhisperGreedyDecodeStepRunnerAdapter<'a> {
 impl WhisperGreedyDecodeStepRunnerAdapter<'_> {
     fn plan_for_token_count(
         &mut self,
-        token_count: usize,
-    ) -> Result<WhisperDecoderStepPlanLookup, Seq2SeqGreedyDecodeError> {
-        // Without decoder KV cache, token_count grows each step, so most plans are single-use.
-        // This cache still avoids rebuild churn for repeated prefixes (e.g., retries/replays).
-        if let Some(plan) = self.plan_by_token_count.get(&token_count) {
-            return Ok(WhisperDecoderStepPlanLookup {
-                plan: Arc::clone(plan),
-                plan_cache_status: WhisperDecoderStepPlanCacheStatus::Hit,
-                plan_build_ms: 0,
-            });
+        count: usize,
+    ) -> Result<Arc<WhisperDecoderGraphPlan>, Seq2SeqGreedyDecodeError> {
+        if let Some(plan) = self.plan_by_token_count.get(&count) {
+            return Ok(Arc::clone(plan));
         }
-        let plan_build_start = Instant::now();
         let plan = build_whisper_decoder_graph_plan(
             self.plan_cache_base.metadata,
             &self.decoder_weights.graph_binding,
             &self.decoder_weights.graph_materialization,
-            self.plan_cache_base.input_shape(token_count),
+            self.plan_cache_base.input_shape(count),
         )
         .map_err(map_decoder_graph_plan_error)
         .map_err(|error| Seq2SeqGreedyDecodeError::DecoderStepFailed {
             reason: error.to_string(),
         })?;
         let plan = Arc::new(plan);
-        let plan_build_ms = plan_build_start.elapsed().as_millis();
-        self.plan_by_token_count
-            .insert(token_count, Arc::clone(&plan));
-        Ok(WhisperDecoderStepPlanLookup {
-            plan,
-            plan_cache_status: WhisperDecoderStepPlanCacheStatus::Miss,
-            plan_build_ms,
-        })
+        self.plan_by_token_count.insert(count, Arc::clone(&plan));
+        Ok(plan)
     }
 }
 
-impl Seq2SeqGreedyDecodeStepExecutor for WhisperGreedyDecodeStepRunnerAdapter<'_> {
-    fn decode_step_logits(
+impl Seq2SeqDecoder for WhisperGreedyDecodeStepRunnerAdapter<'_> {
+    type Error = Seq2SeqGreedyDecodeError;
+
+    fn append(
         &mut self,
-        input: Seq2SeqGreedyDecodeStepInput<'_>,
-    ) -> Result<Seq2SeqGreedyDecodeStepLogitsOutput, Seq2SeqGreedyDecodeError> {
-        let step_start = Instant::now();
-        let full_token_count = input
-            .initial_prompt_tokens
-            .len()
-            .checked_add(input.generated_tokens.len())
-            .ok_or_else(|| Seq2SeqGreedyDecodeError::DecoderStepFailed {
-                reason: "decoder token_count overflows usize".to_string(),
-            })?;
+        tokens: &[u32],
+        position_offset: usize,
+        step_index: usize,
+    ) -> Result<Seq2SeqGreedyDecodeStepLogitsOutput, Self::Error> {
         self.decoder_graph_input.decoder_prefix_tokens.clear();
-        let position_offset = if input.generated_tokens.is_empty() {
-            self.decoder_graph_input
-                .decoder_prefix_tokens
-                .extend_from_slice(input.initial_prompt_tokens);
-            0
-        } else {
-            let token = *input.generated_tokens.last().ok_or_else(|| {
-                Seq2SeqGreedyDecodeError::DecoderStepFailed {
-                    reason: "decoder generated token list is unexpectedly empty".to_string(),
-                }
-            })?;
-            self.decoder_graph_input.decoder_prefix_tokens.push(token);
-            full_token_count.checked_sub(1).ok_or_else(|| {
-                Seq2SeqGreedyDecodeError::DecoderStepFailed {
-                    reason: "decoder position offset underflows".to_string(),
-                }
-            })?
-        };
-        let graph_token_count = self.decoder_graph_input.decoder_prefix_tokens.len();
-        self.decoder_step_input.step_index = input.step_index;
+        self.decoder_graph_input
+            .decoder_prefix_tokens
+            .extend_from_slice(tokens);
+        let graph_token_count = tokens.len();
+        self.decoder_step_input.step_index = step_index;
         self.decoder_step_input.position_offset = position_offset;
-        if input.step_index == 0
-            || input
-                .step_index
-                .is_multiple_of(WHISPER_GGML_TRACE_DECODE_STEP_INTERVAL)
-        {
-            self.trace.emit_decode_step_progress(
-                "step_begin",
-                input.step_index,
-                full_token_count,
-                self.decode_steps_completed,
-                self.decode_loop_start,
-            );
-        }
-        let plan_lookup_start = Instant::now();
-        let plan_lookup = match self.plan_for_token_count(graph_token_count) {
-            Ok(plan_lookup) => plan_lookup,
-            Err(error) => {
-                self.trace.emit_decode_step_metrics(
-                    "err",
-                    input.step_index,
-                    full_token_count,
-                    WhisperDecoderStepPlanCacheStatus::Miss.as_str(),
-                    false,
-                    plan_lookup_start.elapsed().as_millis(),
-                    0,
-                    0,
-                    step_start.elapsed().as_millis(),
-                    self.decode_loop_start,
-                );
-                return Err(Seq2SeqGreedyDecodeError::DecoderStepFailed {
-                    reason: greedy_decode_message(&error),
-                });
-            }
-        };
+        let plan = self.plan_for_token_count(graph_token_count)?;
         if self.decoder_self_kv_state.next_position() != position_offset {
             return Err(Seq2SeqGreedyDecodeError::DecoderStepFailed {
                 reason: format!(
@@ -5776,12 +4437,11 @@ impl Seq2SeqGreedyDecodeStepExecutor for WhisperGreedyDecodeStepRunnerAdapter<'_
                 ),
             });
         }
-        let logits_start = Instant::now();
-        let use_reusable_graph = !input.generated_tokens.is_empty()
+        let use_reusable_graph = position_offset != 0
             && !self.decoder_graph_runner.uses_scheduler()
             && self
                 .decoder_persistent_weights
-                .supports_cross_attention_for_plan(plan_lookup.plan.as_ref())
+                .supports_cross_attention_for_plan(plan.as_ref())
             && !self.decoder_graph_config.collect_cross_attention
             && reusable_decode_graph_supported(self.reuse_mode);
         let step_logits = if use_reusable_graph {
@@ -5792,14 +4452,13 @@ impl Seq2SeqGreedyDecodeStepExecutor for WhisperGreedyDecodeStepRunnerAdapter<'_
                 .ok_or_else(|| Seq2SeqGreedyDecodeError::DecoderStepFailed {
                     reason: "decoder reusable step missing token".to_string(),
                 })?;
-            let graph_run_start = Instant::now();
             let output = run_whisper_decoder_reused_incremental_step_ggml_v0(
                 self.decoder_reuse,
                 self.decoder_graph_runner,
                 self.decoder_persistent_weights,
                 &self.decoder_self_kv_state,
                 position_offset,
-                plan_lookup.plan.as_ref(),
+                plan.as_ref(),
                 token_id,
                 &self.decoder_weights.tensor_source,
                 self.decoder_graph_config,
@@ -5816,7 +4475,6 @@ impl Seq2SeqGreedyDecodeStepExecutor for WhisperGreedyDecodeStepRunnerAdapter<'_
             .map_err(|error| Seq2SeqGreedyDecodeError::DecoderStepFailed {
                 reason: error.to_string(),
             })?;
-            let decoder_graph_run_ms = graph_run_start.elapsed().as_millis();
             if output.logits.len() != self.execution.vocab_size {
                 return Err(Seq2SeqGreedyDecodeError::DecoderStepFailed {
                     reason: format!(
@@ -5831,8 +4489,6 @@ impl Seq2SeqGreedyDecodeStepExecutor for WhisperGreedyDecodeStepRunnerAdapter<'_
                 logits: output.logits,
                 greedy_token_hint: Some(output.greedy_token),
                 last_token_cross_attention_frame_probs: None,
-                decoder_graph_run_ms,
-                logits_ms: logits_start.elapsed().as_millis(),
                 compute_evidence: output.compute_evidence,
             })
         } else {
@@ -5840,7 +4496,7 @@ impl Seq2SeqGreedyDecodeStepExecutor for WhisperGreedyDecodeStepRunnerAdapter<'_
             // request budget even on error; the next graph rebinds it.
             let _step_threads = self
                 .incremental_threads
-                .filter(|_| !input.generated_tokens.is_empty() && graph_token_count == 1)
+                .filter(|_| position_offset != 0 && graph_token_count == 1)
                 .map(|n| {
                     crate::models::graph_runtime_config::install_request_inference_threads_override(
                         Some(n),
@@ -5849,7 +4505,7 @@ impl Seq2SeqGreedyDecodeStepExecutor for WhisperGreedyDecodeStepRunnerAdapter<'_
             run_whisper_decoder_step_ggml_v0(
                 self.execution,
                 self.decoder_weights,
-                plan_lookup.plan.as_ref(),
+                plan.as_ref(),
                 &self.decoder_graph_input,
                 self.decoder_graph_config,
                 self.decoder_graph_runner,
@@ -5862,29 +4518,9 @@ impl Seq2SeqGreedyDecodeStepExecutor for WhisperGreedyDecodeStepRunnerAdapter<'_
                 reason: error.to_string(),
             })
         };
-        let step_logits = match step_logits {
-            Ok(step_logits) => step_logits,
-            Err(error) => {
-                let logits_ms = logits_start.elapsed().as_millis();
-                self.trace.emit_decode_step_metrics(
-                    "err",
-                    input.step_index,
-                    full_token_count,
-                    plan_lookup.plan_cache_status.as_str(),
-                    plan_lookup.plan_cache_status == WhisperDecoderStepPlanCacheStatus::Hit,
-                    plan_lookup.plan_build_ms,
-                    logits_ms,
-                    logits_ms,
-                    step_start.elapsed().as_millis(),
-                    self.decode_loop_start,
-                );
-                return Err(Seq2SeqGreedyDecodeError::DecoderStepFailed {
-                    reason: error.to_string(),
-                });
-            }
-        };
+        let step_logits = step_logits?;
         if let (Some(token_id), Some(frame_probs)) = (
-            input.generated_tokens.last().copied(),
+            (position_offset != 0).then(|| tokens[0]),
             step_logits.last_token_cross_attention_frame_probs.clone(),
         ) {
             self.token_alignments.push(WhisperGeneratedTokenAlignment {
@@ -5893,31 +4529,6 @@ impl Seq2SeqGreedyDecodeStepExecutor for WhisperGreedyDecodeStepRunnerAdapter<'_
             });
         }
         self.decoder_self_kv_state.advance(graph_token_count);
-        self.decode_steps_completed = self.decode_steps_completed.saturating_add(1);
-        self.trace.emit_decode_step_metrics(
-            "ok",
-            input.step_index,
-            full_token_count,
-            plan_lookup.plan_cache_status.as_str(),
-            plan_lookup.plan_cache_status == WhisperDecoderStepPlanCacheStatus::Hit,
-            plan_lookup.plan_build_ms,
-            step_logits.decoder_graph_run_ms,
-            step_logits.logits_ms,
-            step_start.elapsed().as_millis(),
-            self.decode_loop_start,
-        );
-        if self
-            .decode_steps_completed
-            .is_multiple_of(WHISPER_GGML_TRACE_DECODE_STEP_INTERVAL)
-        {
-            self.trace.emit_decode_step_progress(
-                "step_progress",
-                input.step_index,
-                full_token_count,
-                self.decode_steps_completed,
-                self.decode_loop_start,
-            );
-        }
         self.last_step_compute_evidence = step_logits.compute_evidence;
         Ok(Seq2SeqGreedyDecodeStepLogitsOutput {
             logits: step_logits.logits,
@@ -5940,8 +4551,6 @@ fn run_whisper_decode_loop(
     prelude_result: &WhisperEncoderPreludeOutput,
     encoder_result: &WhisperEncoderGraphSeamResult,
     audio_duration_seconds: f32,
-    decoder_persistent_cache_populated: bool,
-    trace: &WhisperGgmlTrace,
     control: &std::sync::Arc<crate::api::backend::TranscriptionControl>,
     decode_work_progress: Option<&crate::api::backend::WorkProgressObserver>,
     unstable_decode_text: Option<&crate::api::backend::UnstableDecodeTextObserver>,
@@ -5971,7 +4580,6 @@ fn run_whisper_decode_loop(
     let (tokenizer, initial_prompt_tokens) = tokenizer_and_initial_prompt;
     let initial_prompt_tokens = initial_prompt_tokens.to_vec();
     let decoder_persistent_weights = &decoder_persistent_static.cache;
-    let persistent_weight_plan = &decoder_persistent_static.plan;
     let (encoder_frames, encoder_hidden_size, encoder_hidden_f32) = match encoder_result {
         WhisperEncoderGraphSeamResult::GraphExecuted {
             output_frames,
@@ -5984,7 +4592,6 @@ fn run_whisper_decode_loop(
             output_hidden_f32.as_slice(),
         ),
     };
-    emit_encoder_hidden_probe_trace(encoder_hidden_f32, encoder_frames, encoder_hidden_size);
     let max_generated_tokens = decode_generated_token_step_cap(
         execution.max_target_positions,
         initial_prompt_tokens.len(),
@@ -5996,8 +4603,6 @@ fn run_whisper_decode_loop(
         max_generated_tokens,
     )
     .map_err(|error| decorate_decoder_boundary_error(error, &prelude_summary, &encoder_summary))?;
-    let decode_loop_span = trace.start_stage("decode_loop");
-    let decode_loop_start = Instant::now();
     let plan_cache_base = WhisperDecoderStepPlanCacheBase {
         metadata: WhisperDecoderGraphMetadata {
             decoder_layers: execution.decoder_layers,
@@ -6009,40 +4614,31 @@ fn run_whisper_decode_loop(
         encoder_frames,
         encoder_hidden_size,
     };
-    if !decoder_persistent_cache_populated {
-        trace
-            .run_stage("decoder_persistent_cache", || {
-                decoder_persistent_weights.populate_cross_attention_stage(
-                    &mut decoder_persistent_static.runner,
-                    persistent_weight_plan,
-                    encoder_hidden_f32,
-                    WhisperDecoderHiddenStateLayout::SequenceHidden,
-                )
-            })
-            .map_err(|error| {
-                decorate_decoder_boundary_error(
-                    map_decoder_graph_execution_error(
-                        WHISPER_DECODER_GRAPH_RUNNER_ID,
-                        0,
-                        initial_prompt_tokens.len(),
-                        error,
-                    ),
-                    &prelude_summary,
-                    &encoder_summary,
-                )
-            })?;
-    }
+    decoder_persistent_weights
+        .populate_cross_attention_stage(
+            &mut decoder_persistent_static.runner,
+            &decoder_persistent_static.plan,
+            encoder_hidden_f32,
+            WhisperDecoderHiddenStateLayout::SequenceHidden,
+        )
+        .map_err(|error| {
+            decorate_decoder_boundary_error(
+                map_decoder_graph_execution_error(
+                    WHISPER_DECODER_GRAPH_RUNNER_ID,
+                    0,
+                    initial_prompt_tokens.len(),
+                    error,
+                ),
+                &prelude_summary,
+                &encoder_summary,
+            )
+        })?;
     let eot_token_id = tokenizer
         .end_of_text_token_id()
         .unwrap_or(execution.eos_token_id);
-    let needs_encoder_hidden_in_step =
-        !decoder_persistent_weights.supports_cross_attention_for_plan(persistent_weight_plan);
     let word_timestamp_mode = whisper_word_timestamp_mode(request_options);
     let (decoder_cross_flash_attention, decoder_collect_cross_attention) =
-        whisper_decoder_cross_attention_flags(
-            whisper_decoder_cross_flash_attention_enabled(),
-            request_options,
-        );
+        whisper_decoder_cross_attention_flags(request_options);
     // Whisper language auto-detection (LID): only when the request language is
     // auto (unset) and the pack is multilingual. Runs one decoder step over
     // `[<sot>]`, reusing the encoder + the cross-attention cache populated above
@@ -6057,7 +4653,7 @@ fn run_whisper_decode_loop(
     {
         let detect_config = WhisperDecoderGraphExecutionConfig {
             attention_heads: execution.decoder_attention_heads,
-            use_self_flash_attention: whisper_decoder_self_flash_attention_enabled(),
+            use_self_flash_attention: true,
             use_cross_flash_attention: decoder_cross_flash_attention,
             collect_cross_attention: false,
             layer_norm_epsilon: 1.0e-5_f32,
@@ -6077,7 +4673,6 @@ fn run_whisper_decode_loop(
                 &decoder_weights.tensor_source,
                 detect_config,
                 tokenizer,
-                encoder_hidden_f32,
                 execution.vocab_size,
             )
         })
@@ -6109,7 +4704,7 @@ fn run_whisper_decode_loop(
     };
     let decoder_graph_config = WhisperDecoderGraphExecutionConfig {
         attention_heads: execution.decoder_attention_heads,
-        use_self_flash_attention: whisper_decoder_self_flash_attention_enabled(),
+        use_self_flash_attention: true,
         use_cross_flash_attention: decoder_cross_flash_attention,
         collect_cross_attention: decoder_collect_cross_attention,
         layer_norm_epsilon: 1.0e-5_f32,
@@ -6127,9 +4722,6 @@ fn run_whisper_decode_loop(
         incremental_threads,
         execution,
         decoder_weights,
-        trace,
-        decode_loop_start,
-        decode_steps_completed: 0,
         plan_cache_base,
         decoder_graph_config,
         decoder_persistent_weights,
@@ -6143,12 +4735,6 @@ fn run_whisper_decode_loop(
                     .len()
                     .saturating_add(max_generated_tokens),
             ),
-            encoder_hidden_state: if needs_encoder_hidden_in_step {
-                encoder_hidden_f32.to_vec()
-            } else {
-                Vec::new()
-            },
-            encoder_layout: WhisperDecoderHiddenStateLayout::SequenceHidden,
         },
         decoder_step_input: WhisperDecoderStepSeamInput {
             encoder_frames,
@@ -6174,96 +4760,23 @@ fn run_whisper_decode_loop(
         vocab_size: execution.vocab_size,
         max_generated_tokens,
     };
-    let decode = match run_whisper_greedy_decode_loop(
+    let decode = run_whisper_greedy_decode_loop(
         &config,
         tokenizer,
         request_options.phrase_bias.as_ref(),
-        &mut step_runner,
+        &mut Seq2SeqDecodeSession::prepared(&mut step_runner),
         &decode_text_token_ids,
         control,
         decode_work_progress,
         unstable_decode_text,
-    ) {
-        Ok(decode) => {
-            decode_loop_span.finish_with_extra(
-                "ok",
-                &format!(
-                    "steps_executed={} generated_tokens={} max_generated_tokens={}",
-                    step_runner.decode_steps_completed,
-                    decode.generated_tokens.len(),
-                    config.max_generated_tokens
-                ),
-            );
-            decode
-        }
-        // Hitting the token budget without EOT degrades to the generated
-        // prefix (mirrors cohere/moonshine/qwen, see
-        // `qwen::ggml_executor::Qwen3AsrGgmlExecutorError` and
-        // `moonshine::decoder_graph::run_moonshine_greedy_decode_loop`'s
-        // callers) instead of failing the whole call. This case is reached
-        // by ill-conditioned OOD decode (e.g. a language mismatch driving a
-        // non-terminating greedy trajectory) more easily on one ggml backend
-        // than another -- both backends are equally exposed to it in
-        // principle, it is just easier to trigger on Metal in practice (see
-        // the platform-audit doc for why: near-tied argmax logits are prone
-        // to ULP-level cross-backend flips). It is a genuine decode-quality
-        // problem (the model ran out of budget still uncertain what to say
-        // next), not a backend bug, so the honest response is to hand back
-        // whatever was actually transcribed rather than raise a hard,
-        // fail-closed transcription error for an otherwise-successful
-        // decode run. The "degraded" trace tag (distinct from both "ok" and
-        // "err") keeps this outcome visible rather than silently folding it
-        // into a normal completion.
-        Err(Seq2SeqGreedyDecodeError::EotNotReachedBeforeMaxTokens {
-            generated_tokens,
-            generated_probabilities,
-            max_generated_tokens,
-        }) => {
-            decode_loop_span.finish_with_extra(
-                "degraded-max-tokens-cap",
-                &format!(
-                    "steps_executed={} generated_tokens={} max_generated_tokens={max_generated_tokens}",
-                    step_runner.decode_steps_completed,
-                    generated_tokens.len(),
-                ),
-            );
-            // Same visibility contract as the shared degenerate-ngram guard's
-            // own `eprintln!` (`seq2seq_greedy_decode::run_seq2seq_greedy_decode_loop_v0`):
-            // a real field occurrence should be observable in stderr, not
-            // silently folded into a normal completion.
-            eprintln!(
-                "openasr_whisper_ggml_executor stage=decode_loop event=max_tokens_cap_degraded status=partial-returned max_generated_tokens={max_generated_tokens} generated_tokens={}",
-                generated_tokens.len(),
-            );
-            let text = decode_text_token_ids(&generated_tokens)
-                .map_err(map_greedy_decode_error)
-                .map_err(|error| {
-                    decorate_decoder_boundary_error(error, &prelude_summary, &encoder_summary)
-                })?;
-            Seq2SeqGreedyDecodeResult {
-                text,
-                generated_tokens,
-                generated_probabilities,
-                // Salvaging the prefix is not the same as completing the
-                // decode; the trace tag above says so and so must the result.
-                stop_reason: Seq2SeqGreedyDecodeStopReason::BudgetExhausted,
-            }
-        }
-        Err(error) => {
-            decode_loop_span.finish_with_extra(
-                "err",
-                &format!(
-                    "steps_executed={} max_generated_tokens={}",
-                    step_runner.decode_steps_completed, config.max_generated_tokens
-                ),
-            );
-            return Err(decorate_decoder_boundary_error(
-                map_greedy_decode_error(error),
-                &prelude_summary,
-                &encoder_summary,
-            ));
-        }
-    };
+    )
+    .map_err(|error| {
+        decorate_decoder_boundary_error(
+            map_greedy_decode_error(error),
+            &prelude_summary,
+            &encoder_summary,
+        )
+    })?;
     if decode.text.trim().is_empty() {
         return Err(WhisperGgmlExecutorError::DecoderInvalidTokenDecode {
             reason: format!(
@@ -6308,12 +4821,6 @@ fn run_whisper_decode_loop(
 
 fn map_greedy_decode_error(error: Seq2SeqGreedyDecodeError) -> WhisperGgmlExecutorError {
     match error {
-        Seq2SeqGreedyDecodeError::EotNotReachedBeforeMaxTokens {
-            max_generated_tokens,
-            ..
-        } => WhisperGgmlExecutorError::DecoderNoEotBeforeMaxTokens {
-            max_generated_tokens,
-        },
         // Keep the stable cancel marker in the reason string so
         // `dispatch_error_to_backend` can rewrite to TranscriptionCanceled.
         Seq2SeqGreedyDecodeError::Canceled => WhisperGgmlExecutorError::DecoderInvalidTokenDecode {

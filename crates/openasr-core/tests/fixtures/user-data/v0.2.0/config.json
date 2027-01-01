@@ -1,0 +1,38 @@
+{
+  "default_model": "whisper-small",
+  "default_backend": "native",
+  "media": {
+    "ffmpeg_bin": null
+  },
+  "download_source": {
+    "mode": "auto"
+  },
+  "models_dir": "/synthetic/models",
+  "preferences": {
+    "version": 1,
+    "language": "fr",
+    "diarize": false,
+    "voice_id_segmenter": "auto",
+    "voice_id_embedder": "redimnet2",
+    "word_timestamps": false,
+    "auto_save": false,
+    "launch_at_login": false,
+    "tray_icon": true,
+    "output_dir": null,
+    "hotwords": [],
+    "hotword_boost": null,
+    "theme": "system",
+    "accent_color": null,
+    "density": "comfortable",
+    "dictation_shortcut": "LControl+LCommand",
+    "push_to_talk": true,
+    "inference_threads": null,
+    "quant_preference": {
+      "mode": "pinned",
+      "quant": "q8_0"
+    },
+    "execution_target": "auto",
+    "history_retention": "forever",
+    "idle_unload": "10m"
+  }
+}

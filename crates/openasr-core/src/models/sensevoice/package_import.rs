@@ -4,7 +4,6 @@
 //! `chn_jpn_yue_eng_ko_spectok.bpe.model`) into an OpenASR `.oasr` (GGUF-v0)
 //! runtime pack.
 //!
-//! Mirrors `parakeet_ctc::package_import` (the same safetensors -> GGUF path).
 //! Layer mapping: `encoder.encoders0.0` (the 560-dim input layer) becomes
 //! `enc.blk.0`, `encoder.encoders.{i}` becomes `enc.blk.{i+1}` (50 SAN-M blocks
 //! total), and `encoder.tp_encoders.{i}` becomes `tp.blk.{i}` (20 blocks). The
@@ -16,8 +15,6 @@
 //! `ctc.head.weight`) quantize to q8_0/q4_k; norms, biases, the FSMN depthwise
 //! kernels, the CMVN vectors, and the 16x560 prompt-embedding table stay
 //! f32 (they are not `mul_mat` weights).
-
-#![allow(dead_code)]
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};

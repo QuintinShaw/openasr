@@ -9,7 +9,6 @@ use crate::ggml_runtime::{
     GgmlCpuGraphRunner, GgmlCpuTensor, GgmlGraphRebuildReason, GgmlPersistentGraphSession,
     GgmlSelectionEvidenceRef, GgmlStaticTensor, GgmlStaticTensorArena,
     GgufOwnedWeightTensorPayload, GgufTensorDataReadError, GgufTensorDataReader,
-    env_toggle_with_raw,
 };
 
 use super::LlmWeightHandle;
@@ -23,7 +22,6 @@ pub(crate) const DEFAULT_RMS_NORM_EPSILON: f32 = 1e-6;
 // coupling this helper to the whole decoder's much larger graph budget.
 const QWEN3_LLM_LOGITS_GRAPH_NODE_CAPACITY: usize = 64;
 const QWEN3_LLM_LOGITS_STATIC_TENSOR_COUNT: usize = 2;
-const OPENASR_QWEN3_LLM_LOGITS_GGML_ENV: &str = "OPENASR_QWEN3_LLM_LOGITS_GGML";
 static NEXT_LOGITS_HEAD_RUNTIME_IDENTITY: AtomicU64 = AtomicU64::new(1);
 
 fn next_logits_head_runtime_identity() -> u64 {
@@ -35,7 +33,7 @@ fn next_logits_head_runtime_identity() -> u64 {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct Qwen3AsrLlmLogitsHead {
+pub(crate) struct LlmLogitsHead {
     runtime_identity: u64,
     d_model: usize,
     vocab_size: usize,
@@ -51,16 +49,16 @@ pub(crate) struct Qwen3AsrLlmLogitsHead {
 /// Prepared weights remain host-neutral and shareable, while this graph runner
 /// and its static arena are pinned to one concrete execution lane and follow
 /// that decoder owner's eviction lifetime.
-pub(crate) struct Qwen3AsrLlmLogitsHeadRuntime {
+pub(crate) struct LlmLogitsHeadRuntime {
     head_runtime_identity: u64,
-    executor: Option<Qwen3AsrLlmLogitsHeadGraphExecutor>,
+    executor: Option<LlmLogitsHeadGraphExecutor>,
     last_compute_evidence: Option<GgmlSelectionEvidenceRef>,
 }
 
-impl fmt::Debug for Qwen3AsrLlmLogitsHeadRuntime {
+impl fmt::Debug for LlmLogitsHeadRuntime {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
-            .debug_struct("Qwen3AsrLlmLogitsHeadRuntime")
+            .debug_struct("LlmLogitsHeadRuntime")
             .field("head_runtime_identity", &self.head_runtime_identity)
             .field("native_executor", &self.executor.is_some())
             .finish()
@@ -74,7 +72,7 @@ enum OutputWeightLayout {
 }
 
 #[derive(Debug, Error)]
-pub(crate) enum Qwen3AsrLlmLogitsHeadError {
+pub(crate) enum LlmLogitsHeadError {
     #[error("qwen3-asr llm logits head tensor read failed: {reason}")]
     TensorReadFailed { reason: String },
     #[error("qwen3-asr llm logits head tensor '{tensor_name}' has invalid shape {shape}: {reason}")]
@@ -159,7 +157,7 @@ impl LogitsWeightPayload {
     }
 }
 
-pub(crate) struct Qwen3AsrLlmFusedLogitsHeadSpec<'a> {
+pub(crate) struct LlmFusedLogitsHeadSpec<'a> {
     pub(crate) d_model: usize,
     pub(crate) vocab_size: usize,
     pub(crate) rms_norm_epsilon: f32,
@@ -171,7 +169,7 @@ pub(crate) struct Qwen3AsrLlmFusedLogitsHeadSpec<'a> {
     pub(crate) output_weight_bytes: &'a [u8],
 }
 
-impl Qwen3AsrLlmLogitsHead {
+impl LlmLogitsHead {
     /// Quotes the exact host representation branch used by the logits loader.
     /// A directly executable canonical output matrix remains mmap-backed;
     /// otherwise the loader retains one dequantized f32 matrix. The native
@@ -225,7 +223,7 @@ impl Qwen3AsrLlmLogitsHead {
     pub(crate) fn new_runtime(
         &self,
         backend: GgmlCpuGraphBackend,
-    ) -> Result<Qwen3AsrLlmLogitsHeadRuntime, Qwen3AsrLlmLogitsHeadError> {
+    ) -> Result<LlmLogitsHeadRuntime, LlmLogitsHeadError> {
         self.new_runtime_with_graph_config(qwen_decoder_graph_config(backend))
     }
 
@@ -236,7 +234,7 @@ impl Qwen3AsrLlmLogitsHead {
     pub(crate) fn new_runtime_with_graph_config(
         &self,
         graph_config: GgmlCpuGraphConfig,
-    ) -> Result<Qwen3AsrLlmLogitsHeadRuntime, Qwen3AsrLlmLogitsHeadError> {
+    ) -> Result<LlmLogitsHeadRuntime, LlmLogitsHeadError> {
         self.build_runtime(graph_config, None)
     }
 
@@ -250,7 +248,7 @@ impl Qwen3AsrLlmLogitsHead {
         backend: GgmlCpuGraphBackend,
         loaded: Option<&GgmlLoadedWeightContext>,
         share_output: bool,
-    ) -> Result<Qwen3AsrLlmLogitsHeadRuntime, Qwen3AsrLlmLogitsHeadError> {
+    ) -> Result<LlmLogitsHeadRuntime, LlmLogitsHeadError> {
         // The CPU session binds the same admitted pack on one owner thread.
         // Copying an untied vocabulary matrix here would overlap the encoder's
         // transient working set even when fused decode never calls this head.
@@ -262,12 +260,12 @@ impl Qwen3AsrLlmLogitsHead {
         &self,
         graph_config: GgmlCpuGraphConfig,
         binding: Option<&GgmlLoadedWeightContext>,
-    ) -> Result<Qwen3AsrLlmLogitsHeadRuntime, Qwen3AsrLlmLogitsHeadError> {
+    ) -> Result<LlmLogitsHeadRuntime, LlmLogitsHeadError> {
         let executor = self
             .ggml_output_weight
             .as_ref()
             .map(|output_weight| {
-                Qwen3AsrLlmLogitsHeadGraphExecutor::new(
+                LlmLogitsHeadGraphExecutor::new(
                     self.d_model,
                     self.vocab_size,
                     self.rms_norm_epsilon,
@@ -278,10 +276,10 @@ impl Qwen3AsrLlmLogitsHead {
                 )
             })
             .transpose()
-            .map_err(|source| Qwen3AsrLlmLogitsHeadError::GgmlGraphFailed {
+            .map_err(|source| LlmLogitsHeadError::GgmlGraphFailed {
                 reason: source.to_string(),
             })?;
-        Ok(Qwen3AsrLlmLogitsHeadRuntime {
+        Ok(LlmLogitsHeadRuntime {
             head_runtime_identity: self.runtime_identity,
             executor,
             last_compute_evidence: None,
@@ -304,9 +302,9 @@ impl Qwen3AsrLlmLogitsHead {
         Ok(bytes.finish())
     }
 
-    pub(crate) fn fused_top1_spec(&self) -> Option<Qwen3AsrLlmFusedLogitsHeadSpec<'_>> {
+    pub(crate) fn fused_top1_spec(&self) -> Option<LlmFusedLogitsHeadSpec<'_>> {
         let output_weight = self.ggml_output_weight.as_ref()?;
-        Some(Qwen3AsrLlmFusedLogitsHeadSpec {
+        Some(LlmFusedLogitsHeadSpec {
             d_model: self.d_model,
             vocab_size: self.vocab_size,
             rms_norm_epsilon: self.rms_norm_epsilon,
@@ -322,29 +320,29 @@ impl Qwen3AsrLlmLogitsHead {
     pub fn compute_logits_for_last_hidden(
         &self,
         hidden: &[f32],
-    ) -> Result<Vec<f32>, Qwen3AsrLlmLogitsHeadError> {
+    ) -> Result<Vec<f32>, LlmLogitsHeadError> {
         if hidden.len() != self.d_model {
-            return Err(Qwen3AsrLlmLogitsHeadError::InvalidHiddenStateShape {
+            return Err(LlmLogitsHeadError::InvalidHiddenStateShape {
                 got: hidden.len(),
                 expected: self.d_model,
             });
         }
         if hidden.iter().any(|value| !value.is_finite()) {
-            return Err(Qwen3AsrLlmLogitsHeadError::NonFiniteInputs);
+            return Err(LlmLogitsHeadError::NonFiniteInputs);
         }
 
         let normed = rms_norm_with_weight(hidden, &self.output_norm_weight, self.rms_norm_epsilon)?;
         let output_weight_values = self
             .output_weight_values
             .as_ref()
-            .ok_or(Qwen3AsrLlmLogitsHeadError::OutputWeightValuesUnavailable)?;
+            .ok_or(LlmLogitsHeadError::OutputWeightValuesUnavailable)?;
         let mut logits = vec![0.0_f32; self.vocab_size];
         match self.output_weight_layout {
             OutputWeightLayout::HiddenVocab => {
                 for (hidden_idx, hidden_value) in normed.iter().copied().enumerate() {
                     let row_start = hidden_idx
                         .checked_mul(self.vocab_size)
-                        .ok_or(Qwen3AsrLlmLogitsHeadError::AllocationOverflow)?;
+                        .ok_or(LlmLogitsHeadError::AllocationOverflow)?;
                     let row = &output_weight_values[row_start..row_start + self.vocab_size];
                     for (vocab_idx, weight) in row.iter().copied().enumerate() {
                         logits[vocab_idx] += hidden_value * weight;
@@ -355,7 +353,7 @@ impl Qwen3AsrLlmLogitsHead {
                 for (vocab_idx, out) in logits.iter_mut().enumerate() {
                     let row_start = vocab_idx
                         .checked_mul(self.d_model)
-                        .ok_or(Qwen3AsrLlmLogitsHeadError::AllocationOverflow)?;
+                        .ok_or(LlmLogitsHeadError::AllocationOverflow)?;
                     let row = &output_weight_values[row_start..row_start + self.d_model];
                     let mut acc = 0.0_f32;
                     for (hidden_idx, weight) in row.iter().copied().enumerate() {
@@ -366,7 +364,7 @@ impl Qwen3AsrLlmLogitsHead {
             }
         }
         if logits.iter().any(|value| !value.is_finite()) {
-            return Err(Qwen3AsrLlmLogitsHeadError::NonFiniteOutputs);
+            return Err(LlmLogitsHeadError::NonFiniteOutputs);
         }
         Ok(logits)
     }
@@ -375,13 +373,13 @@ impl Qwen3AsrLlmLogitsHead {
         &self,
         hidden: &[f32],
         row_count: usize,
-    ) -> Result<Vec<f32>, Qwen3AsrLlmLogitsHeadError> {
+    ) -> Result<Vec<f32>, LlmLogitsHeadError> {
         let expected = self
             .d_model
             .checked_mul(row_count)
-            .ok_or(Qwen3AsrLlmLogitsHeadError::AllocationOverflow)?;
+            .ok_or(LlmLogitsHeadError::AllocationOverflow)?;
         if row_count == 0 || hidden.len() != expected {
-            return Err(Qwen3AsrLlmLogitsHeadError::InvalidHiddenRowsShape {
+            return Err(LlmLogitsHeadError::InvalidHiddenRowsShape {
                 got: hidden.len(),
                 row_count,
                 hidden_size: self.d_model,
@@ -390,7 +388,7 @@ impl Qwen3AsrLlmLogitsHead {
         let output_len = self
             .vocab_size
             .checked_mul(row_count)
-            .ok_or(Qwen3AsrLlmLogitsHeadError::AllocationOverflow)?;
+            .ok_or(LlmLogitsHeadError::AllocationOverflow)?;
         let mut logits = Vec::with_capacity(output_len);
         for row in hidden.chunks_exact(self.d_model) {
             logits.extend(self.compute_logits_for_last_hidden(row)?);
@@ -399,7 +397,7 @@ impl Qwen3AsrLlmLogitsHead {
     }
 }
 
-impl Qwen3AsrLlmLogitsHeadRuntime {
+impl LlmLogitsHeadRuntime {
     pub(crate) fn graph_lane(&self) -> Option<(GgmlCpuGraphBackend, bool)> {
         self.executor.as_ref().map(|executor| {
             (
@@ -421,29 +419,29 @@ impl Qwen3AsrLlmLogitsHeadRuntime {
 
     pub(crate) fn compute_logits_for_hidden_rows(
         &mut self,
-        head: &Qwen3AsrLlmLogitsHead,
+        head: &LlmLogitsHead,
         hidden: &[f32],
         row_count: usize,
-    ) -> Result<Vec<f32>, Qwen3AsrLlmLogitsHeadError> {
+    ) -> Result<Vec<f32>, LlmLogitsHeadError> {
         self.last_compute_evidence = None;
         self.validate_head(head)?;
         let expected_hidden = head
             .d_model
             .checked_mul(row_count)
-            .ok_or(Qwen3AsrLlmLogitsHeadError::AllocationOverflow)?;
+            .ok_or(LlmLogitsHeadError::AllocationOverflow)?;
         if row_count == 0 || hidden.len() != expected_hidden {
-            return Err(Qwen3AsrLlmLogitsHeadError::InvalidHiddenRowsShape {
+            return Err(LlmLogitsHeadError::InvalidHiddenRowsShape {
                 got: hidden.len(),
                 row_count,
                 hidden_size: head.d_model,
             });
         }
         if hidden.iter().any(|value| !value.is_finite()) {
-            return Err(Qwen3AsrLlmLogitsHeadError::NonFiniteInputs);
+            return Err(LlmLogitsHeadError::NonFiniteInputs);
         }
         let logits = if let Some(executor) = self.executor.as_mut() {
             let output = executor.compute_rows(hidden, row_count).map_err(|source| {
-                Qwen3AsrLlmLogitsHeadError::GgmlGraphFailed {
+                LlmLogitsHeadError::GgmlGraphFailed {
                     reason: source.to_string(),
                 }
             })?;
@@ -458,26 +456,27 @@ impl Qwen3AsrLlmLogitsHeadRuntime {
 
     pub(crate) fn compute_logits_for_last_hidden(
         &mut self,
-        head: &Qwen3AsrLlmLogitsHead,
+        head: &LlmLogitsHead,
         hidden: &[f32],
-    ) -> Result<Vec<f32>, Qwen3AsrLlmLogitsHeadError> {
+    ) -> Result<Vec<f32>, LlmLogitsHeadError> {
         self.last_compute_evidence = None;
         self.validate_head(head)?;
         if let Some(executor) = self.executor.as_mut() {
             if hidden.len() != head.d_model {
-                return Err(Qwen3AsrLlmLogitsHeadError::InvalidHiddenStateShape {
+                return Err(LlmLogitsHeadError::InvalidHiddenStateShape {
                     got: hidden.len(),
                     expected: head.d_model,
                 });
             }
             if hidden.iter().any(|value| !value.is_finite()) {
-                return Err(Qwen3AsrLlmLogitsHeadError::NonFiniteInputs);
+                return Err(LlmLogitsHeadError::NonFiniteInputs);
             }
-            let output = executor.compute(hidden).map_err(|source| {
-                Qwen3AsrLlmLogitsHeadError::GgmlGraphFailed {
-                    reason: source.to_string(),
-                }
-            })?;
+            let output =
+                executor
+                    .compute(hidden)
+                    .map_err(|source| LlmLogitsHeadError::GgmlGraphFailed {
+                        reason: source.to_string(),
+                    })?;
             let (logits, evidence) = output.into_parts();
             self.last_compute_evidence = evidence;
             return validate_logits_rows(logits, 1, head.vocab_size);
@@ -489,14 +488,11 @@ impl Qwen3AsrLlmLogitsHeadRuntime {
         self.last_compute_evidence.take()
     }
 
-    fn validate_head(
-        &self,
-        head: &Qwen3AsrLlmLogitsHead,
-    ) -> Result<(), Qwen3AsrLlmLogitsHeadError> {
+    fn validate_head(&self, head: &LlmLogitsHead) -> Result<(), LlmLogitsHeadError> {
         if self.head_runtime_identity == head.runtime_identity {
             Ok(())
         } else {
-            Err(Qwen3AsrLlmLogitsHeadError::RuntimeHeadMismatch)
+            Err(LlmLogitsHeadError::RuntimeHeadMismatch)
         }
     }
 }
@@ -505,19 +501,19 @@ fn validate_logits_rows(
     logits: Vec<f32>,
     row_count: usize,
     vocab_size: usize,
-) -> Result<Vec<f32>, Qwen3AsrLlmLogitsHeadError> {
+) -> Result<Vec<f32>, LlmLogitsHeadError> {
     let expected = vocab_size
         .checked_mul(row_count)
-        .ok_or(Qwen3AsrLlmLogitsHeadError::AllocationOverflow)?;
+        .ok_or(LlmLogitsHeadError::AllocationOverflow)?;
     if logits.len() != expected {
-        return Err(Qwen3AsrLlmLogitsHeadError::InvalidLogitsRowsShape {
+        return Err(LlmLogitsHeadError::InvalidLogitsRowsShape {
             got: logits.len(),
             row_count,
             vocab_size,
         });
     }
     if logits.iter().any(|value| !value.is_finite()) {
-        return Err(Qwen3AsrLlmLogitsHeadError::NonFiniteOutputs);
+        return Err(LlmLogitsHeadError::NonFiniteOutputs);
     }
     Ok(logits)
 }
@@ -535,9 +531,9 @@ pub(crate) fn load_llm_logits_head_from_reader_with_tensor_names(
     output_weight_tensor_name: &'static str,
     rms_norm_epsilon: f32,
     backend: GgmlCpuGraphBackend,
-) -> Result<Qwen3AsrLlmLogitsHead, Qwen3AsrLlmLogitsHeadError> {
+) -> Result<LlmLogitsHead, LlmLogitsHeadError> {
     if !rms_norm_epsilon.is_finite() || rms_norm_epsilon <= 0.0 {
-        return Err(Qwen3AsrLlmLogitsHeadError::InvalidTensorShape {
+        return Err(LlmLogitsHeadError::InvalidTensorShape {
             tensor_name: output_norm_weight_tensor_name,
             shape: "[]".to_string(),
             reason: format!("rms_norm_epsilon={rms_norm_epsilon} must be finite and positive"),
@@ -546,14 +542,14 @@ pub(crate) fn load_llm_logits_head_from_reader_with_tensor_names(
     let output_weight_tensor = reader
         .tensor_index()
         .get(output_weight_tensor_name)
-        .ok_or_else(|| Qwen3AsrLlmLogitsHeadError::InvalidTensorShape {
+        .ok_or_else(|| LlmLogitsHeadError::InvalidTensorShape {
             tensor_name: output_weight_tensor_name,
             shape: "[]".to_string(),
             reason: "tensor is missing from GGUF tensor index".to_string(),
         })?;
     let output_weight_dims = output_weight_tensor.dims.clone();
     if output_weight_dims.len() != 2 {
-        return Err(Qwen3AsrLlmLogitsHeadError::InvalidTensorShape {
+        return Err(LlmLogitsHeadError::InvalidTensorShape {
             tensor_name: output_weight_tensor_name,
             shape: render_shape(&output_weight_dims),
             reason: "expected rank-2 matrix".to_string(),
@@ -565,7 +561,7 @@ pub(crate) fn load_llm_logits_head_from_reader_with_tensor_names(
         .host_tensor_f32_copy_dequantized_by_name(output_norm_weight_tensor_name, &[d_model as u64])
         .map_err(map_tensor_read_error)?;
     if output_norm_weight.iter().any(|value| !value.is_finite()) {
-        return Err(Qwen3AsrLlmLogitsHeadError::NonFiniteInputs);
+        return Err(LlmLogitsHeadError::NonFiniteInputs);
     }
     let raw_output_weight = if logits_head_ggml_enabled(backend) {
         load_direct_output_weight_payload(
@@ -588,11 +584,11 @@ pub(crate) fn load_llm_logits_head_from_reader_with_tensor_names(
             )
             .map_err(map_tensor_read_error)?;
         if values.iter().any(|value| !value.is_finite()) {
-            return Err(Qwen3AsrLlmLogitsHeadError::NonFiniteInputs);
+            return Err(LlmLogitsHeadError::NonFiniteInputs);
         }
         Some(values)
     };
-    Ok(Qwen3AsrLlmLogitsHead {
+    Ok(LlmLogitsHead {
         runtime_identity: next_logits_head_runtime_identity(),
         d_model,
         vocab_size,
@@ -611,7 +607,7 @@ fn load_direct_output_weight_payload(
     dims: &[u64],
     d_model: usize,
     vocab_size: usize,
-) -> Result<Option<OwnedGgmlLogitsWeight>, Qwen3AsrLlmLogitsHeadError> {
+) -> Result<Option<OwnedGgmlLogitsWeight>, LlmLogitsHeadError> {
     if dims != [d_model as u64, vocab_size as u64] {
         return Ok(None);
     }
@@ -635,7 +631,7 @@ struct QwenReusableLogitsGraph {
     session: GgmlPersistentGraphSession,
 }
 
-struct Qwen3AsrLlmLogitsHeadGraphExecutor {
+struct LlmLogitsHeadGraphExecutor {
     d_model: usize,
     vocab_size: usize,
     rms_norm_epsilon: f32,
@@ -650,16 +646,16 @@ struct Qwen3AsrLlmLogitsHeadGraphExecutor {
     runner: GgmlCpuGraphRunner,
 }
 
-impl fmt::Debug for Qwen3AsrLlmLogitsHeadGraphExecutor {
+impl fmt::Debug for LlmLogitsHeadGraphExecutor {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Qwen3AsrLlmLogitsHeadGraphExecutor")
+        f.debug_struct("LlmLogitsHeadGraphExecutor")
             .field("d_model", &self.d_model)
             .field("vocab_size", &self.vocab_size)
             .finish_non_exhaustive()
     }
 }
 
-impl Qwen3AsrLlmLogitsHeadGraphExecutor {
+impl LlmLogitsHeadGraphExecutor {
     fn new(
         d_model: usize,
         vocab_size: usize,
@@ -837,9 +833,9 @@ fn rms_norm_with_weight(
     hidden: &[f32],
     weight: &[f32],
     epsilon: f32,
-) -> Result<Vec<f32>, Qwen3AsrLlmLogitsHeadError> {
+) -> Result<Vec<f32>, LlmLogitsHeadError> {
     if hidden.len() != weight.len() {
-        return Err(Qwen3AsrLlmLogitsHeadError::InvalidTensorShape {
+        return Err(LlmLogitsHeadError::InvalidTensorShape {
             tensor_name: OUTPUT_NORM_WEIGHT_TENSOR_NAME,
             shape: format!("[{}]", weight.len()),
             reason: format!(
@@ -861,22 +857,13 @@ fn rms_norm_with_weight(
     Ok(out)
 }
 
-fn map_tensor_read_error(error: GgufTensorDataReadError) -> Qwen3AsrLlmLogitsHeadError {
-    Qwen3AsrLlmLogitsHeadError::TensorReadFailed {
+fn map_tensor_read_error(error: GgufTensorDataReadError) -> LlmLogitsHeadError {
+    LlmLogitsHeadError::TensorReadFailed {
         reason: error.to_string(),
     }
 }
 
 pub(crate) fn logits_head_ggml_enabled(backend: GgmlCpuGraphBackend) -> bool {
-    parse_env_flag(
-        std::env::var(OPENASR_QWEN3_LLM_LOGITS_GGML_ENV)
-            .ok()
-            .as_deref(),
-        logits_head_ggml_default_enabled(backend),
-    )
-}
-
-fn logits_head_ggml_default_enabled(backend: GgmlCpuGraphBackend) -> bool {
     logits_head_ggml_default_enabled_for_backend(qwen_runtime_graph_config(backend).backend)
 }
 
@@ -891,22 +878,18 @@ fn logits_head_ggml_default_enabled_for_backend(backend: GgmlCpuGraphBackend) ->
     )
 }
 
-fn parse_env_flag(raw: Option<&str>, default: bool) -> bool {
-    env_toggle_with_raw(None, raw, default)
-}
-
 fn resolve_output_weight_layout(
     output_weight_dims: &[u64],
     d_model: usize,
     vocab_size: usize,
-) -> Result<OutputWeightLayout, Qwen3AsrLlmLogitsHeadError> {
+) -> Result<OutputWeightLayout, LlmLogitsHeadError> {
     if output_weight_dims[0] == d_model as u64 && output_weight_dims[1] == vocab_size as u64 {
         return Ok(OutputWeightLayout::VocabHidden);
     }
     if output_weight_dims[0] == vocab_size as u64 && output_weight_dims[1] == d_model as u64 {
         return Ok(OutputWeightLayout::HiddenVocab);
     }
-    Err(Qwen3AsrLlmLogitsHeadError::InvalidTensorShape {
+    Err(LlmLogitsHeadError::InvalidTensorShape {
         tensor_name: OUTPUT_WEIGHT_TENSOR_NAME,
         shape: render_shape(output_weight_dims),
         reason: format!("expected [{d_model} x {vocab_size}] or [{vocab_size} x {d_model}]"),

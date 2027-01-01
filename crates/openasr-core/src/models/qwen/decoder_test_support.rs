@@ -4,9 +4,8 @@ use super::tensor_names::{OUTPUT_WEIGHT, llm_layer_tensor_names};
 use crate::GgmlRuntimeSource;
 use crate::ggml_runtime::{GgmlCpuGraphBackend, GgufTensorDataReader};
 use crate::nn::causal_lm::{
-    DEFAULT_RMS_NORM_EPSILON, Qwen3AsrLlmLayerAttentionProjection,
-    Qwen3AsrLlmLayerAttentionProjectionGeneric, Qwen3AsrLlmLogitsHead, Qwen3AsrLlmLogitsHeadError,
-    Qwen3AsrLlmTransformerError, QwenFamilyLlmLayerTensorNames,
+    DEFAULT_RMS_NORM_EPSILON, LlmLayerAttentionProjection, LlmLayerAttentionProjectionGeneric,
+    LlmLogitsHead, LlmLogitsHeadError, LlmTransformerError, QwenFamilyLlmLayerTensorNames,
     load_qwen_family_llm_layer_attention_projection_generic,
 };
 
@@ -14,8 +13,8 @@ pub(crate) fn load_qwen3_llm_layer_attention_projection(
     reader: &GgufTensorDataReader,
     metadata: Qwen3AsrExecutionMetadata,
     layer_index: usize,
-) -> Result<Qwen3AsrLlmLayerAttentionProjection, Qwen3AsrLlmTransformerError> {
-    Ok(Qwen3AsrLlmLayerAttentionProjection::Generic(
+) -> Result<LlmLayerAttentionProjection, LlmTransformerError> {
+    Ok(LlmLayerAttentionProjection::Generic(
         load_qwen3_llm_layer_attention_projection_generic(reader, metadata, layer_index)?,
     ))
 }
@@ -23,7 +22,7 @@ pub(crate) fn load_qwen3_llm_layer_attention_projection(
 pub(crate) fn load_qwen3_llm_attention_projections_from_reader(
     reader: &GgufTensorDataReader,
     metadata: Qwen3AsrExecutionMetadata,
-) -> Result<Vec<Qwen3AsrLlmLayerAttentionProjection>, Qwen3AsrLlmTransformerError> {
+) -> Result<Vec<LlmLayerAttentionProjection>, LlmTransformerError> {
     let mut projections = Vec::with_capacity(metadata.llm_layers);
     for layer_index in 0..metadata.llm_layers {
         let projection = load_qwen3_llm_layer_attention_projection(reader, metadata, layer_index)?;
@@ -36,7 +35,7 @@ fn load_qwen3_llm_layer_attention_projection_generic(
     reader: &GgufTensorDataReader,
     metadata: Qwen3AsrExecutionMetadata,
     layer_index: usize,
-) -> Result<Qwen3AsrLlmLayerAttentionProjectionGeneric, Qwen3AsrLlmTransformerError> {
+) -> Result<LlmLayerAttentionProjectionGeneric, LlmTransformerError> {
     let names = llm_layer_tensor_names(layer_index);
     load_qwen_family_llm_layer_attention_projection_generic(
         reader,
@@ -70,7 +69,7 @@ pub(crate) fn load_qwen3_llm_logits_head_from_reader(
     _runtime_source: &GgmlRuntimeSource,
     metadata: Qwen3AsrExecutionMetadata,
     backend: GgmlCpuGraphBackend,
-) -> Result<Qwen3AsrLlmLogitsHead, Qwen3AsrLlmLogitsHeadError> {
+) -> Result<LlmLogitsHead, LlmLogitsHeadError> {
     load_qwen3_llm_logits_head_from_reader_with_output_tensor(
         reader,
         _runtime_source,

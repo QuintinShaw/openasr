@@ -2,9 +2,7 @@
 //!
 //! Default capability and catalog required pack remain ReDimNet2-B6
 //! (`OPENASR_REDIMNET_PACK` / installed model-id hint `redimnet2-b6-cn`).
-//! WeSpeaker ResNet loads only on an explicit preference or
-//! `OPENASR_WESPEAKER_PACK`. A broken override fails closed and never falls
-//! back.
+//! A broken local override fails closed and never falls back.
 
 #[cfg(test)]
 use std::path::Path;
@@ -22,26 +20,15 @@ use super::EmbedError;
 const REDIMNET_PACK_ENV: &str = "OPENASR_REDIMNET_PACK";
 const REDIMNET_INSTALLED_MODEL_ID_HINT: &str = "redimnet2-b6-cn";
 const REDIMNET_PREFERRED_QUANT: &str = "fp16";
-const WESPEAKER_PACK_ENV: &str = "OPENASR_WESPEAKER_PACK";
-const WESPEAKER_INSTALLED_MODEL_ID_HINT: &str = "wespeaker";
-const WESPEAKER_PREFERRED_QUANT: &str = "fp16";
 pub(crate) const REDIMNET_PACK_PREFERENCE: crate::capability_pack::CapabilityPackPreference =
     crate::capability_pack::CapabilityPackPreference::new(
         SPEAKER_EMBEDDER_PACK_ID,
         REDIMNET_INSTALLED_MODEL_ID_HINT,
         REDIMNET_PREFERRED_QUANT,
     );
-pub(crate) const WESPEAKER_PACK_PREFERENCE: crate::capability_pack::CapabilityPackPreference =
-    crate::capability_pack::CapabilityPackPreference::new(
-        WESPEAKER_EMBEDDER_PACK_ID,
-        WESPEAKER_INSTALLED_MODEL_ID_HINT,
-        WESPEAKER_PREFERRED_QUANT,
-    );
 
 /// Catalog / pull id of the default speaker-embedder pack.
 pub const SPEAKER_EMBEDDER_PACK_ID: &str = "redimnet2-b6-cn";
-/// Catalog / pull id of the optional WeSpeaker ResNet34 pack.
-pub const WESPEAKER_EMBEDDER_PACK_ID: &str = "wespeaker-voxceleb-resnet34-lm";
 
 /// User-facing label for the only supported speaker-embedder pack.
 pub const SPEAKER_EMBEDDER_PACK_LABEL: &str =
@@ -79,48 +66,30 @@ pub const VOICE_ID_NAMING_EMBEDDER_MISSING_REASON: &str = "Voice ID needs the Re
 pub(crate) const REDIMNET_EMBEDDING_SPACE_VERSION: &str = "redimnet2-b6-cn-v1";
 /// Frontend identity label for ReDimNet2-B6. Stable contract, not a human label.
 pub const REDIMNET_FRONTEND_VERSION: &str = "redimnet-tfmel-v1";
-pub(crate) const WESPEAKER_EMBEDDING_SPACE_VERSION: &str = "wespeaker-resnet-v1";
-pub(crate) const WESPEAKER_FRONTEND_VERSION: &str = "wespeaker-kaldi-hamming-v1";
 const MODEL_ID_METADATA_KEY: &str = "openasr.model.id";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SpeakerEmbedderFamily {
     ReDimNet2,
-    WeSpeakerResNet,
 }
 
 impl SpeakerEmbedderFamily {
     pub fn architecture_id(self) -> &'static str {
-        match self {
-            Self::ReDimNet2 => REDIMNET2_GGML_ARCHITECTURE_ID,
-            Self::WeSpeakerResNet => {
-                crate::models::aux_pack_registry::WESPEAKER_RESNET_ARCHITECTURE_ID
-            }
-        }
+        REDIMNET2_GGML_ARCHITECTURE_ID
     }
 
     /// Default catalog pull id when this family is selected but no size has
-    /// been chosen. WeSpeaker sizes share the architecture; the installed
-    /// pack's `openasr.model.id` is the source of truth on identity.
+    /// been chosen.
     pub fn default_catalog_model_id(self) -> &'static str {
-        match self {
-            Self::ReDimNet2 => SPEAKER_EMBEDDER_PACK_ID,
-            Self::WeSpeakerResNet => WESPEAKER_EMBEDDER_PACK_ID,
-        }
+        SPEAKER_EMBEDDER_PACK_ID
     }
 
     pub fn display_name(self) -> &'static str {
-        match self {
-            Self::ReDimNet2 => "ReDimNet2-B6",
-            Self::WeSpeakerResNet => "WeSpeaker ResNet",
-        }
+        "ReDimNet2-B6"
     }
 
     pub fn pack_env(self) -> &'static str {
-        match self {
-            Self::ReDimNet2 => REDIMNET_PACK_ENV,
-            Self::WeSpeakerResNet => WESPEAKER_PACK_ENV,
-        }
+        REDIMNET_PACK_ENV
     }
 
     pub fn missing_install_reason(self) -> String {
@@ -166,23 +135,6 @@ impl SpeakerEmbedderIdentity {
         }
     }
 
-    pub fn wespeaker_resnet(
-        pack_fingerprint: impl Into<String>,
-        catalog_model_id: impl Into<String>,
-    ) -> Self {
-        Self {
-            family: SpeakerEmbedderFamily::WeSpeakerResNet,
-            embedding_dim: 256,
-            pack_fingerprint: pack_fingerprint.into(),
-            catalog_model_id: catalog_model_id.into(),
-            space_family: "wespeaker",
-            space_model_id: "wespeaker-resnet",
-            model_version: WESPEAKER_EMBEDDING_SPACE_VERSION,
-            frontend_version: WESPEAKER_FRONTEND_VERSION,
-            calibration_version: crate::diarize::calibration::WESPEAKER_CALIBRATION_VERSION,
-        }
-    }
-
     /// Fixture identity that must never collide with a production space.
     pub fn unlabeled_fixture(
         family: SpeakerEmbedderFamily,
@@ -204,7 +156,6 @@ impl SpeakerEmbedderIdentity {
 }
 
 pub(crate) struct PreparedSelectedEmbedder {
-    pub(crate) family: SpeakerEmbedderFamily,
     pub(crate) catalog_model_id: String,
     pub(crate) source: PreparedEmbedderSource,
 }
@@ -213,14 +164,7 @@ impl PreparedSelectedEmbedder {
     pub(crate) fn identity(&self) -> SpeakerEmbedderIdentity {
         let fingerprint = self.source.content_id.clone();
         let model_id = self.catalog_model_id.clone();
-        match self.family {
-            SpeakerEmbedderFamily::ReDimNet2 => {
-                SpeakerEmbedderIdentity::redimnet2(fingerprint, model_id)
-            }
-            SpeakerEmbedderFamily::WeSpeakerResNet => {
-                SpeakerEmbedderIdentity::wespeaker_resnet(fingerprint, model_id)
-            }
-        }
+        SpeakerEmbedderIdentity::redimnet2(fingerprint, model_id)
     }
 }
 
@@ -246,12 +190,7 @@ pub(crate) fn redimnet_pack_path() -> Option<PathBuf> {
     crate::diarize::pack::resolve_pack(REDIMNET_PACK_ENV, REDIMNET_PACK_PREFERENCE)
 }
 
-pub(crate) fn wespeaker_pack_path() -> Option<PathBuf> {
-    crate::diarize::pack::resolve_pack(WESPEAKER_PACK_ENV, WESPEAKER_PACK_PREFERENCE)
-}
-
 /// Default capability probe: whether the ReDimNet2-B6 pack is resolvable.
-/// WeSpeaker presence does not flip diarization capability on.
 pub fn embedder_pack_installed() -> bool {
     redimnet_pack_path().is_some()
 }
@@ -259,30 +198,23 @@ pub fn embedder_pack_installed() -> bool {
 /// Resolve one requested family for both download planning and execution.
 /// An explicit override cannot be repaired by installing a different pack.
 pub(crate) fn selected_embedder_pack(
-    preference: VoiceIdEmbedderPreference,
+    preference: &VoiceIdEmbedderPreference,
 ) -> Result<Option<(SpeakerEmbedderFamily, PathBuf)>, String> {
-    let (family, path) = if preference == VoiceIdEmbedderPreference::WeSpeaker
-        || std::env::var_os(WESPEAKER_PACK_ENV).is_some_and(|v| !v.is_empty())
-    {
-        (
-            SpeakerEmbedderFamily::WeSpeakerResNet,
-            wespeaker_pack_path(),
-        )
-    } else {
-        (SpeakerEmbedderFamily::ReDimNet2, redimnet_pack_path())
-    };
-    match path {
+    if let VoiceIdEmbedderPreference::Unknown(value) = preference {
+        return Err(format!(
+            "unsupported voice_id_embedder {value:?}; select redimnet2 to use Voice ID"
+        ));
+    }
+    let family = SpeakerEmbedderFamily::ReDimNet2;
+    match redimnet_pack_path() {
         Some(path) if path.is_file() => Ok(Some((family, path))),
         Some(_) => Err(family.missing_install_reason()),
-        None if family == SpeakerEmbedderFamily::WeSpeakerResNet => {
-            Err(family.missing_install_reason())
-        }
         None => Ok(None),
     }
 }
 
 pub(crate) fn prepare_embedder(
-    preference: VoiceIdEmbedderPreference,
+    preference: &VoiceIdEmbedderPreference,
 ) -> Result<Option<PreparedSelectedEmbedder>, EmbedError> {
     let Some((family, path)) =
         selected_embedder_pack(preference).map_err(EmbedError::Unavailable)?
@@ -329,7 +261,6 @@ pub(crate) fn prepare_embedder(
         .to_string();
     let content_id = verified_pack.content_id().to_string();
     Ok(Some(PreparedSelectedEmbedder {
-        family,
         catalog_model_id,
         source: PreparedEmbedderSource {
             verified_pack,
@@ -389,8 +320,6 @@ mod tests {
     fn redimnet_pack_env_name_is_stable() {
         assert_eq!(REDIMNET_PACK_ENV, "OPENASR_REDIMNET_PACK");
         assert_eq!(REDIMNET_INSTALLED_MODEL_ID_HINT, "redimnet2-b6-cn");
-        assert_eq!(WESPEAKER_PACK_ENV, "OPENASR_WESPEAKER_PACK");
-        assert_eq!(WESPEAKER_EMBEDDER_PACK_ID, "wespeaker-voxceleb-resnet34-lm");
     }
 
     #[test]
@@ -552,68 +481,10 @@ mod tests {
                 "reason must name the pack family: {reason}"
             );
             assert!(
-                !reason.to_ascii_lowercase().contains("wespeaker"),
-                "reason must not mention WeSpeaker: {reason}"
-            );
-            assert!(
                 !reason.contains("active speaker-embedder"),
                 "reason must not use the retired dual-path wording: {reason}"
             );
         }
-    }
-
-    #[test]
-    fn selected_wespeaker_reason_names_its_pack_id() {
-        let reason = SpeakerEmbedderFamily::WeSpeakerResNet.missing_install_reason();
-        assert!(reason.contains(WESPEAKER_EMBEDDER_PACK_ID));
-        assert!(reason.contains("WeSpeaker ResNet"));
-        assert!(reason.contains(WESPEAKER_PACK_ENV));
-        assert_eq!(
-            SpeakerEmbedderFamily::ReDimNet2.default_catalog_model_id(),
-            SPEAKER_EMBEDDER_PACK_ID
-        );
-    }
-
-    fn isolated_empty_embedder_home() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        crate::test_process_env::with_test_process_env(
-            [
-                ("OPENASR_HOME", Some(dir.path().as_os_str().to_os_string())),
-                (WESPEAKER_PACK_ENV, None),
-                (REDIMNET_PACK_ENV, None),
-                ("OPENASR_MODELS_DIR", None),
-            ],
-            || {
-                let error = match prepare_embedder(VoiceIdEmbedderPreference::WeSpeaker) {
-                    Ok(_) => panic!("WeSpeaker preference with no pack must fail closed"),
-                    Err(error) => error,
-                };
-                match error {
-                    EmbedError::Unavailable(reason) => {
-                        assert!(
-                            reason.contains(WESPEAKER_EMBEDDER_PACK_ID),
-                            "missing WeSpeaker pack must name its catalog id, got {reason}"
-                        );
-                        assert!(
-                            reason.contains("WeSpeaker ResNet"),
-                            "missing WeSpeaker pack must name the family, got {reason}"
-                        );
-                    }
-                    other => panic!("expected Unavailable, got {other}"),
-                }
-                assert!(
-                    prepare_embedder(VoiceIdEmbedderPreference::ReDimNet2)
-                        .expect("ReDimNet absence is not an error at prepare")
-                        .is_none(),
-                    "default ReDimNet preference with no pack must yield None, not a silent WeSpeaker skip"
-                );
-            },
-        );
-    }
-
-    #[test]
-    fn prepare_embedder_wespeaker_preference_fails_closed_when_pack_missing() {
-        isolated_empty_embedder_home();
     }
 
     #[test]
@@ -623,18 +494,6 @@ mod tests {
         assert_eq!(redimnet.space_model_id, "redimnet2-b6");
         assert_eq!(redimnet.frontend_version, REDIMNET_FRONTEND_VERSION);
         assert_eq!(redimnet.embedding_dim, 192);
-
-        let wespeaker = SpeakerEmbedderIdentity::wespeaker_resnet(
-            "sha256:ws",
-            "wespeaker-voxceleb-resnet152-lm",
-        );
-        assert_eq!(wespeaker.space_family, "wespeaker");
-        assert_eq!(
-            wespeaker.catalog_model_id,
-            "wespeaker-voxceleb-resnet152-lm"
-        );
-        assert_eq!(wespeaker.frontend_version, WESPEAKER_FRONTEND_VERSION);
-        assert_eq!(wespeaker.embedding_dim, 256);
 
         let fixture = SpeakerEmbedderIdentity::unlabeled_fixture(
             SpeakerEmbedderFamily::ReDimNet2,

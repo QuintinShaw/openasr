@@ -11,8 +11,6 @@
 //! bias tensor for both K projections instead of baking a redundant all-zero
 //! tensor into the pack.
 
-#![allow(dead_code)]
-
 use crate::ggml_runtime::{GgmlLoadedTensor, GgmlLoadedWeightContext};
 
 #[derive(Debug, thiserror::Error)]

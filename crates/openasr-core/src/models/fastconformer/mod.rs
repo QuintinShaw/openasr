@@ -1,11 +1,4 @@
-//! Shared FastConformer encoder infrastructure: the dw-striding subsampling
-//! prelude + `nn::encoder::conformer_block` stack that `parakeet_ctc` and
-//! `parakeet_tdt` both build byte-for-byte identically (the TDT checkpoint
-//! honors `scale_input`/no-bias metadata the CTC checkpoint does not, but
-//! the graph shape and math are the same builder either way).
-//!
-//! The generic stack is independent of the head. Parakeet shares a linear
-//! output projection; the families choose the tail, errors and decoder policy.
+//! Shared FastConformer subsampling, weights, and encoder stack.
 
 pub(crate) mod contract;
 pub(crate) mod graph;

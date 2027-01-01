@@ -1,5 +1,3 @@
-#![cfg_attr(not(test), allow(dead_code))]
-
 use crate::api::native::NativeStreamingTranscriptEmitter;
 use crate::models::firered_punc::config::PUNC_LABELS;
 use crate::models::ggml_asr_executor::{
@@ -150,10 +148,23 @@ pub(crate) trait GgmlAsrStreamingTranscriptDriver: Send {
         Ok(Vec::new())
     }
 
+    /// Catch up with mid-utterance boundaries before a terminal operation if
+    /// no poll saw them. They are soft even when discovered just before finish.
+    fn settle_segments(
+        &mut self,
+    ) -> Result<Vec<GgmlAsrStreamingTranscriptUpdate>, GgmlAsrExecutionError> {
+        Ok(Vec::new())
+    }
+
     fn flush_updates(
         &mut self,
     ) -> Result<Vec<GgmlAsrStreamingTranscriptUpdate>, GgmlAsrExecutionError> {
         self.poll_updates()
+    }
+
+    /// Whether a pending display partial can stand in for a missing driver FINAL.
+    fn promote_pending_partial(&self) -> bool {
+        true
     }
 
     fn warm_up(&mut self) -> Result<(), GgmlAsrExecutionError> {
@@ -207,10 +218,20 @@ impl GgmlAsrStreamingTranscriptDriver for Box<dyn GgmlAsrStreamingTranscriptDriv
         self.as_mut().poll_updates()
     }
 
+    fn settle_segments(
+        &mut self,
+    ) -> Result<Vec<GgmlAsrStreamingTranscriptUpdate>, GgmlAsrExecutionError> {
+        self.as_mut().settle_segments()
+    }
+
     fn flush_updates(
         &mut self,
     ) -> Result<Vec<GgmlAsrStreamingTranscriptUpdate>, GgmlAsrExecutionError> {
         self.as_mut().flush_updates()
+    }
+
+    fn promote_pending_partial(&self) -> bool {
+        self.as_ref().promote_pending_partial()
     }
 
     fn warm_up(&mut self) -> Result<(), GgmlAsrExecutionError> {
@@ -292,6 +313,7 @@ where
 
     /// Test constructor: injectable clock, punctuation stage off (no probing
     /// of the environment for an installed FireRedPunc pack).
+    #[cfg(test)]
     pub(crate) fn new_with_clock(
         executor_id: &'static str,
         request: &GgmlAsrStreamingSessionRequest,
@@ -428,6 +450,9 @@ where
         let Some(mut update) = self.emitter.take_pending_partial_update() else {
             return Ok(Vec::new());
         };
+        if !self.driver.promote_pending_partial() {
+            return Ok(Vec::new());
+        }
         self.punctuate_final_update(&mut update, is_hard_boundary);
         self.emitter.apply_final(update, finalized_at)
     }
@@ -487,6 +512,17 @@ where
         Ok(())
     }
 
+    fn settle_segments(&mut self) -> Result<Vec<RealtimeEventEnvelope>, NativeAsrError> {
+        let updates = self
+            .driver
+            .settle_segments()
+            .map_err(|error| self.driver_error_to_native(error))?;
+        if updates.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.emit_updates(updates, false)
+    }
+
     /// Used by `flush`/`close`, both of which drain and settle whatever is
     /// left with no further continuation expected -- treated as a hard
     /// boundary.
@@ -494,11 +530,12 @@ where
         &mut self,
         is_hard_boundary: bool,
     ) -> Result<Vec<RealtimeEventEnvelope>, NativeAsrError> {
+        let mut events = self.settle_segments()?;
         let updates = self
             .driver
             .flush_updates()
             .map_err(|error| self.driver_error_to_native(error))?;
-        let mut events = self.emit_updates(updates, is_hard_boundary)?;
+        events.extend(self.emit_updates(updates, is_hard_boundary)?);
         let finalized = self.finalize_pending_output(is_hard_boundary)?;
         self.emitter
             .ensure_output_capacity(events.len() + finalized.len())?;
@@ -515,11 +552,12 @@ where
         &mut self,
         is_hard_boundary: bool,
     ) -> Result<Vec<RealtimeEventEnvelope>, NativeAsrError> {
+        let mut events = self.settle_segments()?;
         let updates = self
             .driver
             .finish_updates()
             .map_err(|error| self.driver_error_to_native(error))?;
-        let mut events = self.emit_updates(updates, is_hard_boundary)?;
+        events.extend(self.emit_updates(updates, is_hard_boundary)?);
         let finalized = self.finalize_pending_output(is_hard_boundary)?;
         self.emitter
             .ensure_output_capacity(events.len() + finalized.len())?;
@@ -568,8 +606,7 @@ where
             .driver
             .poll_updates()
             .map_err(|error| self.driver_error_to_native(error))?;
-        // Same source of finals as `push_audio` (the cadence-driven partial
-        // decode can also settle a sentence): soft.
+        // Any mid-utterance segment finalized by a poll is a soft boundary.
         self.emit_updates(updates, false)
     }
 
@@ -639,12 +676,13 @@ where
         if self.closed {
             return Ok(Vec::new());
         }
+        let mut events = self.settle_segments()?;
         let updates = self
             .driver
             .finish_updates()
             .map_err(|error| self.driver_error_to_native(error))?;
         // Session finish: hard boundary, same as `finalize_utterance`.
-        let mut events = self.emit_updates(updates, true)?;
+        events.extend(self.emit_updates(updates, true)?);
         let finalized = self.finalize_pending_output(true)?;
         self.emitter
             .ensure_output_capacity(events.len() + finalized.len())?;
@@ -1296,6 +1334,87 @@ mod tests {
         let finished = session.finish().unwrap();
         assert_event_types(&finished, &["transcript.final", "audio.input.stopped"]);
         assert_transcript_text(&finished[0], "所以今天就只能把他。", 1);
+    }
+
+    fn snapshot_session(
+        decode: fn(&[f32]) -> &'static str,
+    ) -> GgmlAsrStreamingTranscriptSession<Box<dyn GgmlAsrStreamingTranscriptDriver>> {
+        use crate::models::incremental_streaming_driver::{
+            STREAMING_PARTIAL_TUNING_FAST_SNAPSHOT, build_streaming_driver,
+        };
+        let request = request(true);
+        let driver = build_streaming_driver(
+            (),
+            "snapshot-streaming-test-executor",
+            request.selected_family.adapter_id,
+            &request,
+            STREAMING_PARTIAL_TUNING_FAST_SNAPSHOT,
+            move |_, input| {
+                Ok(crate::GgmlAsrExecutionResult {
+                    transcription: crate::Transcription {
+                        text: decode(&input.prepared_audio.samples_f32).into(),
+                        ..Default::default()
+                    },
+                    carry_context: None,
+                    decode_truncation: None,
+                })
+            },
+        );
+        GgmlAsrStreamingTranscriptSession::new_with_clock_and_punctuator(
+            "snapshot-streaming-test-executor",
+            &request,
+            driver,
+            test_clock(),
+            Some(appends_period_punctuator()),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn snapshot_terminal_does_not_promote_a_stale_partial() {
+        for end in [
+            GgmlAsrStreamingTranscriptSession::finish,
+            GgmlAsrStreamingTranscriptSession::flush,
+            GgmlAsrStreamingTranscriptSession::close,
+            GgmlAsrStreamingTranscriptSession::finalize_utterance,
+        ] {
+            let mut session =
+                snapshot_session(|audio| if audio.len() == 320 { "transient" } else { "" });
+            session.push_audio(test_frame(1, 0)).unwrap();
+            assert!(
+                session
+                    .poll_events()
+                    .unwrap()
+                    .iter()
+                    .any(|e| e.event_type == "transcript.partial")
+            );
+            session.push_audio(test_frame(2, 20)).unwrap();
+            assert!(
+                !end(&mut session)
+                    .unwrap()
+                    .iter()
+                    .any(|e| e.event_type == "transcript.final")
+            );
+        }
+    }
+
+    #[test]
+    fn snapshot_pause_is_soft_even_when_discovered_on_finish() {
+        let mut session = snapshot_session(|audio| if audio[0] != 0.0 { "prefix" } else { "tail" });
+        let format = crate::RealtimeAudioFormat::pcm16_mono_16khz();
+        for seq in 0..650 {
+            let sample = if (594..606).contains(&seq) { 0 } else { 4_000 };
+            let frame = RealtimeAudioFrame::new(seq, seq * 20, format, vec![sample; 320]).unwrap();
+            session.push_audio(frame).unwrap();
+        }
+        let events = session.finish().unwrap();
+        let finals: Vec<_> = events
+            .iter()
+            .filter(|event| event.event_type == "transcript.final")
+            .collect();
+        assert_eq!(finals.len(), 2);
+        assert_transcript_text(finals[0], "prefix", 1);
+        assert_transcript_text(finals[1], "tail。", 2);
     }
 
     #[test]

@@ -553,7 +553,7 @@ fn the_pack_order_cannot_override_measured_latency_or_a_partial_comparison() {
         ],
     }];
     let mut devices = [
-        device(ExecutionProvider::Cuda, 0, Some("0000:03:00.0")),
+        device(ExecutionProvider::Hip, 0, Some("0000:03:00.0")),
         device(ExecutionProvider::Cpu, 1, None),
     ];
     devices[0].memory = Some(GgmlDeviceMemory {
@@ -575,18 +575,19 @@ fn the_pack_order_cannot_override_measured_latency_or_a_partial_comparison() {
     p.pull.clone_from(&id);
     p.pack_sha256.clone_from(&quant.sha256);
     p.trials = vec![gpu, cpu];
-    let mut samples = std::collections::HashMap::from([(id.clone(), p)]);
+    p.fingerprint = profile::fingerprint(&devices).unwrap();
+    p.save(home.path()).unwrap();
+    let key = saved_calibration_key(home.path(), &devices).unwrap();
+    let saved = Profile::read(home.path(), &id).unwrap();
+    assert!(saved.matches(&key, devices.len()));
+    let mut samples = std::collections::HashMap::from([(id.clone(), saved)]);
     let route = |samples: &std::collections::HashMap<String, Profile>| {
-        let rows = rank_candidates(
-            &packs,
-            &devices,
-            &forecast,
-            samples,
-            memory,
-            false,
-            Some(&id),
-        );
+        let rows = rank_candidates(&packs, &devices, &forecast, samples, memory, false, None);
         assert!(rows.iter().all(|r| r.estimate.fits_memory == Some(true)));
+        if samples[&id].complete {
+            assert_eq!(rows[0].estimate.rtf_source, "measured");
+            assert_eq!(rows[0].estimate.rtf, Some(1.1));
+        }
         rows[0].device
     };
     let limits = forecast.limits(quant, memory);

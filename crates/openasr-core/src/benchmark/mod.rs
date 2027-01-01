@@ -4,14 +4,6 @@ use serde::Serialize;
 
 use crate::probe_wav_duration;
 
-pub mod suite;
-
-pub use suite::{
-    RegressionFinding, RegressionKind, SuiteBaseline, SuiteConfig, SuiteEntry, SuiteEntryMetrics,
-    Tolerances, check_quant_ordering, check_vs_cpp, compare_to_baseline, quant_rank,
-    render_suite_json, render_suite_markdown,
-};
-
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct BenchmarkResult {
     pub input: String,

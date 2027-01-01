@@ -15,17 +15,14 @@ impl TranscriptionBackend for MockBackend {
         if crate::testing::apply_mock_transcribe_delay() {
             return Err(BackendError::TranscriptionCanceled);
         }
-        // OADP Phase 0: fail closed instead of pretending the adapter applied.
-        if request.adapter_path.is_some() {
-            return Err(BackendError::AdapterNotSupported { backend: "mock" });
-        }
 
         let file_name = request
             .display_file_name
             .as_deref()
             .or_else(|| {
                 request
-                    .input_path
+                    .input
+                    .file_path()?
                     .file_name()
                     .and_then(|name| name.to_str())
             })
@@ -148,19 +145,6 @@ mod tests {
 
         let error = backend.transcribe(request).unwrap_err().to_string();
         assert!(error.contains("return_speaker_embeddings requires diarize=true"));
-    }
-
-    #[test]
-    fn mock_backend_rejects_adapter_instead_of_ignoring_it() {
-        let backend = MockBackend;
-        let request = TranscriptionRequest::new("fixtures/jfk.wav", "whisper-tiny")
-            .with_adapter_path(Some(std::path::PathBuf::from("adapter.oadp")));
-
-        let error = backend.transcribe(request).unwrap_err().to_string();
-
-        assert!(error.contains("Adapter packs"));
-        assert!(error.contains("mock backend"));
-        assert!(error.contains("rejected instead of silently ignoring"));
     }
 
     #[test]

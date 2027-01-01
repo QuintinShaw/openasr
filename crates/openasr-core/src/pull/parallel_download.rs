@@ -15,10 +15,10 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     PullError, PullProgress,
+    download::{DownloadedPartial, cleanup_partial},
     download_policy::{PullOptions, SegmentLowSpeedWindow, SegmentThroughputReference},
     file_size_and_sha256,
     http_download::{ByteRange, DownloadClient},
-    model_download::{DownloadedPartial, cleanup_partial},
     segment_worker::{
         SEGMENT_MAX_RETRIES, SegmentEvent, SegmentWriteOutcome, run_segment_worker,
         write_segment_body,
@@ -130,7 +130,7 @@ pub(super) fn segment_range(index: usize, size_bytes: u64, segment_bytes: u64) -
 /// stall on out-of-order bytes to hash them in file order, which defeats the
 /// point of concurrency. Instead, integrity is checked once, the same way an
 /// already-fully-resumed single-stream download is
-/// (`download_with_retries`' `resume_from == target.size_bytes` shortcut):
+/// (`download_with_retries`' complete-partial shortcut):
 /// after every segment is marked done, `download_parallel_attempt` rereads
 /// the whole file and compares its sha256 against the catalog-pinned digest
 /// in `verify_partial_and_install`, exactly like every other pull path. The
@@ -156,8 +156,8 @@ pub(super) struct SegmentedPartialMeta {
     /// The ETag every segment's response is checked against
     /// (`fetch_segment_once`); `None` when the source sent no ETag at all,
     /// in which case cross-segment consistency can't be checked and the
-    /// final sha256 comparison is the only integrity gate (same gap the
-    /// single-stream path already has today).
+    /// final sha256 comparison is the only integrity gate, as for a
+    /// single-stream response without an ETag.
     pub(super) etag: Option<String>,
     pub(super) segments_done: Vec<bool>,
     pub(super) updated_at_unix_seconds: u64,
@@ -575,9 +575,12 @@ pub(super) fn download_parallel_attempt<C: DownloadClient + ?Sized>(
     // the mutex) is exact, not just a snapshot.
     let worker_count = parallel.connections.min(remaining_count).max(1);
     let size_bytes = target.size_bytes;
+    // A factory failure must not leave earlier workers writing after return.
+    let clients = (0..worker_count)
+        .map(|_| (parallel.factory)())
+        .collect::<Result<Vec<_>, _>>()?;
     let mut handles = Vec::with_capacity(worker_count);
-    for _ in 0..worker_count {
-        let worker_client = (parallel.factory)()?;
+    for worker_client in clients {
         let worker_queue = queue.clone();
         let worker_abort = abort.clone();
         let worker_sender = sender.clone();
@@ -609,8 +612,8 @@ pub(super) fn download_parallel_attempt<C: DownloadClient + ?Sized>(
     drop(sender);
 
     let mut first_error: Option<PullError> = None;
-    let mut canceled = false;
-    let mut paused = false;
+    let mut control = None;
+    let mut discard_partial = false;
     loop {
         match receiver.recv_timeout(Duration::from_millis(100)) {
             Ok(SegmentEvent::Progress(delta)) => {
@@ -633,50 +636,54 @@ pub(super) fn download_parallel_attempt<C: DownloadClient + ?Sized>(
             }
             Ok(SegmentEvent::Done(index)) => {
                 meta.segments_done[index] = true;
-                write_partial_segments_meta(&paths.partial_segments_meta_path, &meta)?;
+                if let Err(error) =
+                    write_partial_segments_meta(&paths.partial_segments_meta_path, &meta)
+                {
+                    first_error.get_or_insert(error);
+                    abort.store(true, Ordering::SeqCst);
+                }
             }
             Ok(SegmentEvent::Failed(error)) => {
-                let is_etag_change = matches!(error, PullError::EtagChanged { .. });
-                if first_error.is_none() {
-                    first_error = Some(error);
-                }
+                // No segment is resumable across an object swap.
+                discard_partial |= matches!(error, PullError::EtagChanged { .. });
+                first_error.get_or_insert(error);
                 abort.store(true, Ordering::SeqCst);
-                if is_etag_change {
-                    // Same "can't selectively resume across an object swap"
-                    // reasoning as the probe-time ETag check above.
-                    cleanup_partial(paths);
-                }
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
-        if !canceled && !paused {
+        if control.is_none() {
             if should_cancel() {
-                canceled = true;
-                abort.store(true, Ordering::SeqCst);
+                discard_partial = true;
+                control = Some(PullError::Canceled {
+                    reference: target.pull.clone(),
+                });
             } else if should_pause() {
-                paused = true;
+                control = Some(PullError::Paused {
+                    reference: target.pull.clone(),
+                });
+            }
+            if control.is_some() {
                 abort.store(true, Ordering::SeqCst);
             }
         }
     }
     for handle in handles {
-        let _ = handle.join();
+        if handle.join().is_err() {
+            first_error.get_or_insert_with(|| PullError::Io {
+                path: paths.partial_path.clone(),
+                source: io::Error::other("segment worker panicked"),
+            });
+        }
     }
 
-    if canceled {
+    // Drain all writers before cleanup. Cancellation still discards the file,
+    // but never replaces a real failure reported by an in-flight worker.
+    if discard_partial {
         cleanup_partial(paths);
-        return Err(PullError::Canceled {
-            reference: target.pull.clone(),
-        });
     }
-    if let Some(error) = first_error {
+    if let Some(error) = first_error.or(control) {
         return Err(error);
-    }
-    if paused {
-        return Err(PullError::Paused {
-            reference: target.pull.clone(),
-        });
     }
     if meta.segments_done.iter().any(|done| !done) {
         // Unreachable in practice: every other exit path above requires the

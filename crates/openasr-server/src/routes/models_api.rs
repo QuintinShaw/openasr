@@ -11,38 +11,44 @@ use crate::*;
 pub(crate) async fn local_models(
     Extension(distribution): Extension<DistributionContext>,
 ) -> Result<Json<LocalModelsResponse>, ApiError> {
-    let home = distribution.openasr_home()?;
-    let packs = list_installed_packs(&home).map_err(ApiError::Pull)?;
-    let default_pull =
-        resolve_default_pack(&home, distribution.catalog_source())?.map(|pack| pack.pull);
-    Ok(Json(LocalModelsResponse {
-        object: "list",
-        data: packs
-            .into_iter()
-            .map(|pack| {
-                let is_default = default_pull.as_deref() == Some(pack.pull.as_str());
-                LocalModelResponse { pack, is_default }
-            })
-            .collect(),
-    }))
+    blocking_request(move || {
+        let home = distribution.openasr_home()?;
+        let packs = list_installed_packs(&home).map_err(ApiError::Pull)?;
+        let default_pull =
+            resolve_default_pack(&home, distribution.catalog_source())?.map(|pack| pack.pull);
+        Ok(Json(LocalModelsResponse {
+            object: "list",
+            data: packs
+                .into_iter()
+                .map(|pack| {
+                    let is_default = default_pull.as_deref() == Some(pack.pull.as_str());
+                    LocalModelResponse { pack, is_default }
+                })
+                .collect(),
+        }))
+    })
+    .await
 }
 
 pub(crate) async fn default_model(
     State(runtime): State<ServerRuntime>,
     Extension(distribution): Extension<DistributionContext>,
 ) -> Result<Json<DefaultModelResponse>, ApiError> {
-    let home = distribution.openasr_home()?;
-    let response = default_model_response_with_pending_snapshot(&runtime, || {
-        match runtime.resolve_served_native_pack()? {
-            Some(served) => default_model_response_from_served(&home, &served),
-            None => default_model_response(
-                &home,
-                distribution.catalog_source(),
-                runtime.model_pack_path.served_pack_path().as_deref(),
-            ),
-        }
-    })?;
-    Ok(Json(response))
+    blocking_request(move || {
+        let home = distribution.openasr_home()?;
+        default_model_response_with_pending_snapshot(&runtime, || {
+            match runtime.resolve_served_native_pack()? {
+                Some(served) => default_model_response_from_served(&home, &served),
+                None => default_model_response(
+                    &home,
+                    distribution.catalog_source(),
+                    runtime.model_pack_path.served_pack_path().as_deref(),
+                ),
+            }
+        })
+        .map(Json)
+    })
+    .await
 }
 
 pub(crate) fn default_model_response_with_pending_snapshot(
@@ -68,65 +74,85 @@ pub(crate) async fn set_default_model(
     Extension(distribution): Extension<DistributionContext>,
     Json(request): Json<SetDefaultRequest>,
 ) -> Result<Response, ApiError> {
-    let home = distribution.openasr_home()?;
-    let pack = resolve_installed_pack_for_default(&home, distribution.catalog_source(), &request)?;
-    let preference = request.quant_preference_for_pack(&pack);
-    let target = crate::realtime::realtime_execution_target_preference(&home)?;
-    if runtime.backend == BackendKind::Native && runtime.native_rebind_blocked() {
+    blocking_request(move || {
+        let home = distribution.openasr_home()?;
+        let pack =
+            resolve_installed_pack_for_default(&home, distribution.catalog_source(), &request)?;
+        let preference = request.quant_preference_for_pack(&pack);
+        let target = crate::realtime::realtime_execution_target_preference(&home)?;
+        if runtime.backend == BackendKind::Native && runtime.native_rebind_blocked() {
+            runtime
+                .native_execution
+                .remote_policy()
+                .request_idle_switch(pack.pull.clone());
+            let body = default_model_response_with_idle_switch(
+                &home,
+                distribution.catalog_source(),
+                runtime.model_pack_path.served_pack_path().as_deref(),
+                Some(pack.pull),
+            )?;
+            return Ok((StatusCode::ACCEPTED, Json(body)).into_response());
+        }
         runtime
             .native_execution
             .remote_policy()
-            .request_idle_switch(pack.pull.clone());
-        let body = default_model_response_with_idle_switch(
+            .cancel_idle_switch();
+        activate_default_model_blocking(
+            &runtime,
+            &home,
+            &pack,
+            preference,
+            target,
+            DefaultModelActivationMode::PersistSelection,
+        )?;
+
+        Ok(Json(default_model_response_with_idle_switch(
             &home,
             distribution.catalog_source(),
             runtime.model_pack_path.served_pack_path().as_deref(),
-            Some(pack.pull),
-        )?;
-        return Ok((StatusCode::ACCEPTED, Json(body)).into_response());
-    }
-    runtime
-        .native_execution
-        .remote_policy()
-        .cancel_idle_switch();
-    activate_default_model_blocking(
-        &runtime,
-        &home,
-        &pack,
-        preference,
-        target,
-        DefaultModelActivationMode::PersistSelection,
-    )?;
-
-    Ok(Json(default_model_response_with_idle_switch(
-        &home,
-        distribution.catalog_source(),
-        runtime.model_pack_path.served_pack_path().as_deref(),
-        None,
-    )?)
-    .into_response())
+            None,
+        )?)
+        .into_response())
+    })
+    .await
 }
 
 pub(crate) async fn cancel_idle_switch(
     State(runtime): State<ServerRuntime>,
     Extension(distribution): Extension<DistributionContext>,
 ) -> Result<Json<DefaultModelResponse>, ApiError> {
-    runtime
-        .native_execution
-        .remote_policy()
-        .cancel_idle_switch();
-    let home = distribution.openasr_home()?;
-    Ok(Json(default_model_response_with_idle_switch(
-        &home,
-        distribution.catalog_source(),
-        runtime.model_pack_path.served_pack_path().as_deref(),
-        None,
-    )?))
+    blocking_request(move || {
+        runtime
+            .native_execution
+            .remote_policy()
+            .cancel_idle_switch();
+        let home = distribution.openasr_home()?;
+        Ok(Json(default_model_response_with_idle_switch(
+            &home,
+            distribution.catalog_source(),
+            runtime.model_pack_path.served_pack_path().as_deref(),
+            None,
+        )?))
+    })
+    .await
 }
 
 pub(crate) fn idle_switch_slot_is_clear(runtime: &ServerRuntime) -> bool {
     let policy = runtime.native_execution.remote_policy();
     !runtime.native_rebind_blocked() && policy.files_idle() && !policy.has_held_realtime()
+}
+
+/// Finish on the current blocking worker when it already owns teardown;
+/// its caller observes the idle switch before the worker joins.
+pub(crate) fn apply_or_schedule_idle_switch_blocking(
+    runtime: ServerRuntime,
+    distribution: DistributionContext,
+) {
+    if idle_switch_slot_is_clear(&runtime) {
+        apply_pending_idle_switch_if_idle(&runtime, &distribution);
+    } else {
+        schedule_apply_pending_idle_switch_when_native_idle(runtime, distribution);
+    }
 }
 
 /// Native realtime `join`/`detach_cancel` drop the command channel but leave
@@ -136,8 +162,12 @@ pub(crate) fn schedule_apply_pending_idle_switch_when_native_idle(
     runtime: ServerRuntime,
     distribution: DistributionContext,
 ) {
-    if idle_switch_slot_is_clear(&runtime) {
-        apply_pending_idle_switch_if_idle(&runtime, &distribution);
+    if runtime
+        .native_execution
+        .remote_policy()
+        .pending_idle_switch()
+        .is_none()
+    {
         return;
     }
     let Ok(handle) = tokio::runtime::Handle::try_current() else {
@@ -155,12 +185,18 @@ pub(crate) fn schedule_apply_pending_idle_switch_when_native_idle(
                 return;
             }
             if idle_switch_slot_is_clear(&runtime) {
-                apply_pending_idle_switch_if_idle(&runtime, &distribution);
-                return;
+                break;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        apply_pending_idle_switch_if_idle(&runtime, &distribution);
+        if let Err(error) = blocking_request(move || {
+            apply_pending_idle_switch_if_idle(&runtime, &distribution);
+            Ok::<_, ApiError>(())
+        })
+        .await
+        {
+            eprintln!("openasr-server: idle model switch task failed: {error}");
+        }
     });
 }
 
@@ -233,9 +269,11 @@ pub(crate) fn activate_default_model_blocking(
     let _activation_activity =
         (runtime.backend == BackendKind::Native).then(NativeActivityGuard::enter);
 
+    #[cfg(any(test, feature = "test-support"))]
     runtime
         .model_pack_path
         .inject_activation_failure(ModelActivationFailpoint::PackVerification)?;
+    let file_stamp = ServedPackFileStamp::read(&pack.path);
     let verified_pack = openasr_core::PackVerifier
         .verify_candidate(openasr_core::PackCandidate::new(pack.path.clone()))
         .map_err(|error| {
@@ -243,6 +281,7 @@ pub(crate) fn activate_default_model_blocking(
                 "default model pack is not a verified activation pack: {error}"
             ))
         })?;
+    #[cfg(any(test, feature = "test-support"))]
     runtime
         .model_pack_path
         .inject_activation_failure(ModelActivationFailpoint::CandidateResolution)?;
@@ -290,6 +329,15 @@ pub(crate) fn activate_default_model_blocking(
         target,
         mode,
         verified_pack: &verified_pack,
+        verified_file: file_stamp.filter(|stamp| {
+            ServedPackFileStamp::read(&pack.path) == Some(*stamp)
+                && openasr_core::native_runtime_model_adapter_for_verified_pack(
+                    verified_pack.clone(),
+                )
+                .is_some_and(|adapter| {
+                    resolve_verified_native_runtime_model_identity(&adapter, None).is_ok()
+                })
+        }),
     };
     let mut attempted = std::collections::HashSet::new();
     let mut pin_lane = false;
@@ -346,6 +394,7 @@ struct NativeActivationContext<'a> {
     target: openasr_core::ExecutionTarget,
     mode: DefaultModelActivationMode,
     verified_pack: &'a openasr_core::VerifiedPack,
+    verified_file: Option<ServedPackFileStamp>,
 }
 
 impl NativeActivationContext<'_> {
@@ -366,32 +415,42 @@ impl NativeActivationContext<'_> {
                 facts.exact_lane().candidate().placement,
             ),
         );
+        #[cfg(any(test, feature = "test-support"))]
         runtime
             .model_pack_path
             .inject_activation_failure(ModelActivationFailpoint::QuoteObservation)?;
         let quote = resolved_activation.quote().map_err(|reason| {
             ApiError::BadRequest(format!("default model activation quote failed: {reason}"))
         })?;
+        #[cfg(any(test, feature = "test-support"))]
         runtime
             .model_pack_path
             .inject_activation_failure(ModelActivationFailpoint::BrokerReservation)?;
         let reservation = quote.reserve(services.as_ref()).map_err(|reason| {
             ApiError::BadRequest(format!("default model activation reserve failed: {reason}"))
         })?;
+        #[cfg(any(test, feature = "test-support"))]
         runtime
             .model_pack_path
             .inject_activation_failure(ModelActivationFailpoint::NativeMaterialization)?;
         let guard = NativeActivationGuard::stage(runtime, identity, reservation);
+        #[cfg(any(test, feature = "test-support"))]
+        let injected = runtime
+            .model_pack_path
+            .selection_write_fault()
+            .map(|fault| facts.with_write_fault_for_test(fault));
+        #[cfg(any(test, feature = "test-support"))]
+        let facts = injected.as_ref().unwrap_or(facts);
         let result = facts.attest_and_commit(
             self.home,
             self.pack,
             self.preference.clone(),
             self.mode,
-            runtime.model_pack_path.selection_write_fault(),
             |facts| self.attest(facts, pin_lane, guard.reservation.context()),
         );
         guard.finish(result)?;
 
+        #[cfg(any(test, feature = "test-support"))]
         runtime
             .model_pack_path
             .inject_activation_failure(ModelActivationFailpoint::DurableCommitBeforeLivePublish)?;
@@ -399,7 +458,7 @@ impl NativeActivationContext<'_> {
         // Durable V2 is the commit frontier. Live publication is the non-fallible
         // follow-up: it must not run before persist, and a failed persist must
         // leave the previous live path in place.
-        runtime.publish_attested_native_model(identity.clone());
+        runtime.publish_attested_native_model(identity.clone(), self.verified_file);
         Ok(identity.clone())
     }
 
@@ -428,6 +487,7 @@ impl NativeActivationContext<'_> {
         if self.runtime.backend != BackendKind::Native {
             return Ok(identity);
         }
+        #[cfg(any(test, feature = "test-support"))]
         self.runtime
             .model_pack_path
             .inject_activation_failure(ModelActivationFailpoint::FirstComputeAttestation)?;
@@ -447,6 +507,7 @@ impl NativeActivationContext<'_> {
         if let Some(snapshot) = probe {
             validate_native_activation_probe(snapshot, plan, lane)?;
         }
+        #[cfg(any(test, feature = "test-support"))]
         self.runtime
             .model_pack_path
             .inject_activation_failure(ModelActivationFailpoint::Reconciliation)?;
@@ -565,57 +626,64 @@ pub(crate) async fn delete_model(
     AxumPath(id): AxumPath<String>,
     Extension(distribution): Extension<DistributionContext>,
 ) -> Result<Json<DeleteModelResponse>, ApiError> {
-    let home = distribution.openasr_home()?;
-    let catalog = distribution
-        .catalog_source()
-        .map(|source| load_catalog_for_source(source, &home))
-        .transpose()
-        .map_err(ApiError::Catalog)?;
-    let _activation_barrier = runtime.begin_native_activation()?;
-    if runtime.backend == BackendKind::Native && runtime.native_rebind_blocked() {
-        return Err(ApiError::Conflict(
+    blocking_request(move || {
+        let home = distribution.openasr_home()?;
+        let catalog = distribution
+            .catalog_source()
+            .map(|source| load_catalog_for_source(source, &home))
+            .transpose()
+            .map_err(ApiError::Catalog)?;
+        let _activation_barrier = runtime.begin_native_activation()?;
+        if runtime.backend == BackendKind::Native && runtime.native_rebind_blocked() {
+            return Err(ApiError::Conflict(
             "Cannot delete a model while a native transcription or realtime session is running."
                 .to_string(),
         ));
-    }
-    let (removed, cleared) = openasr_core::default_selection::uninstall(
-        &home,
-        &id,
-        catalog.as_ref(),
-        Some(distribution.native_execution_services.as_ref()),
-    )?;
-    if cleared {
-        runtime.clear_active_native_model();
-    }
-    Ok(Json(DeleteModelResponse {
-        deleted: removed.is_some(),
-        pack: removed,
-    }))
+        }
+        let (removed, cleared) = openasr_core::default_selection::uninstall(
+            &home,
+            &id,
+            catalog.as_ref(),
+            Some(distribution.native_execution_services.as_ref()),
+        )?;
+        if cleared {
+            runtime.clear_active_native_model();
+        }
+        Ok(Json(DeleteModelResponse {
+            deleted: removed.is_some(),
+            pack: removed,
+        }))
+    })
+    .await
 }
 
 pub(crate) async fn import_local_model(
     Extension(distribution): Extension<DistributionContext>,
     Json(request): Json<ImportLocalModelRequest>,
 ) -> Result<Json<ImportLocalModelResponse>, ApiError> {
-    let home = distribution.openasr_home()?;
-    let path = resolve_local_pull_source_path(request.path)?;
-    let catalog = load_catalog_for_optional_source(distribution.catalog_source(), &home)
-        .map_err(ApiError::Catalog)?;
-    let resolved = resolve_catalog_model_pack_from_path(&catalog, &path).map_err(ApiError::Pull)?;
-    ensure_explicit_model_license_acceptance(&resolved, request.accept_license == Some(true))?;
-    let mut progress = |_| {};
-    let installed = install_catalog_model_pack_from_path_with_execution_services(
-        &catalog,
-        path,
-        &home,
-        Some(distribution.native_execution_services.as_ref()),
-        &mut progress,
-    )
-    .map_err(ApiError::Pull)?;
-    Ok(Json(ImportLocalModelResponse {
-        object: "model.local_import",
-        installed,
-    }))
+    blocking_request(move || {
+        let home = distribution.openasr_home()?;
+        let path = resolve_local_pull_source_path(request.path)?;
+        let catalog = load_catalog_for_optional_source(distribution.catalog_source(), &home)
+            .map_err(ApiError::Catalog)?;
+        let resolved =
+            resolve_catalog_model_pack_from_path(&catalog, &path).map_err(ApiError::Pull)?;
+        ensure_explicit_model_license_acceptance(&resolved, request.accept_license == Some(true))?;
+        let mut progress = |_| {};
+        let installed = install_catalog_model_pack_from_path_with_execution_services(
+            &catalog,
+            path,
+            &home,
+            Some(distribution.native_execution_services.as_ref()),
+            &mut progress,
+        )
+        .map_err(ApiError::Pull)?;
+        Ok(Json(ImportLocalModelResponse {
+            object: "model.local_import",
+            installed,
+        }))
+    })
+    .await
 }
 
 pub(crate) fn matching_installed_pack(
@@ -631,8 +699,7 @@ pub(crate) fn matching_installed_pack(
 }
 
 // Default-model resolution/persistence is NOT reimplemented here: it is owned
-// by `openasr_core::default_selection` (fail-closed: config.default_model wins,
-// the default.json pointer is a fallback only, and a configured-but-uninstalled
+// by `openasr_core::default_selection` (V2 is the sole authority, and an uninstalled
 // default never silently substitutes a different installed pack). This module
 // stays a thin delegate so the server, the CLI, and (eventually) the desktop
 // shell all read the same resolver.
@@ -910,7 +977,8 @@ pub(crate) async fn submit_capability_request(
         ));
     }
     let device_id = auth
-        .pairing_device_id_for_headers(&headers)
+        .read_pairing(&headers, ServerAuth::pairing_device_id_for_headers)
+        .await?
         .unwrap_or_else(|| "operator".to_string());
     let intent = CapabilityIntent {
         device_id,

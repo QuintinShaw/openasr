@@ -2,8 +2,7 @@
 //! The existing prepared cache owns the model; a failed checkout only retires
 //! the session. Never put a request, KV state or a backend handle in the model.
 use crate::models::system_memory_owner::{
-    SystemMemoryAllocationOutcome, SystemMemoryAllocationQuote,
-    SystemMemoryAllocationTransactionError, SystemMemoryOwner,
+    SystemMemoryAllocationOutcome, SystemMemoryAllocationQuote, SystemMemoryOwner,
 };
 use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
@@ -19,6 +18,13 @@ use super::super::graph_runtime_config::{
 use crate::ggml_runtime::{GgmlCpuGraphConfig, GgufRuntimeSourcePreflight};
 use std::fmt;
 
+#[cfg(all(test, unix))]
+pub(crate) fn with_committed_cache_journal(job: impl FnOnce()) {
+    let journal = super::ExecutionCacheJournalScope::begin();
+    job();
+    journal.finish(true);
+}
+
 /// A path digest alone cannot authorize caching a replaced mapping.
 pub(crate) fn is_sealed_store_source(source: &crate::GgmlRuntimeSource) -> bool {
     let Some(id) = source.trusted_store_content_id() else {
@@ -27,6 +33,18 @@ pub(crate) fn is_sealed_store_source(source: &crate::GgmlRuntimeSource) -> bool 
     id == source.content_id()
         && crate::content_store::default_models_root()
             .is_some_and(|root| matches_sealed_generation(&root, source, &id))
+}
+
+/// Reject a replaced installed object without confusing it with an unchanged
+/// object whose permissions required the unsealed, hash-verifying path.
+pub(crate) fn installed_source_generation_matches(source: &crate::GgmlRuntimeSource) -> bool {
+    if !crate::content_store::is_content_addressed_object_path(source.path()) {
+        return true;
+    }
+    crate::content_store::open_pack_file(source.path(), true)
+        .ok()
+        .and_then(|file| crate::StrongFileIdentity::of_file(&file, &file.metadata().ok()?))
+        == Some(source.strong_file_identity())
 }
 
 pub(crate) fn matches_sealed_generation(
@@ -43,6 +61,8 @@ pub(crate) fn matches_sealed_generation(
 pub(crate) struct LoadedModel<W> {
     pub(crate) preflight: GgufRuntimeSourcePreflight,
     pub(crate) weights: W,
+    pub(crate) _local_residency:
+        Option<crate::device::pack_weight_residency::PackWeightResidencyHandle>,
 }
 
 impl<W> LoadedModel<W> {
@@ -149,10 +169,9 @@ impl SharedSessionPoolLimits {
 }
 
 /// Limits for families that need more than one mutable runtime for the same
-/// content/lane key. `max_instances_per_key` bounds active plus idle actors;
-/// callers beyond that bound wait for an exclusive checkout rather than
-/// serializing all inference calls through one actor or starting an unbounded
-/// build storm.
+/// content/lane key. Device and legacy checkouts share the instance cap.
+/// CPU file and live checkouts have separate active limits, but share idle
+/// actors and the same memory admission and retention budgets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct SessionPoolLimits {
     pub(crate) max_idle_entries: usize,
@@ -186,6 +205,7 @@ struct Waiter {
     model: String,
     max_sessions: usize,
     minimum: usize,
+    limit: usize,
     bypassed: bool,
 }
 
@@ -199,12 +219,12 @@ impl Usage {
     // Skip saturated model slots, not just the head of the process queue.
     // A thread-limited waiter allows one smaller job to backfill the gap;
     // after that, drain enough capacity for it even under continuous arrivals.
-    fn next(&self, available: usize) -> Option<usize> {
+    fn next(&self) -> Option<usize> {
         for (index, waiter) in self.queue.iter().enumerate() {
             if !waiter.has_slot(&self.sessions) {
                 continue;
             }
-            if available >= waiter.minimum {
+            if waiter.limit.saturating_sub(self.threads) >= waiter.minimum {
                 return Some(index);
             }
             if waiter.bypassed {
@@ -217,38 +237,77 @@ impl Usage {
 
 struct ProcessCpuThreadBudget {
     limit: usize,
+    default_team: usize,
     preparing: AtomicUsize,
     usage: Mutex<Usage>,
     wake: Condvar,
 }
 
+#[cfg(test)]
+pub(crate) fn test_cpu_preparing_count() -> usize {
+    ProcessCpuThreadBudget::process()
+        .preparing
+        .load(Ordering::Relaxed)
+}
+
+#[cfg(test)]
+pub(crate) fn test_active_cpu_file_sessions() -> usize {
+    ProcessCpuThreadBudget::process()
+        .usage
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .sessions
+        .values()
+        .sum()
+}
+
 struct CpuSessionPermit<'a> {
     budget: &'a ProcessCpuThreadBudget,
-    model: String,
+    model: Option<String>,
     threads: Cell<usize>,
     requested: usize,
+    limit: usize,
+    configured_threads: bool,
 }
 
 impl ProcessCpuThreadBudget {
     fn process() -> &'static Self {
         static PROCESS: OnceLock<ProcessCpuThreadBudget> = OnceLock::new();
-        PROCESS.get_or_init(|| Self::new(process_thread_limit()))
+        PROCESS.get_or_init(|| {
+            let logical = std::thread::available_parallelism().map_or(1, usize::from);
+            let mut budget = Self::new(logical);
+            budget.default_team = process_thread_limit(logical);
+            budget
+        })
     }
 
     fn new(limit: usize) -> Self {
         Self {
             limit,
+            default_team: limit,
             preparing: AtomicUsize::new(0),
             usage: Mutex::default(),
             wake: Condvar::new(),
         }
     }
 
+    #[cfg(test)]
     fn acquire<'a>(
         &'a self,
         model: &str,
         max_sessions: usize,
         requested: usize,
+        canceled: impl Fn() -> bool,
+    ) -> Result<CpuSessionPermit<'a>, SessionError> {
+        self.acquire_bounded(model, max_sessions, requested, self.limit, canceled)
+    }
+
+    fn acquire_bounded<'a>(
+        &'a self,
+        model: &str,
+        max_sessions: usize,
+        requested: usize,
+        limit: usize,
         canceled: impl Fn() -> bool,
     ) -> Result<CpuSessionPermit<'a>, SessionError> {
         let mut usage = self
@@ -258,8 +317,8 @@ impl ProcessCpuThreadBudget {
         let id = std::thread::current().id();
         // A graph cannot grow its team mid-flight. Give the first peer the
         // rounded-up share, but admit the next on the remainder (e.g. 4+3).
-        let first_share = self.limit.div_ceil(max_sessions);
-        let min_share = (self.limit / max_sessions).max(1);
+        let first_share = limit.div_ceil(max_sessions);
+        let min_share = (limit / max_sessions).max(1);
         // No queue storage or wakeup is needed on the uncontended path.
         let uncontended = usage.threads == 0 && usage.queue.is_empty();
         if !uncontended {
@@ -268,6 +327,7 @@ impl ProcessCpuThreadBudget {
                 model: model.to_owned(),
                 max_sessions,
                 minimum: requested.min(min_share),
+                limit,
                 bypassed: false,
             });
         }
@@ -282,7 +342,7 @@ impl ProcessCpuThreadBudget {
             if uncontended {
                 break model.to_owned();
             }
-            if let Some(index) = usage.next(self.limit - usage.threads)
+            if let Some(index) = usage.next()
                 && usage.queue[index].id == id
             {
                 let Usage {
@@ -307,7 +367,7 @@ impl ProcessCpuThreadBudget {
         let grant = if usage.threads == 0 && self.preparing.load(Ordering::Relaxed) > 1 {
             first_share
         } else {
-            self.limit - usage.threads
+            limit.saturating_sub(usage.threads)
         };
         let threads = requested.min(grant);
         usage.threads += threads;
@@ -317,17 +377,42 @@ impl ProcessCpuThreadBudget {
         }
         Ok(CpuSessionPermit {
             budget: self,
-            model: key,
+            model: Some(key),
             threads: Cell::new(threads),
             requested,
+            limit,
+            configured_threads: false,
         })
+    }
+
+    fn acquire_operation(&self, max_sessions: usize, requested: usize) -> CpuSessionPermit<'_> {
+        let mut usage = self
+            .usage
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // A real-time push cannot queue behind a file that owns the entire
+        // budget. Charge the temporary overage so subsequent files wait.
+        let threads = requested.min(
+            self.default_team
+                .saturating_sub(usage.threads)
+                .max(self.default_team / max_sessions)
+                .max(1),
+        );
+        usage.threads += threads;
+        CpuSessionPermit {
+            budget: self,
+            model: None,
+            threads: Cell::new(threads),
+            requested,
+            limit: self.default_team,
+            configured_threads: false,
+        }
     }
 }
 
-// Respect affinity/cgroup limits. On Linux x86, avoid counting both SMT
-// siblings as independent cores for the shared compute team.
-fn process_thread_limit() -> usize {
-    let available = std::thread::available_parallelism().map_or(1, usize::from);
+// Keep the established OpenMP team width on Linux x86; explicit file requests
+// still share a hard admission limit of the available logical CPUs.
+fn process_thread_limit(available: usize) -> usize {
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     if let Ok(info) = std::fs::read_to_string("/proc/cpuinfo") {
         let cores = info
@@ -382,7 +467,7 @@ impl CpuSessionPermit<'_> {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         // Our own frontend hint was dropped before dispatch.
         if usage.queue.is_empty() && self.budget.preparing.load(Ordering::Relaxed) == 0 {
-            let extra = (target - threads).min(self.budget.limit - usage.threads);
+            let extra = (target - threads).min(self.limit.saturating_sub(usage.threads));
             usage.threads += extra;
             self.threads.set(threads + extra);
         }
@@ -391,23 +476,60 @@ impl CpuSessionPermit<'_> {
 
 impl CpuSessionPermit<'static> {
     fn acquire(
-        model: &str,
+        model: Option<&str>,
         max_sessions: usize,
         encoder: GgmlCpuGraphConfig,
         decoder: GgmlCpuGraphConfig,
-        control: &crate::TranscriptionControl,
+        scope: CpuPermitScope,
+        canceled: impl Fn() -> bool,
     ) -> Result<Self, SessionError> {
         let budget = ProcessCpuThreadBudget::process();
-        let requested = request_inference_threads_override().unwrap_or_else(|| {
-            if super::super::graph_runtime_config::linux_x86_openmp()
-                && !super::super::graph_runtime_config::has_explicit_thread_override()
-            {
-                budget.limit.min(usize::from(crate::MAX_INFERENCE_THREADS))
+        let configured_threads = matches!(
+            scope,
+            CpuPermitScope::File {
+                configured_threads: true,
+                ..
+            }
+        );
+        let request_threads = request_inference_threads_override();
+        let default_team = !configured_threads
+            && super::super::graph_runtime_config::linux_x86_openmp()
+            && !super::super::graph_runtime_config::has_explicit_thread_override();
+        let requested = request_threads.unwrap_or_else(|| {
+            if default_team {
+                budget
+                    .default_team
+                    .min(usize::from(crate::MAX_INFERENCE_THREADS))
+            } else if configured_threads {
+                encoder
+                    .n_threads
+                    .unwrap_or(4)
+                    .max(decoder.n_threads.unwrap_or(4))
             } else {
                 encoder.n_threads.max(decoder.n_threads).unwrap_or(4)
             }
         });
-        budget.acquire(model, max_sessions, requested, || control.is_canceled())
+        if let Some(model) = model {
+            // Default teams share physical cores; only explicit or graph-owned
+            // widths may use the remaining logical CPUs.
+            let limit = if matches!(scope, CpuPermitScope::File { .. })
+                && (request_threads.is_some() || !default_team)
+            {
+                budget.limit
+            } else {
+                budget.default_team
+            };
+            let mut permit =
+                budget.acquire_bounded(model, max_sessions, requested, limit, canceled)?;
+            permit.configured_threads = configured_threads;
+            Ok(permit)
+        } else if canceled() {
+            Err(SessionError::PoolFailure {
+                reason: "transcription canceled before CPU operation".into(),
+            })
+        } else {
+            Ok(budget.acquire_operation(max_sessions, requested))
+        }
     }
 
     /// Install on the dispatching thread only while publishing an actor job.
@@ -419,8 +541,9 @@ impl CpuSessionPermit<'static> {
     ) -> RequestInferenceThreadsOverrideGuard {
         // A narrower override installed after checkout still limits the job.
         // Never expand beyond the threads reserved by this lease.
-        let requested = request_inference_threads_override().unwrap_or_else(|| {
-            if super::super::graph_runtime_config::linux_x86_openmp() {
+        let ambient = request_inference_threads_override();
+        let requested = ambient.unwrap_or_else(|| {
+            if !self.configured_threads && super::super::graph_runtime_config::linux_x86_openmp() {
                 self.requested
             } else {
                 let config = match stage {
@@ -433,7 +556,15 @@ impl CpuSessionPermit<'static> {
         if matches!(stage, Stage::Decoder) {
             self.expand(requested);
         }
-        install_request_inference_threads_override(Some(requested.min(self.threads.get())))
+        let granted = self.threads.get();
+        let threads = if self.configured_threads && ambient.is_none() && granted >= self.requested {
+            // No throttling: each runner retains its configured baseline, including
+            // auxiliary graphs with their own workload-specific thread defaults.
+            None
+        } else {
+            Some(requested.min(granted))
+        };
+        install_request_inference_threads_override(threads)
     }
 }
 
@@ -445,10 +576,11 @@ impl Drop for CpuSessionPermit<'_> {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         usage.threads -= self.threads.get();
-        if let Some(count) = usage.sessions.get_mut(&self.model) {
+        if let Some(model) = &self.model {
+            let count = usage.sessions.get_mut(model).expect("reserved model slot");
             *count -= 1;
             if *count == 0 {
-                usage.sessions.remove(&self.model);
+                usage.sessions.remove(model);
             }
         }
         self.budget.wake.notify_all();
@@ -463,24 +595,39 @@ pub(crate) struct SessionRequest<'a> {
 }
 
 impl SessionRequest<'_> {
-    /// One CPU owner can resize its team between serial stages. A scheduled
-    /// persistent decoder or a different placement needs its own owner.
-    pub(crate) fn cpu_stages(
+    /// A CPU file with two CPU stages participates in process admission regardless of
+    /// platform or operator thread/scheduler settings. Scheduled CPU runners
+    /// also apply the request's thread grant before compute (CPU and BLAS).
+    pub(crate) fn cpu_file_stages(
+        backend: crate::ggml_runtime::GgmlCpuGraphBackend,
+        stages: [GgmlCpuGraphConfig; 2],
+    ) -> Option<[GgmlCpuGraphConfig; 2]> {
+        (backend == crate::ggml_runtime::GgmlCpuGraphBackend::Cpu
+            && stages.iter().all(|stage| stage.backend == backend))
+        .then_some(stages)
+    }
+
+    /// Preserve the legacy shared team where the selected graph supports it.
+    /// This controls threading/scheduling only, never file admission.
+    pub(crate) fn default_cpu_team(
+        backend: crate::ggml_runtime::GgmlCpuGraphBackend,
+        stages: [GgmlCpuGraphConfig; 2],
+        reuse: crate::ggml_runtime::GgmlDecodeReuseMode,
+    ) -> bool {
+        use crate::ggml_runtime::GgmlDecodeReuseMode;
+        (reuse == GgmlDecodeReuseMode::FreshGraph || !stages[1].use_scheduler)
+            && crate::models::graph_runtime_config::default_cpu_owners_enabled()
+            && Self::cpu_file_stages(backend, stages).is_some()
+    }
+
+    pub(crate) fn cpu_live_stages(
         backend: crate::ggml_runtime::GgmlCpuGraphBackend,
         encoder: GgmlCpuGraphConfig,
         decoder: GgmlCpuGraphConfig,
         reuse: crate::ggml_runtime::GgmlDecodeReuseMode,
     ) -> Option<[GgmlCpuGraphConfig; 2]> {
-        use crate::ggml_runtime::{GgmlCpuGraphBackend, GgmlDecodeReuseMode};
-        if backend != GgmlCpuGraphBackend::Cpu
-            || encoder.backend != backend
-            || decoder.backend != backend
-            || (reuse != GgmlDecodeReuseMode::FreshGraph && decoder.use_scheduler)
-            || !crate::models::graph_runtime_config::default_cpu_owners_enabled()
-        {
-            return None;
-        }
-        Some([encoder, decoder])
+        let stages = [encoder, decoder];
+        Self::default_cpu_team(backend, stages, reuse).then_some(stages)
     }
 }
 
@@ -501,16 +648,44 @@ pub(crate) fn allocate_session<R, E>(
         let actual = measure(&state).map_err(failure)?;
         Ok(SystemMemoryAllocationOutcome::new(state, actual, actual))
     })
-    .map_err(|error| match error {
-        SystemMemoryAllocationTransactionError::Allocation(e) => e,
-        SystemMemoryAllocationTransactionError::Capacity(e) => failure(e.to_string()),
-    })
+    .map_err(crate::models::runtime_memory::transaction_error(failure))
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum CpuPermitScope {
+    // Existing pools without a long-lived checkout keep their admission order.
+    LegacySession,
+    Session {
+        cpu_lane: bool,
+    },
+    File {
+        cpu_lane: bool,
+        configured_threads: bool,
+    },
+    Operation {
+        cpu_lane: bool,
+    },
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum BorrowClass {
+    Shared,
+    CpuFile,
+    CpuLive,
+}
+
+enum CpuAdmission {
+    Reserved(CpuSessionPermit<'static>, [GgmlCpuGraphConfig; 2]),
+    PerOperation {
+        max_sessions: usize,
+        configs: [GgmlCpuGraphConfig; 2],
+    },
 }
 
 pub(crate) struct Session<K: Clone + Eq + Hash + Send + 'static, R: 'static> {
-    // Return (or synchronously retire) the checkout before reopening the slot.
+    // Return (or synchronously retire) the checkout before reopening the CPU slot.
     checkout: SessionCheckout<K, R>,
-    cpu: Option<(CpuSessionPermit<'static>, [GgmlCpuGraphConfig; 2])>,
+    cpu: Option<CpuAdmission>,
 }
 
 impl<K: Clone + Eq + Hash + Send + 'static, R: 'static> SessionPool<K, R> {
@@ -523,35 +698,111 @@ impl<K: Clone + Eq + Hash + Send + 'static, R: 'static> SessionPool<K, R> {
         measure: fn(&R) -> Result<u64, String>,
         map: fn(SessionError) -> E,
     ) -> Result<Session<K, R>, E> {
+        self.checkout_session_scoped(
+            key,
+            request,
+            CpuPermitScope::LegacySession,
+            || Ok(()),
+            None,
+            quote,
+            build,
+            measure,
+            map,
+        )
+    }
+
+    pub(crate) fn checkout_session_scoped<E: Send + 'static>(
+        &self,
+        key: K,
+        request: SessionRequest<'_>,
+        scope: CpuPermitScope,
+        check: impl Fn() -> Result<(), E>,
+        publish_if: Option<Box<dyn FnOnce() -> bool + Send + Sync>>,
+        quote: impl FnOnce() -> Result<SystemMemoryAllocationQuote, E>,
+        build: impl FnOnce() -> Result<R, E> + Send + 'static,
+        measure: fn(&R) -> Result<u64, String>,
+        map: fn(SessionError) -> E,
+    ) -> Result<Session<K, R>, E> {
         let SessionRequest {
             content_id,
             control,
             cpu,
             max_sessions,
         } = request;
-        let cpu = cpu
-            .map(|[encoder, decoder]| {
-                CpuSessionPermit::acquire(content_id, max_sessions, encoder, decoder, control)
-                    .map(|permit| (permit, [encoder, decoder]))
-                    .map_err(map)
+        let canceled =
+            || control.is_canceled() || crate::ggml_runtime::thread_job_cancel_requested();
+        let acquire = || {
+            cpu.map(|[encoder, decoder]| {
+                CpuSessionPermit::acquire(
+                    (!matches!(scope, CpuPermitScope::Operation { .. })).then_some(content_id),
+                    max_sessions,
+                    encoder,
+                    decoder,
+                    scope,
+                    canceled,
+                )
+                .map(|permit| (permit, [encoder, decoder]))
+                .map_err(map)
             })
-            .transpose()?;
+            .transpose()
+        };
+        let mut permit = if matches!(scope, CpuPermitScope::LegacySession) {
+            acquire()?
+        } else {
+            None
+        };
+        let mut build_threads = None;
         // A direct executor caller can supply a control without an enclosing
         // backend job scope. Keep the pool wait and cold build cancelable too.
         let _cancel = crate::ggml_runtime::thread_job_cancel_flag()
             .is_none()
             .then(|| crate::ggml_runtime::InheritedJobCancelGuard::arm(&control.cancel_flag()));
-        let checkout = self.checkout_or_try_build_with(
+        let mut checkout = self.checkout_bounded(
             key,
+            None,
+            max_sessions,
+            match scope {
+                CpuPermitScope::Session { cpu_lane: true }
+                | CpuPermitScope::File { cpu_lane: true, .. } => BorrowClass::CpuFile,
+                CpuPermitScope::Operation { cpu_lane: true } => BorrowClass::CpuLive,
+                _ => BorrowClass::Shared,
+            },
+            check,
             || {
-                // Only a cold owner needs a construction quote. The pool
-                // limits retained state; the broker also admits build scratch.
+                // Reserve the owner slot before taking a CPU permit. Otherwise a
+                // waiter can hold the threads that the checked-out stream needs
+                // to make progress and eventually return the slot.
                 let quote = quote()?;
+                if !matches!(scope, CpuPermitScope::LegacySession) {
+                    permit = acquire()?;
+                }
+                if matches!(scope, CpuPermitScope::Operation { .. }) {
+                    build_threads = permit.as_ref().map(|(p, cfg)| p.stage(Stage::Encoder, cfg));
+                }
                 Ok((quote.retained_bytes, quote))
             },
             move |quote| allocate_session(quote, build, measure, map),
             map,
         )?;
+        checkout.set_publish_check(publish_if);
+        drop(build_threads);
+        let cpu = match scope {
+            CpuPermitScope::Session { .. }
+            | CpuPermitScope::File { .. }
+            | CpuPermitScope::LegacySession => {
+                if permit.is_none() && !matches!(scope, CpuPermitScope::LegacySession) {
+                    permit = acquire()?;
+                }
+                permit.map(|(p, cfg)| CpuAdmission::Reserved(p, cfg))
+            }
+            CpuPermitScope::Operation { .. } => {
+                drop(permit);
+                cpu.map(|configs| CpuAdmission::PerOperation {
+                    max_sessions,
+                    configs,
+                })
+            }
+        };
         Ok(Session { checkout, cpu })
     }
 }
@@ -562,15 +813,35 @@ impl<K: Clone + Eq + Hash + Send + 'static, R: 'static> Session<K, R> {
         stage: Stage,
         op: impl FnOnce(&mut R) -> Result<O, E> + Send + 'static,
     ) -> Result<Result<O, E>, SessionError> {
-        let _threads = self
-            .cpu
-            .as_ref()
-            .map(|(permit, configs)| permit.stage(stage, configs));
+        let job_permit;
+        let _threads = match &self.cpu {
+            None => None,
+            Some(CpuAdmission::Reserved(permit, configs)) => Some(permit.stage(stage, configs)),
+            Some(CpuAdmission::PerOperation {
+                max_sessions,
+                configs,
+            }) => {
+                let [encoder, decoder] = *configs;
+                job_permit = CpuSessionPermit::acquire(
+                    None,
+                    *max_sessions,
+                    encoder,
+                    decoder,
+                    CpuPermitScope::Operation { cpu_lane: true },
+                    crate::ggml_runtime::thread_job_cancel_requested,
+                )?;
+                Some(job_permit.stage(stage, configs))
+            }
+        };
         let result = self.checkout.call_mut_fallible(op);
         if !matches!(result, Ok(Ok(_))) {
             self.checkout.join_if_terminated();
         }
         result
+    }
+
+    pub(crate) fn discard_on_return(&mut self) {
+        self.checkout.discard_on_return();
     }
 }
 
@@ -603,6 +874,32 @@ mod tests {
         budget.preparing.store(1, Ordering::Relaxed);
         let solo = budget.acquire("model", 2, 8, || false).unwrap();
         assert_eq!(solo.threads.get(), 8);
+    }
+
+    #[test]
+    fn default_file_teams_share_physical_cores_but_explicit_widths_use_logical_cpus() {
+        use super::super::super::graph_runtime_config::{
+            has_explicit_thread_override, linux_x86_openmp,
+        };
+        let budget = ProcessCpuThreadBudget::process();
+        let limit = |model| {
+            let config = GgmlCpuGraphConfig::default();
+            let scope = CpuPermitScope::File {
+                cpu_lane: true,
+                configured_threads: false,
+            };
+            CpuSessionPermit::acquire(Some(model), 2, config, config, scope, || false)
+                .unwrap()
+                .limit
+        };
+        let expected = if linux_x86_openmp() && !has_explicit_thread_override() {
+            budget.default_team
+        } else {
+            budget.limit
+        };
+        assert_eq!(limit("default-width"), expected);
+        let _threads = install_request_inference_threads_override(Some(1));
+        assert_eq!(limit("explicit-width"), budget.limit);
     }
 
     #[test]
@@ -843,6 +1140,141 @@ mod tests {
     }
 
     #[test]
+    fn a_long_checkout_reserves_cpu_only_during_each_operation() {
+        const MODEL: &str = "operation-cpu-scope-test";
+        let services = test_native_execution_services();
+        let _root = install_native_execution_services(&services);
+        let pool = SessionPool::new(MODEL, SessionPoolLimits::new(1, 1024, 1));
+        let control = crate::TranscriptionControl::new();
+        let stream = pool
+            .checkout_session_scoped(
+                (),
+                SessionRequest {
+                    content_id: MODEL,
+                    control: &control,
+                    cpu: Some([GgmlCpuGraphConfig::conservative_default(); 2]),
+                    max_sessions: 1,
+                },
+                CpuPermitScope::Operation { cpu_lane: true },
+                || Ok(()),
+                None,
+                || Ok(SystemMemoryAllocationQuote::new(MODEL, 0, 0).unwrap()),
+                || Ok(std::thread::current().id()),
+                |_| Ok(0),
+                |error| error,
+            )
+            .unwrap();
+        let can_take_model_slot = || {
+            let calls = Cell::new(0);
+            ProcessCpuThreadBudget::process()
+                .acquire(MODEL, 1, 1, || {
+                    calls.set(calls.get() + 1);
+                    calls.get() > 1
+                })
+                .is_ok()
+        };
+        assert!(can_take_model_slot(), "an idle stream owns no CPU permit");
+        std::thread::scope(|scope| {
+            let cancel = Arc::new(crate::TranscriptionControl::new());
+            let file_control = Arc::clone(&cancel);
+            let (entered, waiting) = mpsc::channel();
+            let pool = &pool;
+            let services = &services;
+            let file = scope.spawn(move || {
+                let _root = install_native_execution_services(services);
+                NEXT_CHECKOUT_WAIT.set(Some(entered));
+                pool.checkout_session_scoped(
+                    (),
+                    SessionRequest {
+                        content_id: MODEL,
+                        control: &file_control,
+                        cpu: Some([GgmlCpuGraphConfig::conservative_default(); 2]),
+                        max_sessions: 1,
+                    },
+                    // Shared/device admission still waits for the sole owner.
+                    CpuPermitScope::Session { cpu_lane: false },
+                    || Ok(()),
+                    None,
+                    || unreachable!("the file is waiting for the stream's owner"),
+                    || unreachable!(),
+                    |_| Ok(0),
+                    |error| error,
+                )
+            });
+            let available = waiting
+                .recv_timeout(Duration::from_secs(5))
+                .map(|()| can_take_model_slot());
+            cancel.request_cancel();
+            assert!(file.join().unwrap().is_err());
+            assert!(
+                available.unwrap(),
+                "an owner waiter cannot hold the stream's CPU permit"
+            );
+        });
+        let budget = ProcessCpuThreadBudget::process();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let file = budget
+            .acquire(MODEL, 1, budget.limit, || {
+                std::time::Instant::now() >= deadline
+            })
+            .unwrap();
+        assert_eq!(file.threads.get(), budget.limit);
+        let mut stream = stream;
+        for _ in 0..2 {
+            let (entered, waiting) = mpsc::channel();
+            let (resume, barrier) = mpsc::channel();
+            let services = Arc::clone(&services);
+            let job = std::thread::spawn(move || {
+                let _root = install_native_execution_services(&services);
+                let _threads = install_request_inference_threads_override(Some(1));
+                stream
+                    .run(Stage::Encoder, move |owner| {
+                        assert_eq!(*owner, std::thread::current().id());
+                        assert_eq!(request_inference_threads_override(), Some(1));
+                        entered.send(()).unwrap();
+                        barrier.recv_timeout(Duration::from_secs(5))
+                    })
+                    .unwrap()
+                    .unwrap();
+                stream
+            });
+            waiting.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert!(budget.usage.lock().unwrap().threads > budget.limit);
+            resume.send(()).unwrap();
+            stream = job.join().unwrap();
+            assert_eq!(budget.usage.lock().unwrap().threads, budget.limit);
+        }
+        drop(file);
+        assert_eq!(budget.usage.lock().unwrap().threads, 0);
+    }
+
+    #[test]
+    fn an_operation_overage_blocks_later_files_until_cpu_returns() {
+        let budget = ProcessCpuThreadBudget::new(8);
+        let file = budget.acquire("model", 1, 8, || false).unwrap();
+        let push = budget.acquire_operation(2, 8);
+        assert_eq!(push.threads.get(), 4);
+        push.expand(8);
+        assert_eq!(budget.usage.lock().unwrap().threads, 12);
+        let (polling, queued) = mpsc::channel();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        std::thread::scope(|scope| {
+            let waiter = scope.spawn(|| {
+                budget.acquire("other", 1, 8, || {
+                    let _ = polling.send(());
+                    std::time::Instant::now() >= deadline
+                })
+            });
+            for _ in 0..2 {
+                queued.recv_timeout(Duration::from_secs(2)).unwrap();
+            }
+            drop((push, file));
+            assert_eq!(waiter.join().unwrap().unwrap().threads.get(), 8);
+        });
+        assert_eq!(budget.usage.lock().unwrap().threads, 0);
+    }
+
+    #[test]
     fn a_journal_cannot_release_a_failed_session_before_owner_destruction() {
         struct BlockingOwner(mpsc::Sender<()>, mpsc::Receiver<()>);
         impl Drop for BlockingOwner {
@@ -973,7 +1405,8 @@ mod pool {
     use std::time::Duration;
 
     use super::{
-        SessionError as Error, SessionPoolLimits as Limits, SharedSessionPoolLimits as SharedLimits,
+        BorrowClass, SessionError as Error, SessionPoolLimits as Limits,
+        SharedSessionPoolLimits as SharedLimits,
     };
     use crate::ggml_runtime::{InheritedJobCancelGuard, thread_job_cancel_flag};
     use crate::models::admitted_host_object_cache::{
@@ -1083,6 +1516,7 @@ mod pool {
 
     #[cfg(test)]
     thread_local! {
+        pub(crate) static NEXT_CHECKOUT_WAIT: std::cell::Cell<Option<mpsc::Sender<()>>> = const { std::cell::Cell::new(None) };
         // Let a test cancel an in-flight command only after its peer is queued.
         pub(crate) static NEXT_SUBMISSION: std::cell::Cell<Option<mpsc::Sender<thread::ThreadId>>> = const { std::cell::Cell::new(None) };
     }
@@ -1096,10 +1530,6 @@ mod pool {
     }
 
     impl<R: 'static> SessionWorker<R> {
-        pub(crate) fn same_owner(&self, other: &Self) -> bool {
-            Arc::ptr_eq(&self.worker, &other.worker)
-        }
-
         fn start<E: Send + 'static>(
             name: &'static str,
             owner: Option<RuntimeOwnerDescriptor>,
@@ -1262,6 +1692,7 @@ mod pool {
             receive(self.submit(operation, Result::is_ok)?)
         }
 
+        #[cfg(test)]
         pub(crate) fn call_mut_then_terminate<O: Send + 'static>(
             &self,
             operation: impl FnOnce(&mut R) -> O + Send + 'static,
@@ -1279,6 +1710,8 @@ mod pool {
         generation: u64,
         building: bool,
         instances: usize,
+        live_cpu: usize,
+        file_cpu: usize,
         offline_claims: Vec<ExecutionCacheAttemptId>,
     }
 
@@ -1321,7 +1754,13 @@ mod pool {
                 && bytes <= self.limits.max_idle_committed_requested_bytes
         }
 
-        fn release(&self, key: &K, claim: Option<ExecutionCacheAttemptId>, building: bool) {
+        fn release(
+            &self,
+            key: &K,
+            claim: Option<ExecutionCacheAttemptId>,
+            building: bool,
+            class: BorrowClass,
+        ) {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let entry = state
                 .entries
@@ -1334,6 +1773,8 @@ mod pool {
                 entry.offline_claims.retain(|other| *other != id);
             }
             entry.instances -= 1;
+            entry.live_cpu -= usize::from(matches!(class, BorrowClass::CpuLive));
+            entry.file_cpu -= usize::from(matches!(class, BorrowClass::CpuFile));
             if entry.instances == 0 {
                 state.entries.remove(key);
             }
@@ -1344,7 +1785,7 @@ mod pool {
             for (key, worker) in victims {
                 // GPU teardown must finish without the lock, but inside the cap.
                 drop(worker);
-                self.release(&key, None, false);
+                self.release(&key, None, false, BorrowClass::Shared);
             }
         }
     }
@@ -1356,8 +1797,10 @@ mod pool {
         pool: Arc<Pool<K, R>>,
         key: K,
         claim: Option<ExecutionCacheAttemptId>,
+        class: BorrowClass,
         generation: u64,
         retain: bool,
+        publish_if: Option<Box<dyn FnOnce() -> bool + Send + Sync>>,
         worker: Option<SessionWorker<R>>,
     }
 
@@ -1365,7 +1808,7 @@ mod pool {
         fn drop(&mut self) {
             if let Some(worker) = self.worker.take() {
                 drop(worker);
-                self.pool.release(&self.key, self.claim, false);
+                self.pool.release(&self.key, self.claim, false, self.class);
             }
         }
     }
@@ -1375,6 +1818,11 @@ mod pool {
             let worker = self.worker.as_ref().expect("completed checkout");
             let bytes = worker.worker.bytes;
             if !self.retain || !self.pool.fits(bytes) || !worker.alive() {
+                return;
+            }
+            // The journal may defer publication past the borrower's Drop.
+            // Check the file generation here, without holding the pool lock.
+            if self.publish_if.take().is_some_and(|check| !check()) {
                 return;
             }
             let Ok(mut state) = self.pool.state.lock() else {
@@ -1387,6 +1835,8 @@ mod pool {
             if let Some(id) = self.claim {
                 entry.offline_claims.retain(|other| *other != id);
             }
+            entry.live_cpu -= usize::from(matches!(self.class, BorrowClass::CpuLive));
+            entry.file_cpu -= usize::from(matches!(self.class, BorrowClass::CpuFile));
             let victims = state.make_room(self.pool.limits, bytes);
             state.bytes += bytes;
             state
@@ -1413,6 +1863,19 @@ mod pool {
         }
     }
 
+    impl<K: Clone + Eq + Hash + Send + 'static, R: 'static> SessionCheckout<K, R> {
+        pub(super) fn discard_on_return(&mut self) {
+            self.lease.as_mut().expect("live checkout").retain = false;
+        }
+
+        pub(super) fn set_publish_check(
+            &mut self,
+            check: Option<Box<dyn FnOnce() -> bool + Send + Sync>>,
+        ) {
+            self.lease.as_mut().expect("live checkout").publish_if = check;
+        }
+    }
+
     impl<K: Clone + Eq + Hash + Send + 'static, R: 'static> Drop for SessionCheckout<K, R> {
         fn drop(&mut self) {
             if let Some(lease) = self.lease.take() {
@@ -1422,6 +1885,12 @@ mod pool {
     }
 
     pub(crate) struct SessionPool<K, R>(Arc<Pool<K, R>>);
+
+    impl<K, R> Clone for SessionPool<K, R> {
+        fn clone(&self) -> Self {
+            Self(Arc::clone(&self.0))
+        }
+    }
 
     impl<K, R> std::fmt::Debug for SessionPool<K, R> {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -1475,6 +1944,7 @@ mod pool {
                 }
             }
             drop(state);
+            self.0.wake.notify_all();
             self.0.retire(victims);
         }
 
@@ -1491,7 +1961,16 @@ mod pool {
             build: impl FnOnce(A) -> Result<SystemMemoryOwner<R>, E> + Send + 'static,
             map: impl Fn(Error) -> E,
         ) -> Result<SessionCheckout<K, R>, E> {
-            self.checkout_or_try_build_with_owner_receipt(key, None, quote, build, map)
+            self.checkout_bounded(
+                key,
+                None,
+                usize::MAX,
+                BorrowClass::Shared,
+                || Ok(()),
+                quote,
+                build,
+                map,
+            )
         }
 
         pub(crate) fn checkout_or_try_build_with_owner_receipt<
@@ -1505,17 +1984,38 @@ mod pool {
             build: impl FnOnce(A) -> Result<SystemMemoryOwner<R>, E> + Send + 'static,
             map: impl Fn(Error) -> E,
         ) -> Result<SessionCheckout<K, R>, E> {
+            self.checkout_bounded(
+                key,
+                owner,
+                usize::MAX,
+                BorrowClass::Shared,
+                || Ok(()),
+                quote,
+                build,
+                map,
+            )
+        }
+
+        /// `max_instances` can narrow the pool limit for one placement, never widen it.
+        pub(in super::super) fn checkout_bounded<E: Send + 'static, A: Send + 'static>(
+            &self,
+            key: K,
+            owner: Option<RuntimeOwnerDescriptor>,
+            max_instances: usize,
+            class: BorrowClass,
+            check: impl Fn() -> Result<(), E>,
+            quote: impl FnOnce() -> Result<(u64, A), E>,
+            build: impl FnOnce(A) -> Result<SystemMemoryOwner<R>, E> + Send + 'static,
+            map: impl Fn(Error) -> E,
+        ) -> Result<SessionCheckout<K, R>, E> {
             let pool = &self.0;
             let cancel = thread_job_cancel_flag();
             let offline = in_offline_batch();
             let claim = offline.then(current_execution_cache_attempt_id).flatten();
-            let limit = if offline {
-                1
-            } else {
-                pool.limits.max_instances_per_key
-            };
+            let limit = pool.limits.max_instances_per_key.min(max_instances);
             let poisoned = |_| map(Error::CachePoisoned);
             let (generation, idle) = loop {
+                check()?;
                 if cancel
                     .as_ref()
                     .is_some_and(|flag| flag.load(Ordering::Acquire))
@@ -1534,28 +2034,52 @@ mod pool {
                     }));
                 }
                 let generation = entry.generation;
-                // Offline requests can use any warm worker but cannot grow the pool.
-                if let Some(index) = state.idle.iter().rposition(|(k, _)| k == &key) {
+                // CPU live and file borrows have independent active quotas;
+                // idle actors can be reassigned to either class.
+                let available = match class {
+                    BorrowClass::CpuLive => entry.live_cpu < pool.limits.max_instances_per_key,
+                    BorrowClass::CpuFile => entry.file_cpu < limit,
+                    BorrowClass::Shared => true,
+                };
+                // Idle owners are common to both CPU borrowing classes.
+                if available && let Some(index) = state.idle.iter().rposition(|(k, _)| k == &key) {
                     let item = state.take(index);
                     if !item.1.alive() {
                         drop(state);
                         pool.retire(vec![item]);
                         continue;
                     }
-                    state
-                        .entries
-                        .get_mut(&key)
-                        .unwrap()
-                        .offline_claims
-                        .extend(claim);
+                    let entry = state.entries.get_mut(&key).unwrap();
+                    entry.offline_claims.extend(claim);
+                    entry.live_cpu += usize::from(matches!(class, BorrowClass::CpuLive));
+                    entry.file_cpu += usize::from(matches!(class, BorrowClass::CpuFile));
                     break (generation, Some(item.1));
                 }
                 let entry = state.entries.get_mut(&key).unwrap();
-                if !entry.building && entry.instances < limit {
+                // CPU classes can each grow to their own quota. An offline batch
+                // still adds at most one file owner, so its candidates do not
+                // load duplicate weights; live owners never count against it.
+                if available
+                    && !entry.building
+                    && match class {
+                        BorrowClass::CpuLive => true,
+                        BorrowClass::CpuFile => !offline || entry.file_cpu == 0,
+                        BorrowClass::Shared => {
+                            entry.instances < limit
+                                && (!offline || entry.instances == entry.live_cpu)
+                        }
+                    }
+                {
                     entry.offline_claims.extend(claim);
                     entry.instances += 1;
+                    entry.live_cpu += usize::from(matches!(class, BorrowClass::CpuLive));
+                    entry.file_cpu += usize::from(matches!(class, BorrowClass::CpuFile));
                     entry.building = true;
                     break (generation, None);
+                }
+                #[cfg(test)]
+                if let Some(signal) = NEXT_CHECKOUT_WAIT.take() {
+                    let _ = signal.send(());
                 }
                 // Flipping the cancellation atomic does not signal the condvar.
                 if cancel.is_some() {
@@ -1596,11 +2120,11 @@ mod pool {
                         result
                     }
                     Ok(Err(error)) => {
-                        pool.release(&key, claim, true);
+                        pool.release(&key, claim, true, class);
                         return Err(error);
                     }
                     Err(payload) => {
-                        pool.release(&key, claim, true);
+                        pool.release(&key, claim, true, class);
                         return Err(map(Error::PoolFailure {
                             reason: format!(
                                 "exclusive owner build panicked: {}",
@@ -1624,6 +2148,8 @@ mod pool {
                     generation,
                     retain,
                     claim,
+                    class,
+                    publish_if: None,
                     worker: Some(worker),
                 }),
             })
@@ -1641,19 +2167,6 @@ mod pool {
             drop(self.checkout);
             result
         }
-    }
-
-    pub(crate) fn call_session_async<K, R, O>(
-        checkout: SessionCheckout<K, R>,
-        operation: impl FnOnce(&mut R) -> O + Send + 'static,
-    ) -> Result<SessionCall<K, R, O>, Error>
-    where
-        K: Clone + Eq + Hash + Send + 'static,
-        R: 'static,
-        O: Send + 'static,
-    {
-        let reply = checkout.submit(operation, |_| true)?;
-        Ok(SessionCall { reply, checkout })
     }
 
     pub(crate) fn call_session_fallible_async<K, R, O, E>(
@@ -1896,6 +2409,42 @@ mod pool {
         }
 
         #[test]
+        fn a_placement_can_narrow_but_not_widen_the_instance_limit() {
+            let pool = TestPool::new("bounded", Limits::new(2, 64, 2));
+            // A checkout over the limit waits, so only the late cancel ends it.
+            let bounded = |max| {
+                let flag = Arc::new(AtomicBool::new(false));
+                let _job = InheritedJobCancelGuard::arm(&flag);
+                let cancel = thread::spawn(move || {
+                    thread::sleep(Duration::from_millis(100));
+                    flag.store(true, Ordering::Release);
+                });
+                let result = pool.checkout_bounded(
+                    "k",
+                    None,
+                    max,
+                    BorrowClass::Shared,
+                    || Ok(()),
+                    || Ok((8, ())),
+                    |()| {
+                        Ok(SystemMemoryOwner::with_committed_requested_bytes_for_test(
+                            Rc::new(1),
+                            8,
+                        ))
+                    },
+                    |error| error.to_string(),
+                );
+                cancel.join().unwrap();
+                result
+            };
+            let first = bounded(1).unwrap();
+            assert!(bounded(1).is_err());
+            let second = bounded(usize::MAX).unwrap();
+            assert!(bounded(usize::MAX).is_err());
+            drop((first, second));
+        }
+
+        #[test]
         fn weighted_eviction_clear_and_oversize_do_not_republish() {
             let pool = TestPool::new("lru", Limits::new(3, 64, 2));
             drop(checkout(&pool, "a", 32));
@@ -2003,6 +2552,145 @@ mod pool {
         }
 
         #[test]
+        fn cpu_file_and_live_borrows_have_independent_limits_and_share_idle() {
+            let pool = TestPool::new("cpu-independent", Limits::new(6, 256, 4));
+            let borrow = |class| {
+                pool.checkout_bounded(
+                    "key",
+                    None,
+                    2,
+                    class,
+                    || Ok(()),
+                    || Ok((32, ())),
+                    |()| {
+                        Ok(SystemMemoryOwner::with_committed_requested_bytes_for_test(
+                            Rc::new(1),
+                            32,
+                        ))
+                    },
+                    |error| error,
+                )
+            };
+            let live: Vec<_> = (0..4)
+                .map(|_| borrow(BorrowClass::CpuLive).unwrap())
+                .collect();
+            let files: Vec<_> = (0..2)
+                .map(|_| borrow(BorrowClass::CpuFile).unwrap())
+                .collect();
+            assert_eq!(pool.0.state.lock().unwrap().entries[&"key"].instances, 6);
+            for class in [BorrowClass::CpuFile, BorrowClass::CpuLive] {
+                let (wait, waiting) = mpsc::channel();
+                let flag = Arc::new(AtomicBool::new(false));
+                let cancel = Arc::clone(&flag);
+                thread::scope(|scope| {
+                    let borrow = &borrow;
+                    let result = scope.spawn(move || {
+                        let _guard = InheritedJobCancelGuard::arm(&cancel);
+                        NEXT_CHECKOUT_WAIT.set(Some(wait));
+                        borrow(class)
+                    });
+                    let queued = waiting.recv_timeout(Duration::from_secs(5));
+                    flag.store(true, Ordering::Release);
+                    assert!(result.join().unwrap().is_err());
+                    queued.unwrap();
+                });
+            }
+            drop((files, live));
+            let before = pool.0.state.lock().unwrap().entries[&"key"].instances;
+            drop(borrow(BorrowClass::CpuFile).unwrap());
+            drop(borrow(BorrowClass::CpuLive).unwrap());
+            assert_eq!(
+                pool.0.state.lock().unwrap().entries[&"key"].instances,
+                before
+            );
+
+            // The reverse order proves files do not consume the live quota.
+            let pool = TestPool::new("cpu-independent-reverse", Limits::new(6, 256, 4));
+            let borrow = |class| {
+                pool.checkout_bounded(
+                    "key",
+                    None,
+                    2,
+                    class,
+                    || Ok(()),
+                    || Ok((32, ())),
+                    |()| {
+                        Ok(SystemMemoryOwner::with_committed_requested_bytes_for_test(
+                            Rc::new(1),
+                            32,
+                        ))
+                    },
+                    |error| error,
+                )
+            };
+            let files: Vec<_> = (0..2)
+                .map(|_| borrow(BorrowClass::CpuFile).unwrap())
+                .collect();
+            let live: Vec<_> = (0..4)
+                .map(|_| borrow(BorrowClass::CpuLive).unwrap())
+                .collect();
+            assert_eq!(pool.0.state.lock().unwrap().entries[&"key"].instances, 6);
+            drop((files, live));
+        }
+
+        #[test]
+        fn offline_build_ignores_only_long_lived_cpu_owners() {
+            // A silent live stream never blocks an offline file on CPU, a second
+            // offline file still waits, and device lanes wait for the stream.
+            for live_cpu in [true, false] {
+                let (stream_class, file_class) = if live_cpu {
+                    (BorrowClass::CpuLive, BorrowClass::CpuFile)
+                } else {
+                    (BorrowClass::Shared, BorrowClass::Shared)
+                };
+                let pool = TestPool::new("offline-with-stream", Limits::new(3, 128, 3));
+                let borrow = |class| {
+                    pool.checkout_bounded(
+                        "key",
+                        None,
+                        3,
+                        class,
+                        || Ok(()),
+                        || Ok((32, ())),
+                        |()| {
+                            Ok(SystemMemoryOwner::with_committed_requested_bytes_for_test(
+                                Rc::new(1),
+                                32,
+                            ))
+                        },
+                        |error| error,
+                    )
+                };
+                let stream = borrow(stream_class).unwrap();
+                let _batch = install_activation_reservation_context(Some(
+                    ActivationReservationContext::mint(),
+                ));
+                let file = live_cpu.then(|| borrow(file_class).unwrap());
+                if let Some(file) = &file {
+                    assert_eq!(file.call_mut(|value| **value).unwrap(), 1);
+                }
+                let (wait, waiting) = mpsc::channel();
+                let flag = Arc::new(AtomicBool::new(false));
+                let flag_for_job = Arc::clone(&flag);
+                thread::scope(|scope| {
+                    let second = scope.spawn(move || {
+                        let _batch = install_activation_reservation_context(Some(
+                            ActivationReservationContext::mint(),
+                        ));
+                        let _cancel = InheritedJobCancelGuard::arm(&flag_for_job);
+                        NEXT_CHECKOUT_WAIT.set(Some(wait));
+                        borrow(file_class)
+                    });
+                    let queued = waiting.recv_timeout(Duration::from_secs(5));
+                    flag.store(true, Ordering::Release);
+                    assert!(second.join().unwrap().is_err());
+                    queued.unwrap();
+                });
+                drop((file, stream));
+            }
+        }
+
+        #[test]
         fn offline_claim_survives_staging_but_not_rollback() {
             let services = test_native_execution_services();
             let _root = install_native_execution_services(&services);
@@ -2066,13 +2754,13 @@ mod pool {
                     )
                     .unwrap();
                 let _threads = install_request_inference_threads_override(Some(3));
-                call_session_async(first, move |grant| {
+                call_session_fallible_async(first, move |grant| {
                     wait.recv_timeout(Duration::from_secs(5)).unwrap();
-                    (
+                    Ok::<_, Error>((
                         **grant,
                         request_inference_threads_override(),
                         thread::current().id(),
-                    )
+                    ))
                 })
                 .unwrap()
             };
@@ -2080,7 +2768,7 @@ mod pool {
             let id = second.call_mut(|_| thread::current().id()).unwrap();
             assert_eq!(pool.usage_for_test(), (0, 0));
             release.send(()).unwrap();
-            let (built, submitted, first_id) = pending.join().unwrap();
+            let (built, submitted, first_id) = pending.join().unwrap().unwrap();
             assert_ne!(first_id, id);
             assert_eq!((built, submitted), (2, Some(3)));
             let warm = checkout(&pool, "key", 32);
@@ -2119,7 +2807,7 @@ mod pool {
             assert_eq!(get().call_mut(|id| *id).unwrap(), id);
             journal.finish(false);
             let second = get();
-            assert!(!first.same_owner(&second));
+            assert!(!Arc::ptr_eq(&first.worker, &second.worker));
             assert_ne!(second.call_mut(|id| *id).unwrap(), id);
             let journal = ExecutionCacheJournalScope::begin();
             second.call_mut(|_| ()).unwrap();
@@ -2153,7 +2841,7 @@ mod pool {
             };
             let first = get();
             let peer = get();
-            assert!(first.same_owner(&peer));
+            assert!(Arc::ptr_eq(&first.worker, &peer.worker));
             let original = first.call_mut(|id| **id).unwrap();
             let flag = Arc::new(AtomicBool::new(true));
             {
@@ -2227,6 +2915,13 @@ mod cache {
     }
 
     impl<K> SealedModelTicket<K> {
+        /// Select the slot after classifying the source without losing the
+        /// content-wide eviction fence captured before classification.
+        pub(crate) fn with_extra_key(mut self, extra: K) -> Self {
+            self.key.2 = extra;
+            self
+        }
+
         /// Check after qualification (even a miss), inside the session's cold
         /// quote, and after checkout (which can also return a queued hot hit).
         pub(crate) fn check(&self) -> Result<(), SealedModelCacheError> {
@@ -2290,13 +2985,17 @@ mod cache {
         Build(Building<'a, K>),
     }
 
+    fn sealed_model_cache_limits() -> AdmittedHostObjectCacheLimits {
+        AdmittedHostObjectCacheLimits::new(
+            DEFAULT_ADMITTED_HOST_OBJECT_CACHE_MAX_ENTRIES,
+            crate::host::host_available_memory_bytes().unwrap_or(u64::MAX),
+        )
+    }
+
     impl<M, K: Clone + Eq + Hash> Default for SealedModelCache<M, K> {
         fn default() -> Self {
             Self {
-                owners: AdmittedHostObjectCache::new(AdmittedHostObjectCacheLimits::new(
-                    DEFAULT_ADMITTED_HOST_OBJECT_CACHE_MAX_ENTRIES,
-                    crate::host::host_available_memory_bytes().unwrap_or(u64::MAX),
-                )),
+                owners: AdmittedHostObjectCache::new(sealed_model_cache_limits()),
                 registry: Mutex::default(),
             }
         }
@@ -2309,6 +3008,28 @@ mod cache {
     }
 
     impl<M: HostNeutralPreparedRuntime, K: Clone + Eq + Hash> SealedModelCache<M, K> {
+        pub(crate) fn with_lru_retirement(
+            retire: impl Fn(&ModelKey<K>) + Send + Sync + 'static,
+        ) -> Self {
+            Self {
+                owners: AdmittedHostObjectCache::with_lru_retirement(
+                    sealed_model_cache_limits(),
+                    retire,
+                ),
+                registry: Mutex::default(),
+            }
+        }
+
+        /// Bridge model lookup to registration in the dependent session pool.
+        /// After registration, the pool's own generation fences lease return.
+        pub(crate) fn pin_current(
+            &self,
+            ticket: &SealedModelTicket<K>,
+            model: &PreparedRuntimeHandle<M>,
+        ) -> Option<impl Sized> {
+            self.owners.pin_current(&ticket.key, model)
+        }
+
         /// Planning may borrow immutable data but must never wait for a build.
         pub(crate) fn ready(
             &self,
@@ -2408,7 +3129,7 @@ mod cache {
             }
         }
 
-        /// After obtaining a ticket, qualify the sealed source before calling this.
+        /// After obtaining a ticket, qualify the source before calling this.
         /// Quote and build must use the same held preflight as that ticket. The
         /// cancellation predicate must be nonblocking (normally a control flag).
         pub(crate) fn get_or_try_insert_with<E>(
@@ -2472,6 +3193,12 @@ mod cache {
             Ok(owner)
         }
 
+        /// Detach superseded file keys; callers must also retire their sessions.
+        /// Unlike explicit eviction this does not revoke other keys of a digest.
+        pub(crate) fn retire_where(&self, stale: impl FnMut(&ModelKey<K>) -> bool) {
+            self.owners.evict_where(stale);
+        }
+
         pub(crate) fn evict(&self, content_id: &str) -> SealedModelEviction<'_, K> {
             self.invalidate(Some(content_id))
         }
@@ -2513,10 +3240,10 @@ mod cache {
         }
     }
 
-    /// Admit residency for the already-open mapping of a qualified sealed source.
-    /// This does not reopen the pack or include its mapped bytes in the model's
+    /// Admit residency for an already-open, qualified pack mapping. This
+    /// does not reopen the pack or include its mapped bytes in the model's
     /// separate Rust-owned capacity quote.
-    pub(crate) fn acquire_sealed_pack_weight_residency(
+    pub(crate) fn acquire_pack_weight_residency(
         source: &GgmlRuntimeSource,
         capacity_stage: &'static str,
     ) -> Result<PackWeightResidencyHandle, String> {
@@ -2590,7 +3317,6 @@ mod cache {
             index: &'a crate::GgufTensorIndex,
         ) -> PreparedRuntimeQuoteContext<'a> {
             PreparedRuntimeQuoteContext {
-                model_architecture: "fixture",
                 metadata,
                 tensor_index: index,
                 backend: GgmlCpuGraphBackend::Cpu,
@@ -2832,16 +3558,15 @@ mod cache {
             let path = dir.path().join("fixture.oasr");
             std::fs::write(&path, b"GGUFfixture bytes").unwrap();
             let source = crate::validate_ggml_runtime_source_path(&path).unwrap();
-            let error = acquire_sealed_pack_weight_residency(&source, "fixture_residency")
+            let error = acquire_pack_weight_residency(&source, "fixture_residency")
                 .expect_err("no scope has installed a broker");
             assert!(error.contains("no injected memory broker"));
 
             let services = test_native_execution_services();
             let _scope = install_native_execution_services(&services);
             let broker = current_native_execution_memory_broker().unwrap();
-            let first = acquire_sealed_pack_weight_residency(&source, "fixture_residency").unwrap();
-            let second =
-                acquire_sealed_pack_weight_residency(&source, "fixture_residency").unwrap();
+            let first = acquire_pack_weight_residency(&source, "fixture_residency").unwrap();
+            let second = acquire_pack_weight_residency(&source, "fixture_residency").unwrap();
             assert_eq!(broker.pack_weight_residency_live_count(), 1);
             drop(first);
             assert_eq!(broker.pack_weight_residency_live_count(), 1);

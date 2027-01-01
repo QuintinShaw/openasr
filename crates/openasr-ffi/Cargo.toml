@@ -19,13 +19,13 @@ crate-type = ["staticlib", "cdylib", "lib"]
 [dependencies]
 openasr-core.workspace = true
 openasr-client.workspace = true
-tempfile.workspace = true
 serde_json.workspace = true
-hound = "3.5.1"
 tokio = { workspace = true, features = ["io-util", "rt-multi-thread"] }
 
 [dev-dependencies]
+openasr-core = { workspace = true, features = ["testing"] }
 openasr-server = { workspace = true, features = ["test-support"] }
+tempfile.workspace = true
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("cargo-clippy"))'] }

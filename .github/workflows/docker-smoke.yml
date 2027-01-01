@@ -38,6 +38,7 @@ jobs:
         uses: docker/build-push-action@v6
         with:
           context: .
+          file: docker/Dockerfile
           load: true
           tags: openasr:ci
           build-args: |
@@ -119,7 +120,7 @@ jobs:
           grep -q '"segments"' /tmp/openasr-docker-transcription.json
 
       - name: Check Docker Compose config
-        run: docker compose -f compose.yaml config
+        run: docker compose -f docker/compose.yaml config
 
       - name: Cleanup containers
         if: always()

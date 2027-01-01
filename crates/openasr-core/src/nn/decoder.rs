@@ -16,6 +16,8 @@
 //! so the caller applies the upload after `set_output`, preserving the exact
 //! side-effect ordering of the original graph.
 
+pub(crate) mod seq2seq_session;
+
 use std::sync::Arc;
 
 use crate::ggml_runtime::{
@@ -72,21 +74,13 @@ pub(crate) fn last_token_hidden_view<'a>(
     graph.view_2d(hidden, hidden_size, 1, row_bytes, offset)
 }
 
-/// Opt-out for production Q8 KV on Qwen-shaped whole-decoder stacks.
-///
-/// When truthy (`1`/`true`/`yes`/`on`), keep host-F32 / resident-F16 even on
-/// CPU/Metal with native-GQA + flash. Intended for golden/parity pins and
-/// short-audio quality A/B before the default is left unconditional. Not a
-/// pack/catalog quant tag.
-pub(crate) const OPENASR_QWEN_KV_CACHE_F32_ENV: &str = "OPENASR_QWEN_KV_CACHE_F32";
-
 /// Internal execution policy for Qwen-family LLM KV caches.
 ///
 /// Not a pack/catalog quant tag. `Default` is host-F32 / resident-F16.
 /// `Q8_0` is the phase-1 shared quantized path (CPU/Metal, native-GQA,
 /// flash-only). Production selection lives in
 /// [`resolve_production_llm_kv_cache_policy`]; whole-decoder construction
-/// applies it via `Qwen3AsrLlmWholeDecoderGraphExecutor::set_kv_cache_policy`.
+/// applies it via `LlmWholeDecoderGraphExecutor::set_kv_cache_policy`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub(crate) enum LlmKvCachePolicy {
     #[default]
@@ -95,8 +89,8 @@ pub(crate) enum LlmKvCachePolicy {
 }
 
 impl LlmKvCachePolicy {
-    #[allow(dead_code)] // unit-test + diagnostics label; production uses to_spec()
-    pub(crate) const fn as_str(self) -> &'static str {
+    #[cfg(test)]
+    const fn as_str(self) -> &'static str {
         match self {
             Self::Default => "default",
             Self::Q8_0 => "q8_0",
@@ -115,27 +109,13 @@ impl LlmKvCachePolicy {
 ///
 /// Returns [`LlmKvCachePolicy::Q8_0`] only when phase-1 execution validation
 /// accepts the geometry (CPU/Metal + native-GQA + flash + head_dim) and the
-/// F32 opt-out raw value is not truthy. Discrete GPU and incomplete geometry
-/// stay on [`LlmKvCachePolicy::Default`] (fail closed, no silent broken Q8).
-///
-/// `force_f32_kv_raw` is the raw value of [`OPENASR_QWEN_KV_CACHE_F32_ENV`]
-/// (or an injected test string). Pass `None` when the env is unset.
+/// remaining layouts stay on [`LlmKvCachePolicy::Default`].
 pub(crate) fn resolve_production_llm_kv_cache_policy(
     backend: GgmlCpuGraphBackend,
     head_dim: usize,
     use_native_gqa: bool,
     use_flash_attention: bool,
-    force_f32_kv_raw: Option<&str>,
 ) -> LlmKvCachePolicy {
-    if matches!(
-        force_f32_kv_raw
-            .map(str::trim)
-            .map(str::to_ascii_lowercase)
-            .as_deref(),
-        Some("1" | "true" | "yes" | "on")
-    ) {
-        return LlmKvCachePolicy::Default;
-    }
     let candidate = LlmKvCachePolicy::Q8_0;
     match candidate.to_spec().validate_execution(
         backend,
@@ -146,23 +126,6 @@ pub(crate) fn resolve_production_llm_kv_cache_policy(
         Ok(()) => candidate,
         Err(_) => LlmKvCachePolicy::Default,
     }
-}
-
-/// Process-env wrapper around [`resolve_production_llm_kv_cache_policy`].
-pub(crate) fn resolve_production_llm_kv_cache_policy_from_env(
-    backend: GgmlCpuGraphBackend,
-    head_dim: usize,
-    use_native_gqa: bool,
-    use_flash_attention: bool,
-) -> LlmKvCachePolicy {
-    let force_f32 = std::env::var(OPENASR_QWEN_KV_CACHE_F32_ENV).ok();
-    resolve_production_llm_kv_cache_policy(
-        backend,
-        head_dim,
-        use_native_gqa,
-        use_flash_attention,
-        force_f32.as_deref(),
-    )
 }
 
 /// Shared host + resident KV element-type pair for all Qwen-shaped decoders.
@@ -240,8 +203,7 @@ pub(crate) struct Seq2SeqLayerConfig {
     pub head_dim: usize,
     /// Tokens processed this step (prefill = N, incremental decode = 1).
     pub token_count: usize,
-    /// Number of independent decoder streams represented by this graph step.
-    /// `1` preserves the existing single-stream seq2seq graph.
+    /// This shared block accepts a single decoder stream.
     pub n_seq: usize,
     /// Accumulated self-KV length read back (prefix + this step).
     pub total_token_count: usize,
@@ -252,25 +214,17 @@ pub(crate) struct Seq2SeqLayerConfig {
     /// ReLU; FireRedASR's decoder FFN uses GELU). Additive field, defaults kept
     /// explicit at each call site.
     pub ffn_activation: FeedForwardActivation,
-    /// Self-KV persistent f16 storage geometry:
-    /// `n_seq == 1`: `[head_dim, max_positions, heads]`;
-    /// `n_seq > 1`: `[head_dim, max_positions, heads, n_seq]`.
+    /// Self-KV persistent f16 storage geometry: `[head_dim, max_positions, heads]`.
     pub self_kv_max_positions: usize,
-    /// Precomputed cross-KV persistent f32 geometry:
-    /// `n_seq == 1`: `[hidden_size, frame_count]`;
-    /// `n_seq > 1`: `[hidden_size, frame_count, n_seq]`.
+    /// Active frame count in the precomputed f32 cross-KV plane.
     pub cross_frame_count: usize,
-    /// Allocated cross-KV position span. It may exceed the active
-    /// `cross_frame_count`; batched views use it as the physical sequence
-    /// stride while masks/attention use only the active logical frames.
+    /// Allocated cross-KV span, which may exceed the active frame count.
     pub cross_kv_max_positions: usize,
     pub cross_hidden_size: usize,
 }
 
-/// Handle to one layer's persistent self-attention KV cache (f16,
-/// `[head_dim, max_positions, heads]` or batched
-/// `[head_dim, max_positions, heads, n_seq]`). The block appends this step's
-/// K/V at `position_offset` then reads `total_token_count` rows back.
+/// Handle to one layer's persistent f16 self-attention KV cache. The block
+/// appends K/V at `position_offset` then reads `total_token_count` rows back.
 #[derive(Clone, Copy)]
 pub(crate) struct SelfKvHandle<'a> {
     pub key: GgmlCpuTensor<'a>,
@@ -280,13 +234,12 @@ pub(crate) struct SelfKvHandle<'a> {
     pub row_indices: Option<GgmlCpuTensor<'a>>,
     /// Optional externally-managed additive mask for fixed-span reusable graphs.
     /// When present, the block uses it directly instead of allocating/defer-
-    /// uploading its legacy prompt causal mask. Batched seq2seq callers pass
-    /// `[max_positions, token_count, 1, n_seq]` planes here.
+    /// uploading its legacy prompt causal mask.
     pub attention_mask: Option<GgmlCpuTensor<'a>>,
 }
 
 /// Handle to one layer's precomputed cross-attention KV (f32,
-/// `[hidden_size, frame_count]` or batched `[hidden_size, frame_count, n_seq]`).
+/// `[hidden_size, frame_count]`).
 /// The block only *views* these.
 #[derive(Clone, Copy)]
 pub(crate) struct CrossKvHandle<'a> {
@@ -323,22 +276,8 @@ pub(crate) struct Seq2SeqLayerWeights<'a> {
     pub ffn_down_bias: GgmlCpuTensor<'a>,
 }
 
-/// Residual-boundary / projection taps matching cohere's first-layer prompt
-/// debug capture.
-#[derive(Clone, Copy)]
-pub(crate) struct Seq2SeqLayerTaps<'a> {
-    pub self_attn_norm: GgmlCpuTensor<'a>,
-    pub q_proj: GgmlCpuTensor<'a>,
-    pub k_proj: GgmlCpuTensor<'a>,
-    pub v_proj: GgmlCpuTensor<'a>,
-    pub after_self_attn: GgmlCpuTensor<'a>,
-    pub after_cross_attn: GgmlCpuTensor<'a>,
-    pub after_ffn: GgmlCpuTensor<'a>,
-}
-
 pub(crate) struct Seq2SeqLayerOutput<'a> {
     pub output: GgmlCpuTensor<'a>,
-    pub taps: Seq2SeqLayerTaps<'a>,
     /// `Some((mask, bits))` when `token_count > 1`. The caller must defer this
     /// f16 upload to after `set_output`, preserving the original ordering.
     pub deferred_self_mask: Option<(GgmlCpuTensor<'a>, Arc<[u16]>)>,
@@ -460,39 +399,12 @@ fn reshape_to_heads<'a, E, F>(
     head_dim: usize,
     sequence_len: usize,
     attention_heads: usize,
-    n_seq: usize,
     step: &'static str,
     map_err: F,
 ) -> Result<GgmlCpuTensor<'a>, E>
 where
     F: Fn(&'static str, GgmlCpuGraphError) -> E + Copy,
 {
-    if n_seq == 0 {
-        return Err(map_err_tuple(
-            map_err,
-            (
-                step,
-                GgmlCpuGraphError::UnsupportedInputs {
-                    reason: "seq2seq n_seq must be positive",
-                },
-            ),
-        ));
-    }
-    if n_seq > 1 {
-        let reshaped = graph
-            .reshape_4d(projection, head_dim, attention_heads, sequence_len, n_seq)
-            .map_err(|source| map_err("ggml_reshape_4d(attn_heads)", source))?;
-        let permuted = graph
-            .permute(
-                reshaped,
-                STANDARD_HEAD_PERMUTE_AXES[0],
-                STANDARD_HEAD_PERMUTE_AXES[1],
-                STANDARD_HEAD_PERMUTE_AXES[2],
-                STANDARD_HEAD_PERMUTE_AXES[3],
-            )
-            .map_err(|source| map_err("ggml_permute(attn_heads)", source))?;
-        return graph.cont(permuted).map_err(|source| map_err(step, source));
-    }
     reshape_projection_to_attention_heads(
         graph,
         projection,
@@ -583,24 +495,12 @@ fn view_self_kv_heads<'a, E, F>(
     sequence_len: usize,
     attention_heads: usize,
     max_positions: usize,
-    n_seq: usize,
     step: &'static str,
     map_err: F,
 ) -> Result<GgmlCpuTensor<'a>, E>
 where
     F: Fn(&'static str, GgmlCpuGraphError) -> E + Copy,
 {
-    if n_seq == 0 {
-        return Err(map_err_tuple(
-            map_err,
-            (
-                step,
-                GgmlCpuGraphError::UnsupportedInputs {
-                    reason: "seq2seq n_seq must be positive",
-                },
-            ),
-        ));
-    }
     let element_size = std::mem::size_of::<u16>();
     let nb1 = head_dim
         .checked_mul(element_size)
@@ -610,26 +510,6 @@ where
         .and_then(|value| value.checked_mul(max_positions))
         .and_then(|value| value.checked_mul(element_size))
         .ok_or_else(|| map_err_tuple(map_err, overflow(step)))?;
-    if n_seq > 1 {
-        let nb3 = head_dim
-            .checked_mul(max_positions)
-            .and_then(|value| value.checked_mul(attention_heads))
-            .and_then(|value| value.checked_mul(element_size))
-            .ok_or_else(|| map_err_tuple(map_err, overflow(step)))?;
-        return graph
-            .view_4d(
-                tensor,
-                head_dim,
-                sequence_len,
-                attention_heads,
-                n_seq,
-                nb1,
-                nb2,
-                nb3,
-                0,
-            )
-            .map_err(|source| map_err(step, source));
-    }
     graph
         .view_3d(tensor, head_dim, sequence_len, attention_heads, nb1, nb2, 0)
         .map_err(|source| map_err(step, source))
@@ -644,24 +524,12 @@ fn view_cross_kv_heads<'a, E, F>(
     sequence_len: usize,
     storage_sequence_len: usize,
     attention_heads: usize,
-    n_seq: usize,
     step: &'static str,
     map_err: F,
 ) -> Result<GgmlCpuTensor<'a>, E>
 where
     F: Fn(&'static str, GgmlCpuGraphError) -> E + Copy,
 {
-    if n_seq == 0 {
-        return Err(map_err_tuple(
-            map_err,
-            (
-                step,
-                GgmlCpuGraphError::UnsupportedInputs {
-                    reason: "seq2seq n_seq must be positive",
-                },
-            ),
-        ));
-    }
     if sequence_len == 0 || sequence_len > storage_sequence_len {
         return Err(map_err_tuple(
             map_err,
@@ -680,25 +548,6 @@ where
     let nb2 = head_dim
         .checked_mul(element_size)
         .ok_or_else(|| map_err_tuple(map_err, overflow(step)))?;
-    if n_seq > 1 {
-        let nb3 = hidden
-            .checked_mul(storage_sequence_len)
-            .and_then(|value| value.checked_mul(element_size))
-            .ok_or_else(|| map_err_tuple(map_err, overflow(step)))?;
-        return graph
-            .view_4d(
-                tensor,
-                head_dim,
-                sequence_len,
-                attention_heads,
-                n_seq,
-                nb1,
-                nb2,
-                nb3,
-                0,
-            )
-            .map_err(|source| map_err(step, source));
-    }
     graph
         .view_3d(tensor, head_dim, sequence_len, attention_heads, nb1, nb2, 0)
         .map_err(|source| map_err(step, source))
@@ -709,40 +558,14 @@ fn merge_seq2seq_attention_context<'a, E, F>(
     context: GgmlCpuTensor<'a>,
     hidden: usize,
     token_count: usize,
-    n_seq: usize,
     step: &'static str,
     map_err: F,
 ) -> Result<GgmlCpuTensor<'a>, E>
 where
     F: Fn(&'static str, GgmlCpuGraphError) -> E + Copy,
 {
-    if n_seq == 0 {
-        return Err(map_err_tuple(
-            map_err,
-            (
-                step,
-                GgmlCpuGraphError::UnsupportedInputs {
-                    reason: "seq2seq n_seq must be positive",
-                },
-            ),
-        ));
-    }
-    let output_tokens = token_count
-        .checked_mul(n_seq)
-        .ok_or_else(|| map_err_tuple(map_err, overflow(step)))?;
-    if n_seq == 1 || token_count == 1 {
-        return graph
-            .reshape_2d(context, hidden, output_tokens)
-            .map_err(|source| map_err(step, source));
-    }
-    let merged = graph
-        .permute(context, 0, 2, 1, 3)
-        .map_err(|source| map_err("ggml_permute(seq2seq_context_merge)", source))?;
-    let merged = graph
-        .cont(merged)
-        .map_err(|source| map_err("ggml_cont(seq2seq_context_merge)", source))?;
     graph
-        .reshape_2d(merged, hidden, output_tokens)
+        .reshape_2d(context, hidden, token_count)
         .map_err(|source| map_err(step, source))
 }
 
@@ -801,38 +624,12 @@ where
     let heads = config.attention_heads;
     let head_dim = config.head_dim;
     let token_count = config.token_count;
-    let n_seq = config.n_seq;
-    if n_seq == 0 {
-        return Err(map_err_tuple(
-            map_err,
-            (
-                "seq2seq_layer",
-                GgmlCpuGraphError::UnsupportedInputs {
-                    reason: "seq2seq n_seq must be positive",
-                },
-            ),
-        ));
-    }
-    if n_seq > 1 && self_kv.row_indices.is_none() {
-        return Err(map_err_tuple(
-            map_err,
-            (
-                "seq2seq_layer",
-                GgmlCpuGraphError::UnsupportedInputs {
-                    reason: "batched seq2seq self-KV requires row indices",
-                },
-            ),
-        ));
-    }
-    if n_seq > 1 && self_kv.attention_mask.is_none() {
-        return Err(map_err_tuple(
-            map_err,
-            (
-                "seq2seq_layer",
-                GgmlCpuGraphError::UnsupportedInputs {
-                    reason: "batched seq2seq self-attention requires a fixed mask",
-                },
-            ),
+    if config.n_seq != 1 {
+        return Err(map_err(
+            "seq2seq_layer",
+            GgmlCpuGraphError::UnsupportedInputs {
+                reason: "shared seq2seq layer requires one sequence",
+            },
         ));
     }
     let scale = 1.0 / (head_dim as f32).sqrt();
@@ -882,7 +679,6 @@ where
         head_dim,
         token_count,
         heads,
-        n_seq,
         "decoder_self_q",
         map_err,
     )?;
@@ -892,7 +688,6 @@ where
         head_dim,
         token_count,
         heads,
-        n_seq,
         "decoder_self_k",
         map_err,
     )?;
@@ -902,7 +697,6 @@ where
         head_dim,
         token_count,
         heads,
-        n_seq,
         "decoder_self_v",
         map_err,
     )?;
@@ -949,7 +743,6 @@ where
         config.total_token_count,
         heads,
         config.self_kv_max_positions,
-        n_seq,
         "decoder_self_k_persistent",
         map_err,
     )?;
@@ -961,7 +754,6 @@ where
         config.total_token_count,
         heads,
         config.self_kv_max_positions,
-        n_seq,
         "decoder_self_v_persistent",
         map_err,
     )?;
@@ -992,7 +784,6 @@ where
         context,
         hidden,
         token_count,
-        n_seq,
         "ggml_reshape_2d(self_merge)",
         map_err,
     )?;
@@ -1007,7 +798,6 @@ where
     let state = graph
         .add(self_attn_input, self_attn)
         .map_err(|source| map_err("ggml_add(self_residual)", source))?;
-    let after_self_attn = state;
 
     // ----- Cross-attention (queries from state, K/V from precomputed cache) -----
     let cross_attn_input = state;
@@ -1038,7 +828,6 @@ where
         head_dim,
         token_count,
         heads,
-        n_seq,
         "decoder_cross_q",
         map_err,
     )?;
@@ -1050,7 +839,6 @@ where
         config.cross_frame_count,
         config.cross_kv_max_positions,
         heads,
-        n_seq,
         "decoder_cross_k",
         map_err,
     )?;
@@ -1062,7 +850,6 @@ where
         config.cross_frame_count,
         config.cross_kv_max_positions,
         heads,
-        n_seq,
         "decoder_cross_v",
         map_err,
     )?;
@@ -1074,7 +861,6 @@ where
         context,
         hidden,
         token_count,
-        n_seq,
         "ggml_reshape_2d(cross_merge)",
         map_err,
     )?;
@@ -1089,7 +875,6 @@ where
     let state = graph
         .add(cross_attn_input, cross_attn)
         .map_err(|source| map_err("ggml_add(cross_residual)", source))?;
-    let after_cross_attn = state;
 
     // ----- Feed-forward (ReLU) -----
     let ffn_input = state;
@@ -1139,19 +924,9 @@ where
     let state = graph
         .add(ffn_input, ff)
         .map_err(|source| map_err("ggml_add(ffn_residual)", source))?;
-    let after_ffn = state;
 
     Ok(Seq2SeqLayerOutput {
         output: state,
-        taps: Seq2SeqLayerTaps {
-            self_attn_norm: attn_norm,
-            q_proj,
-            k_proj,
-            v_proj,
-            after_self_attn,
-            after_cross_attn,
-            after_ffn,
-        },
         deferred_self_mask,
     })
 }
@@ -1168,12 +943,9 @@ pub(crate) struct LlmLayerConfig {
     pub q_width: usize,
     pub k_width: usize,
     pub v_width: usize,
-    /// Tokens processed for each sequence in this graph step. Incremental
-    /// decode is `1`; prefill can be `>1`.
+    /// Tokens processed in this graph step. Incremental decode is `1`;
+    /// prefill can be `>1`.
     pub token_count: usize,
-    /// Number of independent decode streams represented by this graph step.
-    /// `1` is today's single-stream shape.
-    pub n_seq: usize,
     /// KV-cache read-back geometry for this step.
     pub total_tokens: usize,
     pub rms_norm_epsilon: f32,
@@ -1193,19 +965,6 @@ pub(crate) struct LlmLayerConfig {
     /// stacks keep the backend default; numerically sensitive consumers can
     /// opt into ggml's F32 contract without forking the layer graph.
     pub flash_attention_precision: GgmlFlashAttentionPrecision,
-}
-
-/// A LoRA side-path for one 2-D linear in the LLM decoder stack.
-/// `y = W@x + b_scaled@(a@x)` where `b_scaled` is B pre-multiplied by
-/// `alpha/rank` at load time (same convention as Moonshine's `LoraSlot`).
-/// Both tensors are arena-resident `GgmlCpuTensor`s, already uploaded by the
-/// caller before graph construction begins.
-#[derive(Clone, Copy)]
-pub(crate) struct LlmLoraSlot<'a> {
-    /// `[input_dim, rank]` f32, ne0-major.
-    pub a: GgmlCpuTensor<'a>,
-    /// `[rank, output_dim]` f32, ne0-major, pre-scaled by `alpha/rank`.
-    pub b_scaled: GgmlCpuTensor<'a>,
 }
 
 /// Mutually-exclusive resident storage for one layer's Q/K/V projections.
@@ -1230,12 +989,6 @@ pub(crate) enum LlmQkvWeights<'a> {
 /// (optional bias) → (optional q/k-norm) → out-proj → ffn-norm → gate/up/down.
 /// The fused-vs-split decision is resolved before native tensors are declared;
 /// the representation cannot own both shapes at once.
-///
-/// LoRA slots are optional and default to `None`. When ANY of `q_lora`,
-/// `k_lora`, `v_lora` is `Some`, the QKV projection uses the SPLIT path
-/// regardless of `qkv_weight`, so each projection can be individually adapted.
-/// Consumers that leave all slots `None` produce a byte-identical graph to the
-/// pre-LoRA code path.
 ///
 /// `q_norm_weight`/`k_norm_weight` are `Option` because not every decoder-only
 /// LLM family applies QK-norm (Qwen3 does; Qwen2 does not) -- `None` skips the
@@ -1263,14 +1016,6 @@ pub(crate) struct LlmLayerWeights<'a> {
     pub ffn_gate_weight: GgmlCpuTensor<'a>,
     pub ffn_up_weight: GgmlCpuTensor<'a>,
     pub ffn_down_weight: GgmlCpuTensor<'a>,
-    // LoRA side-paths — all None by default (additive, no-op).
-    pub q_lora: Option<LlmLoraSlot<'a>>,
-    pub k_lora: Option<LlmLoraSlot<'a>>,
-    pub v_lora: Option<LlmLoraSlot<'a>>,
-    pub output_lora: Option<LlmLoraSlot<'a>>,
-    pub ffn_gate_lora: Option<LlmLoraSlot<'a>>,
-    pub ffn_up_lora: Option<LlmLoraSlot<'a>>,
-    pub ffn_down_lora: Option<LlmLoraSlot<'a>>,
 }
 
 /// KV-cache graph tensors (allocated + `set_input`'d by the caller) plus the i32
@@ -1294,13 +1039,13 @@ pub(crate) struct LlmKvCacheHandle<'a> {
 }
 
 pub(crate) struct LlmLayerOutput<'a> {
-    /// Final block output `[d_model, token_count * n_seq]` (post-FFN residual).
+    /// Final block output `[d_model, token_count]` (post-FFN residual).
     pub output: GgmlCpuTensor<'a>,
-    /// Per-token projected K `[head_dim, kv_heads, token_count * n_seq]`
+    /// Per-token projected K `[head_dim, kv_heads, token_count]`
     /// after q/k-norm + RoPE, pre-`set_rows`.
     /// The caller reads this back to write the host KV cache.
     pub projected_k: GgmlCpuTensor<'a>,
-    /// Per-token projected V `[head_dim, kv_heads, token_count * n_seq]`
+    /// Per-token projected V `[head_dim, kv_heads, token_count]`
     /// after reshape, pre-`set_rows`.
     pub projected_v: GgmlCpuTensor<'a>,
 }
@@ -1316,7 +1061,6 @@ pub(crate) struct LlmDecoderStackConfig {
     pub k_width: usize,
     pub v_width: usize,
     pub token_count: usize,
-    pub n_seq: usize,
     pub rms_norm_epsilon: f32,
     pub rope: GgmlRopeExtParams,
     pub use_native_gqa: bool,
@@ -1361,7 +1105,6 @@ pub(crate) struct LlmResidentKvArena {
     pub arena: GgmlStaticTensorArena,
     pub layers: Vec<LlmResidentKvLayer>,
     plane_bytes: usize,
-    n_seq: usize,
     serial_cpu: bool,
     reference_q8: bool,
     kv_heads: usize,
@@ -1441,14 +1184,8 @@ impl LlmResidentKvArena {
         Ok((out.swap_remove(0), evidence))
     }
 
-    /// Clear both histories, including masked rows, before reassigning a slot.
-    /// Use the geometry validated at allocation, not the next request's shape.
-    pub(crate) fn clear_slot(&mut self, slot: usize) -> Result<(), GgmlCpuGraphError> {
-        if slot >= self.n_seq {
-            return Err(GgmlCpuGraphError::UnsupportedInputs {
-                reason: "resident KV slot index out of range",
-            });
-        }
+    /// Reset resident KV before appending a new single-sequence prompt.
+    pub(crate) fn clear_sequence(&mut self) -> Result<(), GgmlCpuGraphError> {
         if self.serial_cpu {
             // Bounded, cancellable transfers without a plane-sized scratch Vec.
             for layer in &self.layers {
@@ -1456,22 +1193,32 @@ impl LlmResidentKvArena {
                 self.arena
                     .zero_tensor_bytes(layer.value, "resident_kv_value")?;
             }
-            return Ok(());
-        }
-        // The checked plane_bytes * n_seq at allocation bounds every offset.
-        let offset = slot * self.plane_bytes;
-        let zeros = vec![0_u8; self.plane_bytes];
-        for layer in &self.layers {
-            self.arena
-                .set_bytes_slice_with_offset(layer.key, offset, &zeros, "resident_kv_key")?;
-            self.arena.set_bytes_slice_with_offset(
-                layer.value,
-                offset,
-                &zeros,
-                "resident_kv_value",
-            )?;
+        } else {
+            let zeros = vec![0_u8; self.plane_bytes];
+            for layer in &self.layers {
+                self.arena
+                    .set_bytes_slice(layer.key, &zeros, "resident_kv_key")?;
+                self.arena
+                    .set_bytes_slice(layer.value, &zeros, "resident_kv_value")?;
+            }
         }
         Ok(())
+    }
+
+    pub(crate) fn graph_tensors_for_prefix<'a>(
+        &self,
+        graph: &GgmlCpuGraphBuilder<'a>,
+        positions: usize,
+    ) -> Result<Vec<(GgmlCpuTensor<'a>, GgmlCpuTensor<'a>)>, GgmlCpuGraphError> {
+        self.graph_tensors()
+            .into_iter()
+            .map(|(key, value)| {
+                Ok((
+                    graph.view_position_prefix(key, positions)?,
+                    graph.view_position_prefix(value, positions)?,
+                ))
+            })
+            .collect()
     }
 
     pub(crate) fn graph_tensors<'a>(&self) -> Vec<(GgmlCpuTensor<'a>, GgmlCpuTensor<'a>)> {
@@ -1488,13 +1235,10 @@ impl LlmResidentKvArena {
 }
 
 /// Build-once/re-run seq2seq decode graph state for a single-token incremental
-/// decoder step. Field order is load-bearing: `session` must drop before
-/// `kv_arena`, because graph tensors can point into the resident KV arena's
-/// backend buffer.
+/// decoder step. The caller owns the resident KV arena and must keep it alive
+/// until the session is dropped, because graph tensors can point into it.
 pub(crate) struct Seq2SeqReusableDecodeGraph {
     session: GgmlPersistentGraphSession,
-    #[allow(dead_code)]
-    kv_arena: Option<GgmlStaticTensorArena>,
     pub max_positions: usize,
     pub n_seq: usize,
     pub token_id: GgmlCpuTensor<'static>,
@@ -1506,32 +1250,6 @@ pub(crate) struct Seq2SeqReusableDecodeGraph {
 }
 
 impl Seq2SeqReusableDecodeGraph {
-    #[allow(dead_code, clippy::too_many_arguments)]
-    pub(crate) fn new(
-        session: GgmlPersistentGraphSession,
-        kv_arena: GgmlStaticTensorArena,
-        max_positions: usize,
-        n_seq: usize,
-        token_id: GgmlCpuTensor<'static>,
-        row_index: GgmlCpuTensor<'static>,
-        position: GgmlCpuTensor<'static>,
-        attention_mask: GgmlCpuTensor<'static>,
-        logits: GgmlCpuTensor<'static>,
-    ) -> Self {
-        Self {
-            session,
-            kv_arena: Some(kv_arena),
-            max_positions,
-            n_seq,
-            token_id,
-            row_index,
-            position,
-            attention_mask,
-            logits,
-            top1: None,
-        }
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new_with_borrowed_kv_arena(
         session: GgmlPersistentGraphSession,
@@ -1545,7 +1263,6 @@ impl Seq2SeqReusableDecodeGraph {
     ) -> Self {
         Self {
             session,
-            kv_arena: None,
             max_positions,
             n_seq,
             token_id,
@@ -1571,7 +1288,6 @@ impl Seq2SeqReusableDecodeGraph {
     ) -> Self {
         Self {
             session,
-            kv_arena: None,
             max_positions,
             n_seq,
             token_id,
@@ -1598,10 +1314,8 @@ impl Seq2SeqReusableDecodeGraph {
 pub(crate) struct LlmReusableDecodeGraph {
     session: GgmlPersistentGraphSession,
     projections: Vec<(GgmlCpuTensor<'static>, GgmlCpuTensor<'static>)>,
-    #[allow(dead_code)]
     kv_arena: LlmResidentKvArena,
     pub max_positions: usize,
-    pub n_seq: usize,
     pub hidden_tensor: Option<GgmlCpuTensor<'static>>,
     pub token_ids: Option<GgmlCpuTensor<'static>>,
     pub row_indices: GgmlCpuTensor<'static>,
@@ -1618,7 +1332,6 @@ impl LlmReusableDecodeGraph {
         session: GgmlPersistentGraphSession,
         kv_arena: LlmResidentKvArena,
         max_positions: usize,
-        n_seq: usize,
         hidden_tensor: Option<GgmlCpuTensor<'static>>,
         token_ids: Option<GgmlCpuTensor<'static>>,
         row_indices: GgmlCpuTensor<'static>,
@@ -1634,7 +1347,6 @@ impl LlmReusableDecodeGraph {
             session,
             kv_arena,
             max_positions,
-            n_seq,
             hidden_tensor,
             token_ids,
             row_indices,
@@ -1711,86 +1423,14 @@ const RMS_NORM_STEPS: RmsNormSteps = RmsNormSteps {
     scale: "mul",
 };
 
-/// LoRA-aware matmul: `W@x + b_scaled@(a@x)` when `lora` is `Some`, else plain
-/// `W@x`. Used for the output and FFN projections in `llm_layer`. For the QKV
-/// projections the split-path below handles LoRA inline.
-fn llm_lora_matmul<'a, E, F>(
-    graph: &mut GgmlCpuGraphBuilder<'a>,
-    weight: GgmlCpuTensor<'a>,
-    lora: Option<LlmLoraSlot<'a>>,
-    input: GgmlCpuTensor<'a>,
-    step: &'static str,
-    map_err: F,
-) -> Result<GgmlCpuTensor<'a>, E>
-where
-    F: Fn(&'static str, GgmlCpuGraphError) -> E + Copy,
-{
-    llm_lora_matmul_impl(graph, weight, lora, input, step, false, map_err)
-}
-
-fn llm_lora_matmul_preserving_f32_rhs_range<'a, E, F>(
-    graph: &mut GgmlCpuGraphBuilder<'a>,
-    weight: GgmlCpuTensor<'a>,
-    lora: Option<LlmLoraSlot<'a>>,
-    input: GgmlCpuTensor<'a>,
-    step: &'static str,
-    map_err: F,
-) -> Result<GgmlCpuTensor<'a>, E>
-where
-    F: Fn(&'static str, GgmlCpuGraphError) -> E + Copy,
-{
-    llm_lora_matmul_impl(graph, weight, lora, input, step, true, map_err)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn llm_lora_matmul_impl<'a, E, F>(
-    graph: &mut GgmlCpuGraphBuilder<'a>,
-    weight: GgmlCpuTensor<'a>,
-    lora: Option<LlmLoraSlot<'a>>,
-    input: GgmlCpuTensor<'a>,
-    step: &'static str,
-    preserve_f32_rhs_range: bool,
-    map_err: F,
-) -> Result<GgmlCpuTensor<'a>, E>
-where
-    F: Fn(&'static str, GgmlCpuGraphError) -> E + Copy,
-{
-    let base = if preserve_f32_rhs_range {
-        graph.mul_mat_preserving_f32_range(weight, input)
-    } else {
-        graph.mul_mat(weight, input)
-    }
-    .map_err(|source| map_err(step, source))?;
-    let Some(lora) = lora else {
-        return Ok(base);
-    };
-    let lora_step = "llm_lora_inner";
-    let ax = graph
-        .mul_mat(lora.a, input)
-        .map_err(|source| map_err(lora_step, source))?;
-    let delta = graph
-        .mul_mat(lora.b_scaled, ax)
-        .map_err(|source| map_err(lora_step, source))?;
-    graph
-        .add(base, delta)
-        .map_err(|source| map_err(lora_step, source))
-}
-
 /// Project Q/K/V from the normalized hidden state. Fused path: one `mul_mat` on a
 /// concatenated `[q|k|v]` weight, then three `view_2d` slices at f32 byte offsets.
 /// Split path: three separate `mul_mat`. Byte strides assume f32 (matching the
 /// qwen layout the fused weight is built against).
-///
-/// If any per-projection QKV LoRA is present, construction must select
-/// [`LlmQkvWeights::Split`] so each adapter can be applied independently.
-#[allow(clippy::too_many_arguments)]
 fn build_projected_qkv<'a, E, F>(
     graph: &mut GgmlCpuGraphBuilder<'a>,
     normed: GgmlCpuTensor<'a>,
     qkv: LlmQkvWeights<'a>,
-    q_lora: Option<LlmLoraSlot<'a>>,
-    k_lora: Option<LlmLoraSlot<'a>>,
-    v_lora: Option<LlmLoraSlot<'a>>,
     q_width: usize,
     k_width: usize,
     v_width: usize,
@@ -1801,15 +1441,6 @@ where
     F: Fn(&'static str, GgmlCpuGraphError) -> E + Copy,
 {
     let element = std::mem::size_of::<f32>();
-    let any_qkv_lora = q_lora.is_some() || k_lora.is_some() || v_lora.is_some();
-    if any_qkv_lora && !matches!(qkv, LlmQkvWeights::Split { .. }) {
-        return Err(map_err(
-            "llm_qkv_storage",
-            GgmlCpuGraphError::UnsupportedInputs {
-                reason: "per-projection QKV LoRA requires split resident weights",
-            },
-        ));
-    }
     if let LlmQkvWeights::FusedQvSplitK { qv, k } = qkv {
         let qv_width = q_width.checked_add(v_width).ok_or_else(|| {
             map_err(
@@ -1928,9 +1559,15 @@ where
     else {
         unreachable!("fused QKV returned above")
     };
-    let q = llm_lora_matmul(graph, q_weight, q_lora, normed, "llm_q_proj", map_err)?;
-    let k = llm_lora_matmul(graph, k_weight, k_lora, normed, "llm_k_proj", map_err)?;
-    let v = llm_lora_matmul(graph, v_weight, v_lora, normed, "llm_v_proj", map_err)?;
+    let q = graph
+        .mul_mat(q_weight, normed)
+        .map_err(|source| map_err("llm_q_proj", source))?;
+    let k = graph
+        .mul_mat(k_weight, normed)
+        .map_err(|source| map_err("llm_k_proj", source))?;
+    let v = graph
+        .mul_mat(v_weight, normed)
+        .map_err(|source| map_err("llm_v_proj", source))?;
     Ok((q, k, v))
 }
 
@@ -2000,7 +1637,6 @@ where
 {
     let head_dim = config.head_dim;
     let token_count = config.token_count;
-    let n_seq = config.n_seq;
     if token_count == 0 {
         return Err(map_err(
             "llm_token_count",
@@ -2009,23 +1645,6 @@ where
             },
         ));
     }
-    if n_seq == 0 {
-        return Err(map_err(
-            "llm_n_seq",
-            GgmlCpuGraphError::UnsupportedInputs {
-                reason: "llm decoder n_seq must be positive",
-            },
-        ));
-    }
-    let output_tokens = token_count.checked_mul(n_seq).ok_or_else(|| {
-        map_err(
-            "llm_output_tokens",
-            GgmlCpuGraphError::UnsupportedInputs {
-                reason: "llm decoder token/sequence count overflow",
-            },
-        )
-    })?;
-
     let normed = apply_rms_norm(
         graph,
         hidden,
@@ -2038,13 +1657,10 @@ where
         graph,
         normed,
         weights.qkv,
-        weights.q_lora,
-        weights.k_lora,
-        weights.v_lora,
         config.q_width,
         config.k_width,
         config.v_width,
-        output_tokens,
+        token_count,
         map_err,
     )?;
     let q = match weights.q_bias {
@@ -2066,13 +1682,13 @@ where
         None => v,
     };
     let q = graph
-        .reshape_3d(q, head_dim, config.q_heads, output_tokens)
+        .reshape_3d(q, head_dim, config.q_heads, token_count)
         .map_err(|source| map_err("llm_q_reshape3d", source))?;
     let k = graph
-        .reshape_3d(k, head_dim, config.kv_heads, output_tokens)
+        .reshape_3d(k, head_dim, config.kv_heads, token_count)
         .map_err(|source| map_err("llm_k_reshape3d", source))?;
     let v = graph
-        .reshape_3d(v, head_dim, config.kv_heads, output_tokens)
+        .reshape_3d(v, head_dim, config.kv_heads, token_count)
         .map_err(|source| map_err("llm_v_reshape3d", source))?;
     let q = match weights.q_norm_weight {
         Some(norm) => apply_rms_norm(
@@ -2107,48 +1723,25 @@ where
     let projected_k = k;
     let projected_v = v;
     let (q_flash, k_new, v_new) = if token_count == 1 {
-        let seq_batch_permute = if n_seq == 1 {
-            (0, 2, 1, 3)
-        } else {
-            (0, 2, 3, 1)
-        };
         let q_flash = graph
-            .permute(
-                q,
-                seq_batch_permute.0,
-                seq_batch_permute.1,
-                seq_batch_permute.2,
-                seq_batch_permute.3,
-            )
+            .permute(q, 0, 2, 1, 3)
             .map_err(|source| map_err("llm_q_permute", source))?;
         let k_new = graph
-            .permute(
-                k,
-                seq_batch_permute.0,
-                seq_batch_permute.1,
-                seq_batch_permute.2,
-                seq_batch_permute.3,
-            )
+            .permute(k, 0, 2, 1, 3)
             .map_err(|source| map_err("llm_k_permute", source))?;
         let v_new = graph
-            .permute(
-                v,
-                seq_batch_permute.0,
-                seq_batch_permute.1,
-                seq_batch_permute.2,
-                seq_batch_permute.3,
-            )
+            .permute(v, 0, 2, 1, 3)
             .map_err(|source| map_err("llm_v_permute", source))?;
         (q_flash, k_new, v_new)
     } else {
         let q = graph
-            .reshape_4d(q, head_dim, config.q_heads, token_count, n_seq)
+            .reshape_4d(q, head_dim, config.q_heads, token_count, 1)
             .map_err(|source| map_err("llm_q_query_seq_reshape4d", source))?;
         let k = graph
-            .reshape_4d(k, head_dim, config.kv_heads, token_count, n_seq)
+            .reshape_4d(k, head_dim, config.kv_heads, token_count, 1)
             .map_err(|source| map_err("llm_k_query_seq_reshape4d", source))?;
         let v = graph
-            .reshape_4d(v, head_dim, config.kv_heads, token_count, n_seq)
+            .reshape_4d(v, head_dim, config.kv_heads, token_count, 1)
             .map_err(|source| map_err("llm_v_query_seq_reshape4d", source))?;
         let q_flash = graph
             .permute(q, 0, 2, 1, 3)
@@ -2181,7 +1774,7 @@ where
         head_dim,
         config.q_heads,
         config.kv_heads,
-        config.use_native_gqa || n_seq > 1,
+        config.use_native_gqa,
         config.total_tokens,
         map_err,
     )?;
@@ -2213,16 +1806,11 @@ where
         )?
     };
     let attended = graph
-        .reshape_2d(attended, config.q_width, output_tokens)
+        .reshape_2d(attended, config.q_width, token_count)
         .map_err(|source| map_err("llm_attn_reshape2d", source))?;
-    let attn_hidden = llm_lora_matmul(
-        graph,
-        weights.output_weight,
-        weights.output_lora,
-        attended,
-        "llm_out_proj",
-        map_err,
-    )?;
+    let attn_hidden = graph
+        .mul_mat(weights.output_weight, attended)
+        .map_err(|source| map_err("llm_out_proj", source))?;
     let post_attn = graph
         .add(hidden, attn_hidden)
         .map_err(|source| map_err("llm_attn_residual", source))?;
@@ -2245,34 +1833,19 @@ where
             residual: "add",
         },
         |graph, x| {
-            llm_lora_matmul(
-                graph,
-                weights.ffn_gate_weight,
-                weights.ffn_gate_lora,
-                x,
-                "llm_ffn_gate",
-                map_err,
-            )
+            graph
+                .mul_mat(weights.ffn_gate_weight, x)
+                .map_err(|source| map_err("llm_ffn_gate", source))
         },
         |graph, x| {
-            llm_lora_matmul(
-                graph,
-                weights.ffn_up_weight,
-                weights.ffn_up_lora,
-                x,
-                "llm_ffn_up",
-                map_err,
-            )
+            graph
+                .mul_mat(weights.ffn_up_weight, x)
+                .map_err(|source| map_err("llm_ffn_up", source))
         },
         |graph, x| {
-            llm_lora_matmul_preserving_f32_rhs_range(
-                graph,
-                weights.ffn_down_weight,
-                weights.ffn_down_lora,
-                x,
-                "llm_ffn_down",
-                map_err,
-            )
+            graph
+                .mul_mat_preserving_f32_range(weights.ffn_down_weight, x)
+                .map_err(|source| map_err("llm_ffn_down", source))
         },
         map_err,
     )?;
@@ -2286,10 +1859,9 @@ where
 
 /// Unfused self-attention (`Kᵀ·Q → soft_max_ext(mask, scale) → Vᵀ·P`) with the
 /// same input/output geometry as the `flash_attn_ext` call it replaces:
-/// q `[head_dim, n_q, q_heads, n_seq]`, K/V history `[head_dim, n_kv, kv_heads,
-/// n_seq]` (GQA via `mul_mat` batch broadcast, so pre-expanded K/V also work),
-/// additive f16/f32 mask `[n_kv, n_q, 1, n_seq]`, output `[head_dim, q_heads,
-/// n_q, n_seq]` contiguous. The mask is mandatory: every caller that disables
+/// q `[head_dim, n_q, q_heads]`, K/V history `[head_dim, n_kv, kv_heads]`
+/// (GQA via `mul_mat` head broadcast), additive f16/f32 mask `[n_kv, n_q]`,
+/// output `[head_dim, q_heads, n_q]` contiguous. The mask is mandatory: every caller that disables
 /// flash runs against a fixed-span KV whose unwritten rows must stay at -inf.
 fn llm_naive_masked_attention<'a, E, F>(
     graph: &mut GgmlCpuGraphBuilder<'a>,
@@ -2397,7 +1969,7 @@ where
                         config.head_dim,
                         inputs.kv_span,
                         config.kv_heads,
-                        config.n_seq,
+                        1,
                         host_type,
                         inputs.key_history_name,
                     )
@@ -2407,7 +1979,7 @@ where
                         config.head_dim,
                         inputs.kv_span,
                         config.kv_heads,
-                        config.n_seq,
+                        1,
                         host_type,
                         inputs.value_history_name,
                     )
@@ -2433,7 +2005,6 @@ where
                 k_width: config.k_width,
                 v_width: config.v_width,
                 token_count: config.token_count,
-                n_seq: config.n_seq,
                 total_tokens: inputs.kv_span,
                 rms_norm_epsilon: config.rms_norm_epsilon,
                 rope: config.rope,
@@ -2504,9 +2075,9 @@ pub(crate) fn allocate_zeroed_llm_resident_kv_arena(
     tensor_name_prefix: &str,
     kv_cache_spec: LlmKvCacheSpec,
 ) -> Result<LlmResidentKvArena, GgmlCpuGraphError> {
-    if n_seq == 0 {
+    if n_seq != 1 {
         return Err(GgmlCpuGraphError::UnsupportedInputs {
-            reason: "resident KV n_seq must be positive",
+            reason: "resident LLM KV requires one sequence",
         });
     }
     if let Err(_reason) = kv_cache_spec.validate_geometry(head_dim) {
@@ -2534,14 +2105,7 @@ pub(crate) fn allocate_zeroed_llm_resident_kv_arena(
     let resident_type = kv_cache_spec.resident.ggml_type();
     for layer_idx in 0..layer_count {
         let (key, value) = allocate_resident_kv_pair(tensor_name_prefix, layer_idx, |name| {
-            arena.new_tensor_4d_typed(
-                head_dim,
-                max_positions,
-                kv_heads,
-                n_seq,
-                resident_type,
-                name,
-            )
+            arena.new_tensor_4d_typed(head_dim, max_positions, kv_heads, 1, resident_type, name)
         })?;
         layers.push(LlmResidentKvLayer { key, value });
     }
@@ -2552,25 +2116,18 @@ pub(crate) fn allocate_zeroed_llm_resident_kv_arena(
         .map_err(|_| GgmlCpuGraphError::UnsupportedInputs {
             reason: "resident KV plane byte count overflow",
         })?;
-    let tensor_nbytes =
-        plane_nbytes
-            .checked_mul(n_seq)
-            .ok_or(GgmlCpuGraphError::UnsupportedInputs {
-                reason: "resident KV tensor byte count overflow",
-            })?;
     // Zero-fill so masked (unwritten) positions never feed garbage into
     // attention. For f16/q8_0 the all-zero bit pattern dequantizes to zero.
-    let kv_zero = vec![0_u8; tensor_nbytes];
+    let kv_zero = vec![0_u8; plane_nbytes];
     for layer in &layers {
         arena.set_bytes_slice(layer.key, &kv_zero, "resident_kv_key")?;
         arena.set_bytes_slice(layer.value, &kv_zero, "resident_kv_value")?;
     }
-    let serial_cpu = n_seq == 1 && runner.backend_kind() == GgmlCpuGraphBackend::Cpu;
+    let serial_cpu = runner.backend_kind() == GgmlCpuGraphBackend::Cpu;
     Ok(LlmResidentKvArena {
         arena,
         layers,
         plane_bytes: plane_nbytes,
-        n_seq,
         serial_cpu,
         reference_q8: serial_cpu && kv_cache_spec.resident == GgmlKvElementType::Q8_0,
         head_dim,
@@ -2583,47 +2140,19 @@ pub(crate) fn build_fixed_kv_attention_mask_bits(
     max_positions: usize,
     total_tokens: usize,
 ) -> Result<Vec<u16>, GgmlCpuGraphError> {
-    build_fixed_kv_attention_mask_bits_for_sequences(max_positions, &[total_tokens])
-}
-
-pub(crate) fn build_fixed_kv_attention_mask_bits_for_sequences(
-    max_positions: usize,
-    total_tokens_by_sequence: &[usize],
-) -> Result<Vec<u16>, GgmlCpuGraphError> {
-    if total_tokens_by_sequence.is_empty() {
-        return Err(GgmlCpuGraphError::UnsupportedInputs {
-            reason: "fixed KV attention mask sequence count must be positive",
-        });
-    }
-    if total_tokens_by_sequence
-        .iter()
-        .any(|&total_tokens| total_tokens > max_positions)
-    {
+    if total_tokens > max_positions {
         return Err(GgmlCpuGraphError::UnsupportedInputs {
             reason: "fixed KV attention mask token count exceeds max positions",
         });
     }
-    const F16_ZERO: u16 = 0x0000;
-    const F16_NEG_INF: u16 = 0xFC00;
-    let mask_len = max_positions
-        .checked_mul(total_tokens_by_sequence.len())
-        .ok_or(GgmlCpuGraphError::UnsupportedInputs {
-            reason: "fixed KV attention mask element count overflow",
-        })?;
-    let mut mask_bits = vec![F16_ZERO; mask_len];
-    for (sequence_index, &total_tokens) in total_tokens_by_sequence.iter().enumerate() {
-        let plane = sequence_index * max_positions;
-        for slot in mask_bits[plane + total_tokens..plane + max_positions].iter_mut() {
-            *slot = F16_NEG_INF;
-        }
-    }
+    let mut mask_bits = vec![0; max_positions];
+    mask_bits[total_tokens..].fill(0xFC00);
     Ok(mask_bits)
 }
 
 pub(crate) fn build_fixed_kv_attention_mask_bits_for_query_rows(
     max_positions: usize,
     token_count: usize,
-    n_seq: usize,
     row_indices: &[usize],
 ) -> Result<Vec<u16>, GgmlCpuGraphError> {
     if token_count == 0 {
@@ -2631,18 +2160,7 @@ pub(crate) fn build_fixed_kv_attention_mask_bits_for_query_rows(
             reason: "fixed KV attention mask query count must be positive",
         });
     }
-    if n_seq == 0 {
-        return Err(GgmlCpuGraphError::UnsupportedInputs {
-            reason: "fixed KV attention mask sequence count must be positive",
-        });
-    }
-    let expected_rows =
-        token_count
-            .checked_mul(n_seq)
-            .ok_or(GgmlCpuGraphError::UnsupportedInputs {
-                reason: "fixed KV attention mask element count overflow",
-            })?;
-    if row_indices.len() != expected_rows {
+    if row_indices.len() != token_count {
         return Err(GgmlCpuGraphError::UnsupportedInputs {
             reason: "fixed KV attention mask row-index count mismatch",
         });
@@ -2652,35 +2170,15 @@ pub(crate) fn build_fixed_kv_attention_mask_bits_for_query_rows(
             reason: "fixed KV attention mask token count exceeds max positions",
         });
     }
-    const F16_ZERO: u16 = 0x0000;
-    const F16_NEG_INF: u16 = 0xFC00;
-    let mask_len = max_positions
-        .checked_mul(token_count)
-        .and_then(|n| n.checked_mul(n_seq))
-        .ok_or(GgmlCpuGraphError::UnsupportedInputs {
-            reason: "fixed KV attention mask element count overflow",
-        })?;
-    let mut mask_bits = vec![F16_ZERO; mask_len];
-    for sequence_index in 0..n_seq {
-        for token_index in 0..token_count {
-            let row_index = sequence_index
-                .checked_mul(token_count)
-                .and_then(|base| base.checked_add(token_index))
-                .ok_or(GgmlCpuGraphError::UnsupportedInputs {
-                    reason: "fixed KV attention mask element count overflow",
-                })?;
-            let total_tokens = row_indices[row_index] + 1;
-            let plane = sequence_index
-                .checked_mul(token_count)
-                .and_then(|base| base.checked_add(token_index))
-                .and_then(|plane| plane.checked_mul(max_positions))
-                .ok_or(GgmlCpuGraphError::UnsupportedInputs {
-                    reason: "fixed KV attention mask element count overflow",
-                })?;
-            for slot in mask_bits[plane + total_tokens..plane + max_positions].iter_mut() {
-                *slot = F16_NEG_INF;
-            }
-        }
+    let mask_len =
+        max_positions
+            .checked_mul(token_count)
+            .ok_or(GgmlCpuGraphError::UnsupportedInputs {
+                reason: "fixed KV attention mask element count overflow",
+            })?;
+    let mut mask_bits = vec![0; mask_len];
+    for (mask, &row) in mask_bits.chunks_exact_mut(max_positions).zip(row_indices) {
+        mask[row + 1..].fill(0xFC00);
     }
     Ok(mask_bits)
 }
@@ -2861,387 +2359,6 @@ mod tests {
         assert_eq!(seen, vec![(0, false, 7), (1, false, 8), (2, true, 9)]);
     }
 
-    fn compute_single_layer_seq2seq_stack(
-        n_seq: usize,
-        token_count: usize,
-        state_values: &[f32],
-        row_indices: &[i32],
-        cross_k_values: &[f32],
-        cross_v_values: &[f32],
-    ) -> Vec<f32> {
-        const HIDDEN: usize = 4;
-        const HEAD_DIM: usize = 2;
-        const HEADS: usize = 2;
-        const MAX_POSITIONS: usize = 3;
-        const CROSS_FRAMES: usize = 2;
-        const IDENTITY_4D: [f32; 16] = [
-            1.0, 0.0, 0.0, 0.0, //
-            0.0, 1.0, 0.0, 0.0, //
-            0.0, 0.0, 1.0, 0.0, //
-            0.0, 0.0, 0.0, 1.0,
-        ];
-        const ZERO_4D: [f32; 16] = [0.0; 16];
-        const NORM_WEIGHT: [f32; 4] = [1.0, 1.0, 1.0, 1.0];
-        const ZERO_1D: [f32; 4] = [0.0, 0.0, 0.0, 0.0];
-
-        assert_eq!(state_values.len(), HIDDEN * token_count * n_seq);
-        assert_eq!(row_indices.len(), token_count * n_seq);
-        assert_eq!(cross_k_values.len(), HIDDEN * CROSS_FRAMES * n_seq);
-        assert_eq!(cross_v_values.len(), HIDDEN * CROSS_FRAMES * n_seq);
-
-        let mut runner = GgmlCpuGraphRunner::new(GgmlCpuGraphConfig::conservative_default())
-            .expect("cpu graph runner should initialize");
-        let mut graph = runner.start_graph();
-        let state = graph
-            .new_tensor_2d_f32(HIDDEN, token_count * n_seq, "seq2seq_state")
-            .expect("state tensor");
-        let row_indices_tensor = graph
-            .new_tensor_4d_i32(token_count, 1, n_seq, 1, "seq2seq_row_indices")
-            .expect("row indices");
-        let attention_mask = graph
-            .new_tensor_4d_f16(MAX_POSITIONS, token_count, 1, n_seq, "seq2seq_self_mask")
-            .expect("attention mask");
-        let self_k = graph
-            .new_tensor_4d_f16(HEAD_DIM, MAX_POSITIONS, HEADS, n_seq, "seq2seq_self_k")
-            .expect("self k");
-        let self_v = graph
-            .new_tensor_4d_f16(HEAD_DIM, MAX_POSITIONS, HEADS, n_seq, "seq2seq_self_v")
-            .expect("self v");
-        let cross_k = if n_seq == 1 {
-            graph
-                .new_tensor_2d_f32(HIDDEN, CROSS_FRAMES, "seq2seq_cross_k")
-                .expect("cross k")
-        } else {
-            graph
-                .new_tensor_3d_f32(HIDDEN, CROSS_FRAMES, n_seq, "seq2seq_cross_k")
-                .expect("cross k")
-        };
-        let cross_v = if n_seq == 1 {
-            graph
-                .new_tensor_2d_f32(HIDDEN, CROSS_FRAMES, "seq2seq_cross_v")
-                .expect("cross v")
-        } else {
-            graph
-                .new_tensor_3d_f32(HIDDEN, CROSS_FRAMES, n_seq, "seq2seq_cross_v")
-                .expect("cross v")
-        };
-
-        let norm_weight = graph
-            .new_tensor_1d_f32(HIDDEN, "norm_weight")
-            .expect("norm");
-        let norm_bias = graph
-            .new_tensor_1d_f32(HIDDEN, "norm_bias")
-            .expect("norm bias");
-        let self_q = graph
-            .new_tensor_2d_f32(HIDDEN, HIDDEN, "self_q")
-            .expect("self q");
-        let self_k_weight = graph
-            .new_tensor_2d_f32(HIDDEN, HIDDEN, "self_k_weight")
-            .expect("self k weight");
-        let self_v_weight = graph
-            .new_tensor_2d_f32(HIDDEN, HIDDEN, "self_v_weight")
-            .expect("self v weight");
-        let self_o = graph
-            .new_tensor_2d_f32(HIDDEN, HIDDEN, "self_o")
-            .expect("self o");
-        let cross_q = graph
-            .new_tensor_2d_f32(HIDDEN, HIDDEN, "cross_q")
-            .expect("cross q");
-        let cross_o = graph
-            .new_tensor_2d_f32(HIDDEN, HIDDEN, "cross_o")
-            .expect("cross o");
-        let ffn_up = graph
-            .new_tensor_2d_f32(HIDDEN, HIDDEN, "ffn_up")
-            .expect("ffn up");
-        let ffn_down = graph
-            .new_tensor_2d_f32(HIDDEN, HIDDEN, "ffn_down")
-            .expect("ffn down");
-
-        for tensor in [
-            state,
-            row_indices_tensor,
-            attention_mask,
-            self_k,
-            self_v,
-            cross_k,
-            cross_v,
-            norm_weight,
-            norm_bias,
-            self_q,
-            self_k_weight,
-            self_v_weight,
-            self_o,
-            cross_q,
-            cross_o,
-            ffn_up,
-            ffn_down,
-        ] {
-            graph
-                .set_input(tensor)
-                .expect("test input should be settable");
-        }
-
-        let block = seq2seq_layer(
-            &mut graph,
-            state,
-            Seq2SeqLayerConfig {
-                hidden: HIDDEN,
-                attention_heads: HEADS,
-                head_dim: HEAD_DIM,
-                token_count,
-                n_seq,
-                total_token_count: MAX_POSITIONS,
-                position_offset: 0,
-                layer_norm_epsilon: 1.0e-6,
-                ffn_activation: FeedForwardActivation::Relu,
-                self_kv_max_positions: MAX_POSITIONS,
-                cross_frame_count: CROSS_FRAMES,
-                cross_kv_max_positions: CROSS_FRAMES,
-                cross_hidden_size: HIDDEN,
-            },
-            Seq2SeqLayerWeights {
-                self_attn_norm_weight: norm_weight,
-                self_attn_norm_bias: norm_bias,
-                self_attn_q_weight: self_q,
-                self_attn_q_bias: norm_bias,
-                self_attn_k_weight: self_k_weight,
-                self_attn_k_bias: norm_bias,
-                self_attn_v_weight: self_v_weight,
-                self_attn_v_bias: norm_bias,
-                self_attn_o_weight: self_o,
-                self_attn_o_bias: norm_bias,
-                cross_attn_norm_weight: norm_weight,
-                cross_attn_norm_bias: norm_bias,
-                cross_attn_q_weight: cross_q,
-                cross_attn_q_bias: norm_bias,
-                cross_attn_o_weight: cross_o,
-                cross_attn_o_bias: norm_bias,
-                ffn_norm_weight: norm_weight,
-                ffn_norm_bias: norm_bias,
-                ffn_up_weight: ffn_up,
-                ffn_up_bias: norm_bias,
-                ffn_down_weight: ffn_down,
-                ffn_down_bias: norm_bias,
-            },
-            SelfKvHandle {
-                key: self_k,
-                value: self_v,
-                row_indices: Some(row_indices_tensor),
-                attention_mask: Some(attention_mask),
-            },
-            CrossKvHandle {
-                key: cross_k,
-                value: cross_v,
-            },
-            |_step, source| source,
-        )
-        .expect("seq2seq layer should build");
-        graph.set_output(block.output).expect("seq2seq output");
-
-        graph
-            .set_f32_slice(state, state_values, "seq2seq_state")
-            .expect("state upload");
-        graph
-            .set_i32_slice(row_indices_tensor, row_indices, "seq2seq_row_indices")
-            .expect("row upload");
-        let row_indices_usize = row_indices
-            .iter()
-            .map(|&row| usize::try_from(row).expect("row index must be non-negative"))
-            .collect::<Vec<_>>();
-        let mask_bits = build_fixed_kv_attention_mask_bits_for_query_rows(
-            MAX_POSITIONS,
-            token_count,
-            n_seq,
-            &row_indices_usize,
-        )
-        .expect("mask should build");
-        graph
-            .set_f16_bits_slice(attention_mask, &mask_bits, "seq2seq_self_mask")
-            .expect("mask upload");
-        let zero_kv = vec![f32_to_f16_bits(0.0); HEAD_DIM * MAX_POSITIONS * HEADS * n_seq];
-        graph
-            .set_f16_bits_slice(self_k, &zero_kv, "seq2seq_self_k")
-            .expect("self k upload");
-        graph
-            .set_f16_bits_slice(self_v, &zero_kv, "seq2seq_self_v")
-            .expect("self v upload");
-        graph
-            .set_f32_slice(cross_k, cross_k_values, "seq2seq_cross_k")
-            .expect("cross k upload");
-        graph
-            .set_f32_slice(cross_v, cross_v_values, "seq2seq_cross_v")
-            .expect("cross v upload");
-        graph
-            .set_f32_slice(norm_weight, &NORM_WEIGHT, "norm_weight")
-            .expect("norm weight upload");
-        graph
-            .set_f32_slice(norm_bias, &ZERO_1D, "norm_bias")
-            .expect("norm bias upload");
-        for (tensor, values, name) in [
-            (self_q, &IDENTITY_4D[..], "self_q"),
-            (self_k_weight, &IDENTITY_4D[..], "self_k_weight"),
-            (self_v_weight, &IDENTITY_4D[..], "self_v_weight"),
-            (self_o, &IDENTITY_4D[..], "self_o"),
-            (cross_q, &IDENTITY_4D[..], "cross_q"),
-            (cross_o, &IDENTITY_4D[..], "cross_o"),
-            (ffn_up, &ZERO_4D[..], "ffn_up"),
-            (ffn_down, &ZERO_4D[..], "ffn_down"),
-        ] {
-            graph
-                .set_f32_slice(tensor, values, name)
-                .expect("weight upload");
-        }
-
-        graph
-            .compute_output_f32(block.output, HIDDEN * token_count * n_seq)
-            .expect("seq2seq layer should compute")
-    }
-
-    #[test]
-    fn seq2seq_layer_batched_sequence_output_matches_serial_runs() {
-        let seq0_state = [0.25, -0.75, 0.5, 1.0];
-        let seq1_state = [1.25, 0.5, -1.0, 0.75];
-        let seq0_cross_k = [0.5, 0.25, -0.25, 0.75, 0.3, -0.4, 0.6, -0.8];
-        let seq1_cross_k = [-0.5, 1.0, 0.75, -0.25, 0.9, 0.2, -0.7, 0.4];
-        let seq0_cross_v = [0.1, 0.8, -0.4, 0.2, 0.55, -0.15, 0.35, -0.65];
-        let seq1_cross_v = [0.9, -0.3, 0.6, -0.7, -0.2, 0.45, -0.55, 0.85];
-
-        let batched = compute_single_layer_seq2seq_stack(
-            2,
-            1,
-            &[
-                seq0_state[0],
-                seq0_state[1],
-                seq0_state[2],
-                seq0_state[3],
-                seq1_state[0],
-                seq1_state[1],
-                seq1_state[2],
-                seq1_state[3],
-            ],
-            &[0, 2],
-            &[
-                seq0_cross_k[0],
-                seq0_cross_k[1],
-                seq0_cross_k[2],
-                seq0_cross_k[3],
-                seq0_cross_k[4],
-                seq0_cross_k[5],
-                seq0_cross_k[6],
-                seq0_cross_k[7],
-                seq1_cross_k[0],
-                seq1_cross_k[1],
-                seq1_cross_k[2],
-                seq1_cross_k[3],
-                seq1_cross_k[4],
-                seq1_cross_k[5],
-                seq1_cross_k[6],
-                seq1_cross_k[7],
-            ],
-            &[
-                seq0_cross_v[0],
-                seq0_cross_v[1],
-                seq0_cross_v[2],
-                seq0_cross_v[3],
-                seq0_cross_v[4],
-                seq0_cross_v[5],
-                seq0_cross_v[6],
-                seq0_cross_v[7],
-                seq1_cross_v[0],
-                seq1_cross_v[1],
-                seq1_cross_v[2],
-                seq1_cross_v[3],
-                seq1_cross_v[4],
-                seq1_cross_v[5],
-                seq1_cross_v[6],
-                seq1_cross_v[7],
-            ],
-        );
-        let serial0 = compute_single_layer_seq2seq_stack(
-            1,
-            1,
-            &seq0_state,
-            &[0],
-            &seq0_cross_k,
-            &seq0_cross_v,
-        );
-        let serial1 = compute_single_layer_seq2seq_stack(
-            1,
-            1,
-            &seq1_state,
-            &[2],
-            &seq1_cross_k,
-            &seq1_cross_v,
-        );
-
-        assert_f32_slices_close(&batched[0..4], &serial0, 1.0e-4);
-        assert_f32_slices_close(&batched[4..8], &serial1, 1.0e-4);
-    }
-
-    fn synthetic_seq2seq_state(sequence_index: usize) -> [f32; 4] {
-        [
-            0.25 + sequence_index as f32 * 0.125,
-            -0.75 + sequence_index as f32 * 0.0625,
-            0.5 - sequence_index as f32 * 0.03125,
-            1.0 + sequence_index as f32 * 0.09375,
-        ]
-    }
-
-    fn synthetic_seq2seq_cross_plane(sequence_index: usize, phase: f32) -> [f32; 8] {
-        let mut values = [0.0; 8];
-        for (index, value) in values.iter_mut().enumerate() {
-            let mixed = sequence_index * 17 + index * 11;
-            *value = ((mixed as f32 * 0.03125) + phase).sin();
-        }
-        values
-    }
-
-    #[test]
-    fn seq2seq_layer_batched_ragged_n4_n8_outputs_match_serial_runs() {
-        for n_seq in [4, 8] {
-            let mut state_values = Vec::new();
-            let mut row_indices = Vec::new();
-            let mut cross_k_values = Vec::new();
-            let mut cross_v_values = Vec::new();
-            let mut states = Vec::new();
-            let mut cross_ks = Vec::new();
-            let mut cross_vs = Vec::new();
-            for sequence_index in 0..n_seq {
-                let state = synthetic_seq2seq_state(sequence_index);
-                let cross_k = synthetic_seq2seq_cross_plane(sequence_index, 0.15);
-                let cross_v = synthetic_seq2seq_cross_plane(sequence_index, -0.35);
-                state_values.extend_from_slice(&state);
-                row_indices.push(((sequence_index * 2) % 3) as i32);
-                cross_k_values.extend_from_slice(&cross_k);
-                cross_v_values.extend_from_slice(&cross_v);
-                states.push(state);
-                cross_ks.push(cross_k);
-                cross_vs.push(cross_v);
-            }
-
-            let batched = compute_single_layer_seq2seq_stack(
-                n_seq,
-                1,
-                &state_values,
-                &row_indices,
-                &cross_k_values,
-                &cross_v_values,
-            );
-            for sequence_index in 0..n_seq {
-                let serial = compute_single_layer_seq2seq_stack(
-                    1,
-                    1,
-                    &states[sequence_index],
-                    &[row_indices[sequence_index]],
-                    &cross_ks[sequence_index],
-                    &cross_vs[sequence_index],
-                );
-                let start = sequence_index * 4;
-                assert_f32_slices_close(&batched[start..start + 4], &serial, 1.0e-4);
-            }
-        }
-    }
-
     #[test]
     fn llm_decoder_stack_fails_closed_on_resident_kv_layer_count_mismatch() {
         let mut runner = GgmlCpuGraphRunner::new(GgmlCpuGraphConfig::default())
@@ -3273,7 +2390,6 @@ mod tests {
                 k_width: 1,
                 v_width: 1,
                 token_count: 1,
-                n_seq: 1,
                 rms_norm_epsilon: 1.0e-6,
                 rope: GgmlRopeExtParams::qwen_neox(1, 1, 10_000.0).expect("rope params"),
                 use_native_gqa: true,
@@ -3307,87 +2423,6 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn llm_decoder_stack_builds_fused_qkv_batched_sequence_graph() {
-        let mut runner = GgmlCpuGraphRunner::new(GgmlCpuGraphConfig::default())
-            .expect("cpu graph runner should initialize");
-        let mut graph = runner.start_graph();
-
-        let state = graph
-            .new_tensor_2d_f32(2, 2, "state")
-            .expect("state tensor");
-        let row_indices = graph
-            .new_tensor_4d_i32(1, 1, 2, 1, "row_indices")
-            .expect("row indices");
-        let positions = graph.new_tensor_1d_i32(2, "positions").expect("positions");
-        let attention_mask = graph
-            .new_tensor_4d_f16(3, 1, 1, 2, "attention_mask")
-            .expect("attention mask");
-
-        let norm = graph.new_tensor_1d_f32(2, "norm").expect("norm");
-        let qkv = graph.new_tensor_2d_f32(2, 8, "qkv").expect("qkv");
-        let output = graph.new_tensor_2d_f32(4, 2, "output").expect("output");
-        let ffn = graph.new_tensor_2d_f32(2, 2, "ffn").expect("ffn");
-
-        let stack = compose_llm_decoder_layer_stack(
-            &mut graph,
-            1,
-            LlmDecoderStackConfig {
-                d_model: 2,
-                head_dim: 2,
-                q_heads: 2,
-                kv_heads: 1,
-                q_width: 4,
-                k_width: 2,
-                v_width: 2,
-                token_count: 1,
-                n_seq: 2,
-                rms_norm_epsilon: 1.0e-6,
-                rope: GgmlRopeExtParams::qwen_neox(2, 3, 10_000.0).expect("rope params"),
-                use_native_gqa: false,
-                use_flash_attention: true,
-                flash_attention_precision: GgmlFlashAttentionPrecision::Default,
-                kv_cache_spec: LlmKvCacheSpec::DEFAULT,
-                materialize_kv_outputs: true,
-            },
-            LlmDecoderStackInputs {
-                state,
-                row_indices,
-                positions,
-                attention_mask: Some(attention_mask),
-                kv_span: 3,
-                key_history_name: "key_history",
-                value_history_name: "value_history",
-            },
-            None,
-            |_layer_index| LlmLayerWeights {
-                attn_norm_weight: norm,
-                qkv: LlmQkvWeights::Fused(qkv),
-                q_bias: None,
-                k_bias: None,
-                v_bias: None,
-                q_norm_weight: Some(norm),
-                k_norm_weight: Some(norm),
-                output_weight: output,
-                ffn_norm_weight: norm,
-                ffn_gate_weight: ffn,
-                ffn_up_weight: ffn,
-                ffn_down_weight: ffn,
-                q_lora: None,
-                k_lora: None,
-                v_lora: None,
-                output_lora: None,
-                ffn_gate_lora: None,
-                ffn_up_lora: None,
-                ffn_down_lora: None,
-            },
-            |_step, source| source,
-        )
-        .expect("n_seq=2 fused-QKV LLM stack should build");
-
-        graph.set_output(stack.state).expect("state output");
-    }
-
     fn assert_f32_slices_close(actual: &[f32], expected: &[f32], tolerance: f32) {
         assert_eq!(actual.len(), expected.len());
         for (index, (&actual, &expected)) in actual.iter().zip(expected).enumerate() {
@@ -3401,21 +2436,17 @@ mod tests {
 
     fn compute_single_layer_llm_stack(
         token_count: usize,
-        n_seq: usize,
         state_values: &[f32],
         row_indices: &[i32],
         positions: &[i32],
-        total_tokens_by_sequence: &[usize],
         initial_key_history: Option<&[f32]>,
         initial_value_history: Option<&[f32]>,
     ) -> Vec<f32> {
         compute_single_layer_llm_stack_outputs::<false>(
             token_count,
-            n_seq,
             state_values,
             row_indices,
             positions,
-            total_tokens_by_sequence,
             initial_key_history,
             initial_value_history,
         )
@@ -3430,11 +2461,9 @@ mod tests {
 
     fn compute_single_layer_llm_stack_outputs<const PLAN_UPLOADS: bool>(
         token_count: usize,
-        n_seq: usize,
         state_values: &[f32],
         row_indices: &[i32],
         positions: &[i32],
-        total_tokens_by_sequence: &[usize],
         initial_key_history: Option<&[f32]>,
         initial_value_history: Option<&[f32]>,
     ) -> LlmTestStackOutput {
@@ -3445,11 +2474,10 @@ mod tests {
         const IDENTITY_2D: [f32; 4] = [1.0, 0.0, 0.0, 1.0];
         const NORM: [f32; 2] = [1.0, 1.0];
 
-        let output_tokens = token_count.checked_mul(n_seq).expect("token count");
+        let output_tokens = token_count;
         assert_eq!(state_values.len(), D_MODEL * output_tokens);
         assert_eq!(row_indices.len(), output_tokens);
         assert_eq!(positions.len(), output_tokens);
-        assert_eq!(total_tokens_by_sequence.len(), n_seq);
 
         let mut runner = GgmlCpuGraphRunner::new(GgmlCpuGraphConfig::conservative_default())
             .expect("cpu graph runner should initialize");
@@ -3458,13 +2486,13 @@ mod tests {
             .new_tensor_2d_f32(D_MODEL, output_tokens, "state")
             .expect("state tensor");
         let row_indices_tensor = graph
-            .new_tensor_4d_i32(token_count, 1, n_seq, 1, "row_indices")
+            .new_tensor_4d_i32(token_count, 1, 1, 1, "row_indices")
             .expect("row indices");
         let positions_tensor = graph
             .new_tensor_1d_i32(output_tokens, "positions")
             .expect("positions");
         let attention_mask = graph
-            .new_tensor_4d_f16(MAX_POSITIONS, token_count, 1, n_seq, "attention_mask")
+            .new_tensor_4d_f16(MAX_POSITIONS, token_count, 1, 1, "attention_mask")
             .expect("attention mask");
         let norm = graph.new_tensor_1d_f32(D_MODEL, "norm").expect("norm");
         let q = graph
@@ -3511,7 +2539,6 @@ mod tests {
                 k_width: D_MODEL,
                 v_width: D_MODEL,
                 token_count,
-                n_seq,
                 rms_norm_epsilon: 1.0e-6,
                 rope: GgmlRopeExtParams::qwen_neox(HEAD_DIM, MAX_POSITIONS, 10_000.0)
                     .expect("rope params"),
@@ -3544,13 +2571,6 @@ mod tests {
                 ffn_gate_weight: ffn,
                 ffn_up_weight: ffn,
                 ffn_down_weight: ffn,
-                q_lora: None,
-                k_lora: None,
-                v_lora: None,
-                output_lora: None,
-                ffn_gate_lora: None,
-                ffn_up_lora: None,
-                ffn_down_lora: None,
             },
             |_step, source| source,
         )
@@ -3579,7 +2599,6 @@ mod tests {
         let mask_bits = build_fixed_kv_attention_mask_bits_for_query_rows(
             MAX_POSITIONS,
             token_count,
-            n_seq,
             &row_indices_usize,
         )
         .expect("mask should build");
@@ -3601,7 +2620,7 @@ mod tests {
                 .expect("weight upload");
         }
         for (key_history, value_history) in stack.kv_inputs {
-            let zero_history = vec![0.0_f32; HEAD_DIM * MAX_POSITIONS * HEADS * n_seq];
+            let zero_history = vec![0.0_f32; HEAD_DIM * MAX_POSITIONS * HEADS];
             let key_history_values = initial_key_history.unwrap_or(zero_history.as_slice());
             let value_history_values = initial_value_history.unwrap_or(zero_history.as_slice());
             graph
@@ -3632,91 +2651,16 @@ mod tests {
     }
 
     #[test]
-    fn llm_decoder_stack_batched_sequence_output_matches_serial_runs() {
-        let seq0 = [0.25, -0.75];
-        let seq1 = [1.25, 0.5];
-        let batched = compute_single_layer_llm_stack(
-            1,
-            2,
-            &[seq0[0], seq0[1], seq1[0], seq1[1]],
-            &[0, 2],
-            &[0, 2],
-            &[1, 3],
-            None,
-            None,
-        );
-        let serial0 = compute_single_layer_llm_stack(1, 1, &seq0, &[0], &[0], &[1], None, None);
-        let serial1 = compute_single_layer_llm_stack(1, 1, &seq1, &[2], &[2], &[3], None, None);
-
-        assert_f32_slices_close(&batched[0..2], &serial0, 1.0e-4);
-        assert_f32_slices_close(&batched[2..4], &serial1, 1.0e-4);
-    }
-
-    fn synthetic_llm_state(sequence_index: usize) -> [f32; 2] {
-        [
-            0.25 + sequence_index as f32 * 0.1875,
-            -0.75 + sequence_index as f32 * 0.109375,
-        ]
-    }
-
-    #[test]
-    fn llm_decoder_stack_batched_ragged_n4_n8_outputs_match_serial_runs() {
-        for n_seq in [4, 8] {
-            let mut state_values = Vec::new();
-            let mut row_indices = Vec::new();
-            let mut positions = Vec::new();
-            let mut total_tokens = Vec::new();
-            let mut states = Vec::new();
-            for sequence_index in 0..n_seq {
-                let state = synthetic_llm_state(sequence_index);
-                let row = (sequence_index * 2) % 3;
-                state_values.extend_from_slice(&state);
-                row_indices.push(row as i32);
-                positions.push(row as i32);
-                total_tokens.push(row + 1);
-                states.push(state);
-            }
-
-            let batched = compute_single_layer_llm_stack(
-                1,
-                n_seq,
-                &state_values,
-                &row_indices,
-                &positions,
-                &total_tokens,
-                None,
-                None,
-            );
-            for sequence_index in 0..n_seq {
-                let serial = compute_single_layer_llm_stack(
-                    1,
-                    1,
-                    &states[sequence_index],
-                    &[row_indices[sequence_index]],
-                    &[positions[sequence_index]],
-                    &[total_tokens[sequence_index]],
-                    None,
-                    None,
-                );
-                let start = sequence_index * 2;
-                assert_f32_slices_close(&batched[start..start + 2], &serial, 1.0e-4);
-            }
-        }
-    }
-
-    #[test]
     fn llm_prefill_reusing_temporaries_preserves_hidden_and_projected_history() {
-        // Distinct nonempty histories for two independent sequences.
+        // Start with a nonempty KV prefix.
         fn run<const PLAN: bool>() -> LlmTestStackOutput {
             compute_single_layer_llm_stack_outputs::<PLAN>(
                 2,
-                2,
-                &[0.25, -0.5, 0.3, 0.8, -0.5, 0.8, 0.65, -0.8],
-                &[1, 2, 1, 2],
-                &[1, 2, 1, 2],
-                &[3, 3],
-                Some(&[0.2, 0.8, 0., 0., 0., 0., -0.7, 0.4, 0., 0., 0., 0.]),
-                Some(&[1.5, -0.1, 0., 0., 0., 0., 0.3, 0.5, 0., 0., 0., 0.]),
+                &[0.25, -0.5, 0.3, 0.8],
+                &[1, 2],
+                &[1, 2],
+                Some(&[0.2, 0.8, 0., 0., 0., 0.]),
+                Some(&[1.5, -0.1, 0., 0., 0., 0.]),
             )
         }
         let serial = run::<false>();
@@ -3732,101 +2676,29 @@ mod tests {
         let token1 = [1.25, 0.5];
         let batched = compute_single_layer_llm_stack(
             2,
-            1,
             &[token0[0], token0[1], token1[0], token1[1]],
             &[0, 1],
             &[0, 1],
-            &[2],
             None,
             None,
         );
-        let serial0 = compute_single_layer_llm_stack_outputs::<false>(
-            1,
-            1,
-            &token0,
-            &[0],
-            &[0],
-            &[1],
-            None,
-            None,
-        );
+        let serial0 =
+            compute_single_layer_llm_stack_outputs::<false>(1, &token0, &[0], &[0], None, None);
         let mut seeded_k = vec![0.0_f32; 2 * 3];
         let mut seeded_v = vec![0.0_f32; 2 * 3];
         seeded_k[0..2].copy_from_slice(&serial0.projected_k);
         seeded_v[0..2].copy_from_slice(&serial0.projected_v);
         let serial1 = compute_single_layer_llm_stack(
             1,
-            1,
             &token1,
             &[1],
             &[1],
-            &[2],
             Some(&seeded_k),
             Some(&seeded_v),
         );
 
         assert_f32_slices_close(&batched[0..2], &serial0.state, 1.0e-4);
         assert_f32_slices_close(&batched[2..4], &serial1, 1.0e-4);
-    }
-
-    #[test]
-    fn llm_decoder_stack_batched_prefill_query_output_matches_serial_runs() {
-        let seq0_token0 = [0.25, -0.75];
-        let seq0_token1 = [1.25, 0.5];
-        let seq1_token0 = [-0.5, 0.75];
-        let seq1_token1 = [0.5, 1.5];
-        let batched = compute_single_layer_llm_stack(
-            2,
-            2,
-            &[
-                seq0_token0[0],
-                seq0_token0[1],
-                seq0_token1[0],
-                seq0_token1[1],
-                seq1_token0[0],
-                seq1_token0[1],
-                seq1_token1[0],
-                seq1_token1[1],
-            ],
-            &[0, 1, 0, 1],
-            &[0, 1, 0, 1],
-            &[2, 2],
-            None,
-            None,
-        );
-        let serial0 = compute_single_layer_llm_stack(
-            2,
-            1,
-            &[
-                seq0_token0[0],
-                seq0_token0[1],
-                seq0_token1[0],
-                seq0_token1[1],
-            ],
-            &[0, 1],
-            &[0, 1],
-            &[2],
-            None,
-            None,
-        );
-        let serial1 = compute_single_layer_llm_stack(
-            2,
-            1,
-            &[
-                seq1_token0[0],
-                seq1_token0[1],
-                seq1_token1[0],
-                seq1_token1[1],
-            ],
-            &[0, 1],
-            &[0, 1],
-            &[2],
-            None,
-            None,
-        );
-
-        assert_f32_slices_close(&batched[0..4], &serial0, 1.0e-4);
-        assert_f32_slices_close(&batched[4..8], &serial1, 1.0e-4);
     }
 
     #[derive(Clone, Copy)]
@@ -3846,7 +2718,6 @@ mod tests {
     /// inputs, which is what keeps the contiguity sweep honest.
     fn compute_gqa_llm_state(
         token_count: usize,
-        n_seq: usize,
         state_values: &[f32],
         row_indices: &[i32],
         positions: &[i32],
@@ -3866,7 +2737,7 @@ mod tests {
                 .collect()
         }
 
-        let output_tokens = token_count.checked_mul(n_seq).expect("token count");
+        let output_tokens = token_count;
         assert_eq!(state_values.len(), D_MODEL * output_tokens);
         assert_eq!(row_indices.len(), output_tokens);
         assert_eq!(positions.len(), output_tokens);
@@ -3878,13 +2749,13 @@ mod tests {
             .new_tensor_2d_f32(D_MODEL, output_tokens, "state")
             .expect("state tensor");
         let row_indices_tensor = graph
-            .new_tensor_4d_i32(token_count, 1, n_seq, 1, "row_indices")
+            .new_tensor_4d_i32(token_count, 1, 1, 1, "row_indices")
             .expect("row indices");
         let positions_tensor = graph
             .new_tensor_1d_i32(output_tokens, "positions")
             .expect("positions");
         let attention_mask = graph
-            .new_tensor_4d_f16(MAX_POSITIONS, token_count, 1, n_seq, "attention_mask")
+            .new_tensor_4d_f16(MAX_POSITIONS, token_count, 1, 1, "attention_mask")
             .expect("attention mask");
         let hidden_norm = graph
             .new_tensor_1d_f32(D_MODEL, "hidden_norm")
@@ -3972,7 +2843,6 @@ mod tests {
                 k_width: KV_WIDTH,
                 v_width: KV_WIDTH,
                 token_count,
-                n_seq,
                 rms_norm_epsilon: 1.0e-6,
                 rope: GgmlRopeExtParams::qwen_neox(HEAD_DIM, MAX_POSITIONS, 10_000.0)
                     .expect("rope params"),
@@ -4008,13 +2878,6 @@ mod tests {
                 ffn_gate_weight: ffn,
                 ffn_up_weight: ffn,
                 ffn_down_weight: ffn,
-                q_lora: None,
-                k_lora: None,
-                v_lora: None,
-                output_lora: None,
-                ffn_gate_lora: None,
-                ffn_up_lora: None,
-                ffn_down_lora: None,
             },
             |_step, source| source,
         )
@@ -4038,7 +2901,6 @@ mod tests {
         let mask_bits = build_fixed_kv_attention_mask_bits_for_query_rows(
             MAX_POSITIONS,
             token_count,
-            n_seq,
             &row_indices_usize,
         )
         .expect("mask should build");
@@ -4094,7 +2956,7 @@ mod tests {
             .set_f32_slice(ffn, &weight(D_MODEL * D_MODEL, 0.5), "ffn")
             .expect("ffn weight upload");
         for (key_history, value_history) in stack.kv_inputs {
-            let zero_history = vec![0.0_f32; HEAD_DIM * MAX_POSITIONS * KV_HEADS * n_seq];
+            let zero_history = vec![0.0_f32; HEAD_DIM * MAX_POSITIONS * KV_HEADS];
             graph
                 .set_f32_slice(key_history, &zero_history, "key_history")
                 .expect("key history upload");
@@ -4117,7 +2979,6 @@ mod tests {
         let state = [0.25, -0.75, 0.5, 1.25];
         let native = compute_gqa_llm_state(
             1,
-            1,
             &state,
             &[0],
             &[0],
@@ -4129,7 +2990,6 @@ mod tests {
             },
         );
         let expanded = compute_gqa_llm_state(
-            1,
             1,
             &state,
             &[0],
@@ -4148,7 +3008,6 @@ mod tests {
         let state = [0.25, -0.75, 0.5, 1.25, 1.0, 0.125, -0.5, 0.75];
         let native = compute_gqa_llm_state(
             2,
-            1,
             &state,
             &[0, 1],
             &[0, 1],
@@ -4161,7 +3020,6 @@ mod tests {
         );
         let expanded = compute_gqa_llm_state(
             2,
-            1,
             &state,
             &[0, 1],
             &[0, 1],
@@ -4182,7 +3040,6 @@ mod tests {
         let state = [0.25, -0.75, 0.5, 1.25];
         let flash = compute_gqa_llm_state(
             1,
-            1,
             &state,
             &[0],
             &[0],
@@ -4194,7 +3051,6 @@ mod tests {
             },
         );
         let naive = compute_gqa_llm_state(
-            1,
             1,
             &state,
             &[0],
@@ -4211,7 +3067,6 @@ mod tests {
         let state = [0.25, -0.75, 0.5, 1.25, 1.0, 0.125, -0.5, 0.75];
         let flash = compute_gqa_llm_state(
             2,
-            1,
             &state,
             &[0, 1],
             &[0, 1],
@@ -4224,7 +3079,6 @@ mod tests {
         );
         let naive = compute_gqa_llm_state(
             2,
-            1,
             &state,
             &[0, 1],
             &[0, 1],
@@ -4245,7 +3099,6 @@ mod tests {
         let state = [0.25, -0.75, 0.5, 1.25];
         let split = compute_gqa_llm_state(
             1,
-            1,
             &state,
             &[0],
             &[0],
@@ -4257,7 +3110,6 @@ mod tests {
             },
         );
         let fused = compute_gqa_llm_state(
-            1,
             1,
             &state,
             &[0],
@@ -4275,7 +3127,6 @@ mod tests {
         let state = [0.25, -0.75, 0.5, 1.25, 1.0, 0.125, -0.5, 0.75];
         let split = compute_gqa_llm_state(
             2,
-            1,
             &state,
             &[0, 1],
             &[0, 1],
@@ -4288,7 +3139,6 @@ mod tests {
         );
         let fused = compute_gqa_llm_state(
             2,
-            1,
             &state,
             &[0, 1],
             &[0, 1],
@@ -4314,7 +3164,6 @@ mod tests {
         let state = [0.25, -0.75, 0.5, 1.25];
         let split = compute_gqa_llm_state(
             1,
-            1,
             &state,
             &[0],
             &[0],
@@ -4326,7 +3175,6 @@ mod tests {
             },
         );
         let fused = compute_gqa_llm_state(
-            1,
             1,
             &state,
             &[0],
@@ -4345,7 +3193,6 @@ mod tests {
         let state = [0.25, -0.75, 0.5, 1.25, 1.0, 0.125, -0.5, 0.75];
         let split = compute_gqa_llm_state(
             2,
-            1,
             &state,
             &[0, 1],
             &[0, 1],
@@ -4358,7 +3205,6 @@ mod tests {
         );
         let fused = compute_gqa_llm_state(
             2,
-            1,
             &state,
             &[0, 1],
             &[0, 1],
@@ -4423,18 +3269,6 @@ mod tests {
     }
 
     #[test]
-    fn fixed_kv_attention_mask_stacks_sequence_planes() {
-        let mask = build_fixed_kv_attention_mask_bits_for_sequences(4, &[1, 3])
-            .expect("batched mask should build");
-        assert_eq!(
-            mask,
-            vec![
-                0x0000, 0xFC00, 0xFC00, 0xFC00, 0x0000, 0x0000, 0x0000, 0xFC00,
-            ]
-        );
-    }
-
-    #[test]
     fn fixed_kv_attention_mask_fails_closed_when_tokens_exceed_span() {
         let error = build_fixed_kv_attention_mask_bits(2, 3).expect_err("oversized mask must fail");
         assert!(matches!(
@@ -4489,82 +3323,35 @@ mod tests {
     fn resolve_production_llm_kv_cache_policy_matrix() {
         // CPU/Metal + native-GQA + flash + valid head_dim => Q8.
         assert_eq!(
-            resolve_production_llm_kv_cache_policy(GgmlCpuGraphBackend::Cpu, 128, true, true, None,),
+            resolve_production_llm_kv_cache_policy(GgmlCpuGraphBackend::Cpu, 128, true, true,),
             LlmKvCachePolicy::Q8_0
         );
         assert_eq!(
-            resolve_production_llm_kv_cache_policy(
-                GgmlCpuGraphBackend::Metal,
-                64,
-                true,
-                true,
-                None,
-            ),
+            resolve_production_llm_kv_cache_policy(GgmlCpuGraphBackend::Metal, 64, true, true,),
             LlmKvCachePolicy::Q8_0
         );
 
         // Discrete GPU stays Default even with native-GQA + flash.
         assert_eq!(
-            resolve_production_llm_kv_cache_policy(GgmlCpuGraphBackend::Gpu, 128, true, true, None,),
+            resolve_production_llm_kv_cache_policy(GgmlCpuGraphBackend::Gpu, 128, true, true,),
             LlmKvCachePolicy::Default
         );
 
         // Missing native-GQA or flash => Default.
         assert_eq!(
-            resolve_production_llm_kv_cache_policy(
-                GgmlCpuGraphBackend::Cpu,
-                128,
-                false,
-                true,
-                None,
-            ),
+            resolve_production_llm_kv_cache_policy(GgmlCpuGraphBackend::Cpu, 128, false, true,),
             LlmKvCachePolicy::Default
         );
         assert_eq!(
-            resolve_production_llm_kv_cache_policy(
-                GgmlCpuGraphBackend::Metal,
-                128,
-                true,
-                false,
-                None,
-            ),
+            resolve_production_llm_kv_cache_policy(GgmlCpuGraphBackend::Metal, 128, true, false,),
             LlmKvCachePolicy::Default
         );
 
         // head_dim not divisible by q8_0 block size => Default.
         assert_eq!(
-            resolve_production_llm_kv_cache_policy(GgmlCpuGraphBackend::Cpu, 40, true, true, None,),
+            resolve_production_llm_kv_cache_policy(GgmlCpuGraphBackend::Cpu, 40, true, true,),
             LlmKvCachePolicy::Default
         );
-
-        // F32 opt-out env (truthy forms) wins over an otherwise-eligible path.
-        for raw in ["1", "true", "TRUE", "yes", "on", " On "] {
-            assert_eq!(
-                resolve_production_llm_kv_cache_policy(
-                    GgmlCpuGraphBackend::Cpu,
-                    128,
-                    true,
-                    true,
-                    Some(raw),
-                ),
-                LlmKvCachePolicy::Default,
-                "force_f32 raw={raw:?}"
-            );
-        }
-        // Non-truthy / empty raw does not force F32.
-        for raw in [None, Some("0"), Some("false"), Some("off"), Some("maybe")] {
-            assert_eq!(
-                resolve_production_llm_kv_cache_policy(
-                    GgmlCpuGraphBackend::Cpu,
-                    128,
-                    true,
-                    true,
-                    raw,
-                ),
-                LlmKvCachePolicy::Q8_0,
-                "force_f32 raw={raw:?}"
-            );
-        }
     }
 
     #[test]
@@ -4623,7 +3410,7 @@ mod tests {
             .collect();
         assert_eq!(outputs[0], expected);
         assert_eq!(outputs[1], expected.iter().map(|v| -v).collect::<Vec<_>>());
-        kv.clear_slot(0).unwrap();
+        kv.clear_sequence().unwrap();
         assert_eq!(read(&mut runner, &kv), vec![vec![0.; 256]; 2]);
     }
 

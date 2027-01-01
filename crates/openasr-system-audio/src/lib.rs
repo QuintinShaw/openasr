@@ -3,16 +3,8 @@ use std::sync::{Arc, atomic::AtomicBool};
 use serde::Serialize;
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows, test))]
-#[cfg_attr(
-    not(any(target_os = "linux", target_os = "macos", windows)),
-    allow(dead_code)
-)]
 mod capture_queue;
 #[cfg(any(target_os = "linux", target_os = "macos", windows, test))]
-#[cfg_attr(
-    not(any(target_os = "linux", target_os = "macos", windows)),
-    allow(dead_code)
-)]
 mod pcm;
 
 #[cfg(target_os = "linux")]

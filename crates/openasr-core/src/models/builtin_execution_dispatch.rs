@@ -62,11 +62,11 @@ fn validated_builtin_executors(
     // Force-link pack-import convert entries and run the in-memory wiring gate.
     // Never walks the source tree: release binaries have no docs/tooling checkout.
     let _pack_imports = crate::models::pack_import_surface::linked_core_pack_import_symbols();
-    crate::models::family_integration_audit::validate_builtin_runtime_family_wiring().map_err(
-        |error| BuiltinGgmlExecutionDispatchError::FamilyWiringInvalid {
+    crate::arch::family_integration::validate_builtin_runtime_family_wiring().map_err(|error| {
+        BuiltinGgmlExecutionDispatchError::FamilyWiringInvalid {
             reason: error.to_string(),
-        },
-    )?;
+        }
+    })?;
 
     let executors = materialize_builtin_executors_by_model_architecture(stateful_executors)
         .map_err(|source| BuiltinGgmlExecutionDispatchError::ExecutorMaterialization { source })?;
@@ -652,18 +652,6 @@ mod tests {
                     crate::arch::MOONSHINE_GGML_ARCHITECTURE_ID,
                 ),
                 "moonshine-ggml-snapshot-streaming-executor-v1",
-            ),
-            (
-                crate::arch::builtin_adapter_descriptor(
-                    crate::arch::PARAKEET_CTC_GGML_ARCHITECTURE_ID,
-                ),
-                "parakeet-ctc-ggml-snapshot-streaming-executor-v1",
-            ),
-            (
-                crate::arch::builtin_adapter_descriptor(
-                    crate::arch::WAV2VEC2_CTC_GGML_ARCHITECTURE_ID,
-                ),
-                "wav2vec2-ctc-ggml-snapshot-streaming-executor-v1",
             ),
             (
                 crate::arch::builtin_adapter_descriptor(

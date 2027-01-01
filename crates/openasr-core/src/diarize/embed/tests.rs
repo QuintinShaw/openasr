@@ -616,21 +616,6 @@ fn redimnet_terminal_failure_invalidates_successes_from_peer_workers() {
     ));
 }
 
-fn redimnet_spike_root() -> Option<std::path::PathBuf> {
-    match crate::testing::external_test_fixture_path(
-        "OPENASR_REDIMNET_SPIKE_ROOT",
-        "ReDimNet parity fixture directory",
-    ) {
-        Ok(path) => Some(path),
-        Err(skip) => {
-            eprintln!("skipping: {skip}");
-            None
-        }
-    }
-}
-
-/// Plain C-order f32 `.npy` loader (no fortran-order handling needed for the
-/// golden embedding dumps), matching the loader in `redimnet::backbone::tests`.
 fn read_redimnet_golden_embedding(path: &std::path::Path) -> Vec<f32> {
     let bytes = std::fs::read(path).unwrap_or_else(|e| panic!("read {path:?}: {e}"));
     assert_eq!(&bytes[..6], b"\x93NUMPY", "npy magic");
@@ -667,50 +652,6 @@ fn low_level_redimnet_embed_with_threads(
         .forward(&features, frames, n_threads)
         .map_err(|error| EmbedError::Unavailable(error.to_string()))?;
     Ok(SpeakerEmbedding::l2_normalized(raw))
-}
-
-#[test]
-#[ignore = "requires local redimnet2-spike assets under tmp/ (not committed)"]
-fn redimnet_embedder_matches_python_reference_e2e_jfk() {
-    let Some(root) = redimnet_spike_root() else {
-        return;
-    };
-    let pack = root.join("redimnet2-b6-f32.oasr");
-    if !pack.exists() {
-        eprintln!("skip: {pack:?} not present");
-        return;
-    }
-    let embedder = RedimNet2Embedder::from_oasr(&pack).expect("load redimnet2-b6 f32 pack");
-    assert_eq!(super::redimnet::config::EMBED_DIM, 192);
-    assert_eq!(embedder.embedding_space_version(), "redimnet2-b6-cn-v1");
-
-    let wav = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/jfk.wav");
-    let samples = crate::api::audio_io::load_wav_16khz_mono_f32_v0(
-        wav,
-        "redimnet e2e test",
-        "redimnet e2e test",
-    )
-    .expect("fixture wav loads");
-
-    let mut runtime = RedimNetResidentRuntime::new(
-        embedder.shared_weights(),
-        Some(1),
-        crate::ggml_runtime::GgmlCpuGraphBackend::Cpu,
-        crate::device::execution_policy::ExecutionPlacement::CpuOnly,
-    )
-    .expect("construct resident runtime");
-    let mine = low_level_redimnet_embed(&embedder, &mut runtime, &samples).expect("redimnet embed");
-    assert_eq!(mine.dim(), 192);
-
-    let golden = read_redimnet_golden_embedding(&root.join("embeddings_b6").join("jfk.npy"));
-    assert_eq!(mine.0.len(), golden.len());
-    // Golden is the raw (pre-L2-normalize) reference embedding; cosine is
-    // scale-invariant so comparing it against `mine`'s normalized vector is
-    // still the right check (same convention as `backbone::tests`'
-    // `full_pipeline_cosine_gate`).
-    let cos = cosine(&mine.0, &golden);
-    println!("redimnet e2e jfk cosine={cos:.8}");
-    assert!(cos >= 0.9999, "redimnet e2e jfk cosine {cos}");
 }
 
 #[test]
@@ -948,16 +889,13 @@ fn redimnet_policy_matches_official_reference_on_aux_audio() {
 }
 
 #[test]
-#[ignore = "requires local redimnet2-spike assets under tmp/ (not committed)"]
+#[ignore = "requires OPENASR_REDIMNET_F32_PACK"]
 fn redimnet_batch_matches_single_order() {
-    let Some(root) = redimnet_spike_root() else {
-        return;
-    };
-    let pack = root.join("redimnet2-b6-f32.oasr");
-    if !pack.exists() {
-        eprintln!("skip: {pack:?} not present");
-        return;
-    }
+    let pack = crate::testing::external_test_fixture_path(
+        "OPENASR_REDIMNET_F32_PACK",
+        "ReDimNet F32 pack",
+    )
+    .expect("set OPENASR_REDIMNET_F32_PACK");
     let embedder = RedimNet2Embedder::from_oasr(&pack).expect("load pack");
     let wav = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/jfk.wav");
     let samples = crate::api::audio_io::load_wav_16khz_mono_f32_v0(
@@ -1004,18 +942,16 @@ fn redimnet_batch_matches_single_order() {
 }
 
 #[test]
-#[ignore = "requires local redimnet2-spike assets under tmp/ (not committed)"]
+#[ignore = "requires OPENASR_REDIMNET_F32_PACK"]
 fn redimnet_prepare_inherits_job_cancellation() {
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
 
-    let Some(root) = redimnet_spike_root() else {
-        return;
-    };
-    let pack = root.join("redimnet2-b6-f32.oasr");
-    if !pack.exists() {
-        return;
-    }
+    let pack = crate::testing::external_test_fixture_path(
+        "OPENASR_REDIMNET_F32_PACK",
+        "ReDimNet F32 pack",
+    )
+    .expect("set OPENASR_REDIMNET_F32_PACK");
     let embedder = RedimNet2Embedder::from_oasr(&pack).expect("load pack");
     let samples = vec![0.01_f32; 16_000];
     let flag = Arc::new(AtomicBool::new(true));

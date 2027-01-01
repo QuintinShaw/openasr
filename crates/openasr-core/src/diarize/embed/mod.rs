@@ -1,10 +1,6 @@
 //! Speaker embedding.
 //!
-//! Default speaker embedder is ReDimNet2-B6 (192-d, ggml graph). WeSpeaker
-//! ResNet (256-d, ggml graph) is a parallel family loaded only on explicit
-//! preference or `OPENASR_WESPEAKER_PACK`. Weights load from a pulled/local
-//! `.oasr` pack and are not vendored. When the selected pack is missing,
-//! diarization and Voice ID fail closed.
+//! ReDimNet2-B6 loads from a verified local pack and fails closed when required.
 
 mod common;
 mod ggml_affine;
@@ -15,26 +11,22 @@ mod policy_runtime;
 pub(crate) mod ops;
 mod redimnet;
 pub(crate) mod weights;
-mod wespeaker;
 
-#[cfg(test)]
-mod rt_380_redteam;
 #[cfg(test)]
 mod tests;
 
+#[cfg(test)]
+pub(crate) use pack::REDIMNET_PACK_PREFERENCE;
 pub(crate) use pack::selected_embedder_pack;
 pub use pack::{
     DIARIZATION_EMBEDDER_LOAD_FAILED_REASON, REALTIME_DIARIZATION_EMBEDDER_MISSING_REASON,
     REDIMNET_FRONTEND_VERSION, SPEAKER_EMBEDDER_PACK_ID, SPEAKER_EMBEDDER_PACK_LABEL,
     SpeakerEmbedderFamily, SpeakerEmbedderIdentity, VOICE_ID_EMBEDDER_PACK_MISSING_REASON,
     VOICE_ID_NAMING_EMBEDDER_MISSING_REASON, VOICE_MATCH_EMBEDDER_PACK_MISSING_REASON,
-    WESPEAKER_EMBEDDER_PACK_ID, embedder_pack_installed,
+    embedder_pack_installed,
 };
-#[cfg(test)]
-pub(crate) use pack::{REDIMNET_PACK_PREFERENCE, WESPEAKER_PACK_PREFERENCE};
 pub use policy_runtime::PolicyResolvedSpeakerRuntime;
 pub(crate) use redimnet::backbone::RedimNetResidentRuntime;
-pub(crate) use wespeaker::{WeSpeakerEmbedder, WeSpeakerResidentRuntime};
 
 #[cfg(test)]
 use std::sync::OnceLock;
@@ -134,7 +126,7 @@ pub trait SpeakerEmbedder: Send + Sync {
             .collect()
     }
 
-    /// Embedding dimensionality (ReDimNet2-B6 = 192, WeSpeaker ResNet = 256).
+    /// Embedding dimensionality (ReDimNet2-B6 = 192).
     fn embedding_dim(&self) -> usize;
 
     /// Calibration profile for clustering and streaming gates in this embedder's

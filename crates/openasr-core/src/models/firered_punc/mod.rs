@@ -14,8 +14,6 @@
 //! Stage status: the runtime, punctuation post-processing stage, pull-time
 //! contract, and package import (`.pt` -> `.oasr` conversion for publishing
 //! via `tooling/publish-model`) are all wired.
-#![allow(dead_code)]
-
 pub(crate) mod config;
 pub(crate) mod graph;
 pub(crate) mod pack;

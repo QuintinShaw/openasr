@@ -30,7 +30,7 @@
 #   git push --follow-tags
 # That ships the commit + annotated tag as the release pin. It does not
 # publish. Dispatch `.github/workflows/release-core.yml` with
-# `version=X.Y.Z` from protected main (see RELEASING.md).
+# `version=X.Y.Z` from protected main (see docs/RELEASING.md).
 
 set -euo pipefail
 

@@ -13,8 +13,6 @@ It covers the seven native streaming families:
 - `whisper`
 - `cohere`
 - `moonshine`
-- `parakeet`
-- `wav2vec2`
 - `xasr`
 
 For each family, it:

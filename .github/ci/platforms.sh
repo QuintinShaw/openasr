@@ -20,12 +20,9 @@ delivery=(':(exclude,glob)*.md' ':(exclude,glob)docs/**/*.md'
 cli=(':(exclude,glob)crates/openasr-cli/src/**/*.rs' ':(exclude,glob)skills/openasr/**/*.md')
 release_py=':(exclude,glob)tooling/release-manifest/*.py'
 
-# Preserve the existing Linux workspace and parity gates.
+# Preserve the Linux workspace gate.
 if only "${delivery[@]}" "$release_py"; then
   echo delivery_only=true
-  echo no_core=true
-elif only "${delivery[@]}" "$release_py" "${cli[@]}"; then
-  echo no_core=true
 fi
 
 # Only exclude known independent inputs. In particular, the Windows ABI
