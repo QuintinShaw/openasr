@@ -16,10 +16,8 @@
 //! `unk_surface` (`" ⁇ "`), while control ids are skipped.
 
 use std::collections::BTreeMap;
-use std::path::Path;
 
 use crate::ggml_runtime::{GgufMetadata, GgufWriteValue};
-use crate::models::local_source_import::{LocalSourceImportError, validate_error};
 use crate::models::oasr_metadata::{
     OasrMetadataBuilder, TOKENIZER_GGML_MODEL_KEY, TOKENIZER_GGML_TOKENS_KEY,
     required_metadata_string, required_metadata_string_array, required_metadata_u32,
@@ -67,24 +65,6 @@ pub(crate) struct OmnilingualLlmSpecialTokenIds {
 pub(crate) struct OmnilingualLlmTokenizerModel {
     pub tokens: Vec<String>,
     pub special_token_ids: OmnilingualLlmSpecialTokenIds,
-}
-
-/// Parse a SentencePiece `ModelProto` file into the family tokenizer model.
-pub(crate) fn read_omnilingual_llm_tokenizer_model(
-    path: &Path,
-) -> Result<OmnilingualLlmTokenizerModel, LocalSourceImportError> {
-    let data = std::fs::read(path).map_err(|error| {
-        validate_error(format!(
-            "omnilingual-llm tokenizer cannot read '{}': {error}",
-            path.display()
-        ))
-    })?;
-    parse_omnilingual_llm_tokenizer_model_bytes(&data).map_err(|error| {
-        validate_error(format!(
-            "omnilingual-llm tokenizer '{}': {error}",
-            path.display()
-        ))
-    })
 }
 
 /// Family-owned GGUF metadata for the imported tokenizer.
@@ -510,6 +490,7 @@ impl OmnilingualLlmTokenizer {
 mod tests {
     use super::*;
     use crate::ggml_runtime::GgufMetadataValue;
+    use crate::models::omnilingual_llm::package_import::read_omnilingual_llm_tokenizer_model;
     use std::path::PathBuf;
 
     const SYNTHETIC_PIECES: [(&str, u64); 10] = [
