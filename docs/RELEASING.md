@@ -185,9 +185,11 @@ separately in GitHub Actions; publication still requires environment approval.
    reads `CERTUM_USERNAME` and `CERTUM_OTP_URI` from its `windows-signing`
    environment even when called by `release-core.yml`; no secrets are passed
    from the caller or exposed to build legs. One SimplySign session signs and
-   verifies the built Windows PEs with Certum (publisher: XIAO YUNTIAN). Vendor
-   DLLs are untouched. Missing signing credentials or invalid signatures block
-   the release. Packaging, checksums and attestation consume the signed bytes.
+   verifies the built Windows PEs with Certum (publisher: XIAO YUNTIAN).
+   `tooling/windows-signing/sign.ps1 -Path <file>` also supports individual
+   files in an existing SimplySign session. Vendor DLLs bypass signing.
+   Missing signatures block release; packaging, checksums and attestation
+   consume the signed bytes.
    The one-target diagnostic cannot assemble or mutate a release.
 2. After testing the draft, dispatch `stage=sync-cdn` and approve the
    `sync-backend-cdn` job in the Actions UI. It runs under the

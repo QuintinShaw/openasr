@@ -227,7 +227,7 @@ jobs:
         with:
           submodules: recursive
       - name: Check Windows release signing scripts (no credentials)
-        run: ./tooling/windows-signing/release-signing-test.ps1
+        run: ./.github/ci/test-windows-signing.ps1
       - uses: dtolnay/rust-toolchain@1.100.1
       - uses: Swatinem/rust-cache@v2
         with:
