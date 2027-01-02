@@ -1,4 +1,4 @@
-param([ValidateNotNullOrEmpty()][string[]]$Path)
+param([ValidateNotNullOrEmpty()][string[]]$Path, [switch]$VerifyOnly)
 
 $certumThumbprint = '63719E47107E1C9E3E132AA1F45C5C7180EBD7A0'
 $timestampUrl = 'http://time.certum.pl'
@@ -13,7 +13,7 @@ if (-not $signtool) { throw 'signtool.exe not found' }
 
 foreach ($file in (Get-Item -LiteralPath $Path)) {
   if ($file -isnot [IO.FileInfo]) { throw "Not a file: $file" }
-  foreach ($attempt in 1..3) {
+  foreach ($attempt in $(if (-not $VerifyOnly) { 1..3 })) {
     # No /as: sign the file's primary signature, not an additional signature.
     $p = Start-Process $signtool.FullName -PassThru -NoNewWindow -ArgumentList (
       "sign /sha1 $certumThumbprint /fd sha256 /tr $timestampUrl /td sha256 /v `"$($file.FullName)`""
