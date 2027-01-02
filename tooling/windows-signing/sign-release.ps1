@@ -31,15 +31,20 @@ if (-not $files) { throw 'No Windows PEs to sign' }
 foreach ($file in $files) {
   # Use the interactive client's existing session, but time out if a PIN
   # prompt or other blocking dialog appears on the unattended runner.
-  $p = Start-Process $SignTool -PassThru -NoNewWindow -ArgumentList (
-    "sign /sha1 $Thumbprint /fd sha256 /tr http://time.certum.pl /td sha256 /v `"$($file.Source)`""
-  )
-  $null = $p.Handle
-  if (-not $p.WaitForExit(120000)) {
-    $p.Kill()
-    throw "Signing timed out for $($file.Source)"
+  # The public timestamp server fails now and then, hence the retries.
+  foreach ($attempt in 1..3) {
+    $p = Start-Process $SignTool -PassThru -NoNewWindow -ArgumentList (
+      "sign /sha1 $Thumbprint /fd sha256 /tr http://time.certum.pl /td sha256 /v `"$($file.Source)`""
+    )
+    $null = $p.Handle
+    if (-not $p.WaitForExit(120000)) {
+      $p.Kill()
+      throw "Signing timed out for $($file.Source)"
+    }
+    if (-not $p.ExitCode) { break }
+    if ($attempt -eq 3) { throw "Signing failed for $($file.Source): $($p.ExitCode)" }
+    Start-Sleep 10
   }
-  if ($p.ExitCode) { throw "Signing failed for $($file.Source): $($p.ExitCode)" }
 
   & $SignTool verify /pa /all /tw /v $file.Source
   if ($LASTEXITCODE) { throw "Signature verification failed for $($file.Source): $LASTEXITCODE" }
