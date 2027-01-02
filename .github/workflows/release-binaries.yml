@@ -16,6 +16,10 @@ on:
         description: "Required exact matrix.target key for this non-release diagnostic"
         required: true
         type: string
+      sign_windows:
+        description: "Sign Windows diagnostic PEs (requires windows-signing approval)"
+        type: boolean
+        default: false
       cuda_gpu_targets:
         description: "Optional CUDA arch list for a diagnostic workflow_dispatch build (empty = release defaults)"
         required: false
@@ -63,6 +67,8 @@ jobs:
       contents: read
     outputs:
       include: ${{ steps.select.outputs.include }}
+      windows: ${{ steps.select.outputs.windows }}
+      sign_windows: ${{ steps.select.outputs.sign_windows }}
       reuse: ${{ steps.select.outputs.reuse }}
       mode: ${{ steps.select.outputs.mode }}
       selected_target: ${{ steps.select.outputs.selected_target }}
@@ -106,6 +112,7 @@ jobs:
         env:
           ONLY_TARGET: ${{ inputs.only_target || '' }}
           FORMAL_RELEASE: ${{ inputs.formal_release || false }}
+          SIGN_WINDOWS: ${{ inputs.formal_release == true || inputs.sign_windows == true }}
           RELEASE_REF: ${{ inputs.ref || '' }}
           CUDA_GPU_TARGETS: ${{ inputs.cuda_gpu_targets || '' }}
           CALLER_WORKFLOW: ${{ github.workflow }}
@@ -138,7 +145,11 @@ jobs:
               echo "reuse=true" >> "$GITHUB_OUTPUT"
             fi
           fi
+          windows="$(jq -c '[.[] | select(.os | startswith("windows-"))]' <<< "$include")"
           {
+            echo "windows=$windows"
+            if [ "$windows" = '[]' ]; then SIGN_WINDOWS=false; fi
+            echo "sign_windows=$SIGN_WINDOWS"
             echo "include<<INCLUDE_EOF"
             echo "${include}"
             echo "INCLUDE_EOF"
@@ -166,9 +177,8 @@ jobs:
     # they prove green. A successful experimental artifact is still checksummed
     # and attested, but it does not silently enter the activation catalog.
     continue-on-error: ${{ matrix.experimental || false }}
-    # Build legs only package and upload immutable workflow artifacts. Release
-    # provenance is generated once, after the complete matrix is collected, so
-    # a transparency-log outage can retry without rebuilding every GPU target.
+    # Non-Windows legs package here as before. Windows legs only hand off
+    # staged files and do not receive signing credentials.
     permissions:
       contents: read
       packages: read
@@ -762,10 +772,6 @@ jobs:
       - name: Stage archive contents
         if: runner.os == 'Windows'
         shell: pwsh
-        # Split out of the old single "Package archive" step so Authenticode
-        # signing (below) can run on the staged, unzipped files -- signing
-        # has to happen before Compress-Archive, not after, or the exe/dll
-        # bytes inside the shipped zip would stay unsigned.
         run: |
           $ErrorActionPreference = "Stop"
           $archive = "openasr-$env:OPENASR_VERSION-${{ matrix.asset }}"
@@ -1052,107 +1058,159 @@ jobs:
           }
           Write-Host "stage-vulkan-loader: staged VULKAN-LOADER-LICENSE.txt from the archive's own VulkanRT-License.txt."
 
-      - name: Resolve Windows binaries to sign
-        if: runner.os == 'Windows'
-        shell: pwsh
-        # Only files we actually build ourselves: openasr.exe, plus the CPU
-        # leg's own ggml*.dll (compiled from the vendored submodule by this
-        # same job, not a third-party redistributable). Deliberately excludes
-        # the vendor GPU runtime DLLs (NVIDIA cudart64_*/cublas64_*/
-        # cublasLt64_*, AMD amdhip64_*/libhipblas_*/rocblas_*/libhipblaslt_*,
-        # LunarG's vulkan-1.dll) -- those are third-party redistributables
-        # (some already carrying the vendor's own Authenticode signature) and
-        # are not ours to re-sign. Windows-kernel-dist v2 stages the cuda/hip
-        # vendor DLLs into $env:VENDOR_DIR, a directory this step never scans
-        # (only $env:DIST_DIR), so they are excluded structurally.
-        run: |
-          $ErrorActionPreference = "Stop"
-          if ("${{ matrix.distribution }}" -eq "plugin") {
-            $signTargets = @((Resolve-Path $env:PLUGIN_ASSET_PATH).Path)
-          } else {
-            $signTargets = @((Resolve-Path "$env:DIST_DIR\${{ matrix.binary_name }}").Path)
-            $ggmlDlls = Get-ChildItem "$env:DIST_DIR" -Filter "ggml*.dll" -ErrorAction SilentlyContinue
-            if ($ggmlDlls) { $signTargets += $ggmlDlls.FullName }
-          }
-          Write-Host "files to sign ($($signTargets.Count)):"
-          $signTargets | ForEach-Object { Write-Host " - $_" }
-          Add-Content $env:GITHUB_ENV "SIGN_FILES<<SIGN_FILES_EOF"
-          Add-Content $env:GITHUB_ENV ($signTargets -join "`n")
-          Add-Content $env:GITHUB_ENV "SIGN_FILES_EOF"
-
-      - name: Check Trusted Signing credentials
-        if: runner.os == 'Windows'
-        id: signing-check
-        shell: bash
-        env:
-          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
-          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
-          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
-        # This workflow has no `pull_request` trigger (see the trigger
-        # comment at the top of this file), so a fork PR never reaches this
-        # job with -- or without -- secrets. Every run that gets here is a
-        # release-core.yml's workflow_call or a maintainer's
-        # workflow_dispatch, all of which do have repo secrets. The only
-        # legitimate no-secrets case is a maintainer's one-target diagnostic,
-        # which never reaches aggregation, attestation, or release upload.
-        run: |
-          set -euo pipefail
-          if [ -n "${AZURE_TENANT_ID:-}" ] && [ -n "${AZURE_CLIENT_ID:-}" ] && [ -n "${AZURE_CLIENT_SECRET:-}" ]; then
-            echo "have_secrets=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "have_secrets=false" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Refuse to ship an unsigned Windows release binary
-        if: runner.os == 'Windows' && steps.signing-check.outputs.have_secrets != 'true' && inputs.formal_release == true
-        shell: bash
-        run: |
-          echo "::error::AZURE_TENANT_ID/AZURE_CLIENT_ID/AZURE_CLIENT_SECRET are not set -- refusing to package an unsigned formal Windows release binary. Manual one-target diagnostics remain non-release Actions artifacts." >&2
-          exit 1
-
-      # Azure Trusted Signing (Artifact Signing): same account/certificate
-      # profile as the OpenASR Desktop Windows installer (openasr-sign /
-      # openasr-codesign, publisher "Caelum Inc.") -- see the desktop product's
-      # Windows signing docs for the account itself. The service
-      # principal behind these secrets needs the "Artifact Signing
-      # Certificate Profile Signer" role on that account (see this repo's
-      # docs/RELEASING.md); it may be a different App Registration than the
-      # desktop product's, but must be granted the same role on the same
-      # account/profile.
-      # GitHub's windows runner image stopped shipping a pre-registered PSGallery
-      # PowerShell repository (surfaced alongside the Node 20 -> 24 default bump),
-      # so azure/trusted-signing-action's internal `Install-Module TrustedSigning
-      # -Repository PSGallery` fails with "Unable to find repository 'PSGallery'".
-      # Re-register and trust it (non-interactive) before the signing action runs.
-      - name: Ensure PSGallery is registered (runner image workaround)
-        if: runner.os == 'Windows' && steps.signing-check.outputs.have_secrets == 'true'
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-          if (-not (Get-PSRepository -Name PSGallery -ErrorAction SilentlyContinue)) {
-            Register-PSRepository -Default
-          }
-          Set-PSRepository -Name PSGallery -InstallationPolicy Trusted
-          Get-PSRepository | Format-Table -AutoSize
-
-      - name: Sign Windows binaries (Azure Trusted Signing)
-        if: runner.os == 'Windows' && steps.signing-check.outputs.have_secrets == 'true'
-        uses: ./.github/actions/trusted-signing
+      - name: Upload archive
+        if: runner.os != 'Windows'
+        uses: actions/upload-artifact@v7
         with:
-          azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
-          azure-client-id: ${{ secrets.AZURE_CLIENT_ID }}
-          azure-client-secret: ${{ secrets.AZURE_CLIENT_SECRET }}
-          endpoint: https://eus.codesigning.azure.net/
-          trusted-signing-account-name: openasr-sign
-          certificate-profile-name: openasr-codesign
-          files: ${{ env.SIGN_FILES }}
-          file-digest: SHA256
-          timestamp-rfc3161: http://timestamp.acs.microsoft.com
-          timestamp-digest: SHA256
+          name: openasr-${{ matrix.target }}
+          path: dist/openasr-${{ env.OPENASR_VERSION }}-${{ matrix.asset }}.${{ matrix.archive_ext }}
+          if-no-files-found: error
+
+      - name: Write Windows packaging environment
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          'OPENASR_VERSION', 'ARCHIVE_NAME', 'DIST_DIR', 'PLUGIN_ASSET_PATH', 'VENDOR_DIR',
+            'VENDOR_LAYER_KEY', 'VENDOR_OWNER', 'BACKEND_PACK_NAME', 'SHARED_PLUGIN' |
+            ForEach-Object { Get-Item -LiteralPath "Env:$_" -ErrorAction SilentlyContinue } |
+            ForEach-Object { "$($_.Name)=$($_.Value)" } | Set-Content windows-package.env
+
+      # Keep only the project's PEs in the signing artifact. Move rather than
+      # copy so signed packages cannot fall back to unsigned copies.
+      - name: Stage Windows files for signing
+        if: runner.os == 'Windows' && needs.select-matrix.outputs.sign_windows == 'true'
+        shell: pwsh
+        run: |
+          $dist = (Resolve-Path -LiteralPath dist).Path
+          $unsigned = 'windows-unsigned/${{ matrix.target }}'
+          $files = if ('${{ matrix.distribution }}' -eq 'plugin') {
+            Get-Item -LiteralPath $env:PLUGIN_ASSET_PATH
+          } else {
+            Get-Item -LiteralPath "$env:DIST_DIR/${{ matrix.binary_name }}"
+            Get-ChildItem -LiteralPath $env:DIST_DIR -Filter 'ggml*.dll' -File
+          }
+          foreach ($file in $files) {
+            $destination = Join-Path $unsigned $file.FullName.Substring($dist.Length + 1)
+            New-Item -ItemType Directory -Force -Path (Split-Path -Parent $destination) | Out-Null
+            Move-Item -LiteralPath $file.FullName -Destination $destination
+          }
+
+      - name: Upload unsigned Windows files
+        if: runner.os == 'Windows' && needs.select-matrix.outputs.sign_windows == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: windows-unsigned-${{ matrix.target }}
+          path: windows-unsigned/
+          if-no-files-found: error
+          overwrite: true
+
+      - name: Upload Windows packaging inputs
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@v7
+        with:
+          name: windows-package-${{ matrix.target }}
+          path: |
+            dist/
+            windows-package.env
+          if-no-files-found: error
+          overwrite: true
+
+  sign-windows:
+    name: Sign Windows binaries with Certum
+    needs: [select-matrix, build]
+    if: needs.select-matrix.outputs.sign_windows == 'true'
+    runs-on: windows-2025
+    timeout-minutes: 30
+    environment: windows-signing
+    concurrency:
+      group: windows-signing
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.select-matrix.outputs.source_digest }}
+          persist-credentials: false
+      - name: Download unsigned Windows files
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: windows-unsigned-*
+          path: windows-pe
+          merge-multiple: true
+      - name: Connect to SimplySign
+        shell: pwsh
+        env:
+          CERTUM_USERNAME: ${{ secrets.CERTUM_USERNAME }}
+          CERTUM_OTP_URI: ${{ secrets.CERTUM_OTP_URI }}
+        run: ./tooling/windows-signing/connect-simplysign.ps1
+      - name: Sign Windows files
+        shell: pwsh
+        run: |
+          $files = Get-ChildItem -LiteralPath windows-pe -Recurse -File
+          ./tooling/windows-signing/sign.ps1 -Path $files.FullName
+      - name: Disconnect from SimplySign
+        if: always()
+        shell: pwsh
+        run: Get-Process *SimplySign* -ErrorAction SilentlyContinue | Stop-Process -Force
+      - name: Upload signed Windows files
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-signed-pe
+          path: windows-pe/
+          if-no-files-found: error
+          overwrite: true
+
+  package:
+    name: Package ${{ matrix.target }}
+    needs: [select-matrix, build, sign-windows]
+    if: >-
+      !cancelled() && needs.select-matrix.result == 'success' && needs.build.result == 'success' &&
+      needs.select-matrix.outputs.windows != '[]' &&
+      (needs.sign-windows.result == 'success' ||
+       (inputs.formal_release != true && needs.select-matrix.outputs.sign_windows == 'false' &&
+        needs.sign-windows.result == 'skipped'))
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: ${{ matrix.timeout || 60 }}
+    continue-on-error: ${{ matrix.experimental || false }}
+    permissions:
+      contents: read
+      actions: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.select-matrix.outputs.windows) }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.select-matrix.outputs.source_digest }}
+          persist-credentials: false
+      - name: Download Windows packaging inputs
+        uses: actions/download-artifact@v8
+        with:
+          name: windows-package-${{ matrix.target }}
+      - name: Restore Windows packaging environment
+        shell: pwsh
+        run: Get-Content -LiteralPath windows-package.env | Add-Content $env:GITHUB_ENV
+      - name: Download signed Windows files
+        if: needs.sign-windows.result == 'success'
+        uses: actions/download-artifact@v8
+        with:
+          name: windows-signed-pe
+          path: windows-signed
+      - name: Restore signed Windows files
+        if: needs.sign-windows.result == 'success'
+        shell: pwsh
+        run: |
+          $signed = 'windows-signed/${{ matrix.target }}'
+          if (-not (Test-Path -LiteralPath $signed -PathType Container)) { throw "Missing signed Windows files: $signed" }
+          Copy-Item -Path "$signed/*" -Destination dist -Recurse -Force
 
       - name: Package archive
-        if: runner.os == 'Windows'
         shell: pwsh
+        env:
+          OPENASR_HOME: ${{ runner.temp }}/openasr-release-smoke
         run: |
           $ErrorActionPreference = "Stop"
           if ("${{ matrix.distribution }}" -eq "host") {
@@ -1205,7 +1263,7 @@ jobs:
       # ops. Runs on the runner's preinstalled python3 (falls back to `python`
       # if the image ever drops the python3 alias).
       - name: Build deterministic vendor archive
-        if: runner.os == 'Windows' && matrix.distribution == 'plugin'
+        if: matrix.distribution == 'plugin'
         shell: bash
         run: |
           set -euo pipefail
@@ -1222,7 +1280,7 @@ jobs:
           echo "staged dist/${final_name} (vendor layer '${VENDOR_LAYER_KEY}', sha256 ${sha256})"
 
       - name: Compile optional backend catalog entry
-        if: runner.os == 'Windows' && matrix.distribution == 'plugin'
+        if: matrix.distribution == 'plugin'
         shell: bash
         run: |
           set -euo pipefail
@@ -1256,12 +1314,6 @@ jobs:
             --mirror-base-url "https://github.com/QuintinShaw/openasr/releases/download/v$OPENASR_VERSION" \
             "${output_args[@]}"
 
-      # Bundles the plugin artifact path with the vendor archive path (cuda/
-      # hip only) into one multi-line env var, so "Upload archive" below has a
-      # single code path shared by every leg instead of a conditional `path:`
-      # (actions/upload-artifact's glob resolution does not behave well with a
-      # blank pattern line, which a naive `${{ env.X || '' }}` substitution
-      # would produce on non-GPU legs).
       - name: Resolve upload paths
         shell: bash
         run: |
@@ -1285,7 +1337,7 @@ jobs:
       - name: Upload archive
         uses: actions/upload-artifact@v7
         with:
-          name: openasr-${{ matrix.target }}
+          name: openasr-${{ matrix.target }}${{ needs.select-matrix.outputs.sign_windows == 'false' && '-unsigned' || '' }}
           path: ${{ env.UPLOAD_PATHS }}
           if-no-files-found: error
 
@@ -1375,11 +1427,11 @@ jobs:
 
   checksums:
     name: Collect checksums
-    needs: [select-matrix, build, xcframework]
+    needs: [select-matrix, build, sign-windows, package, xcframework]
     # Never assemble, attest, or upload a partial release. Experimental matrix
     # legs already express their own continue-on-error policy; every required
-    # build and the complete-release xcframework must have reached its upload.
-    if: ${{ !cancelled() && inputs.formal_release == true && needs.select-matrix.result == 'success' && needs.build.result == 'success' && needs.xcframework.result == 'success' }}
+    # build, Windows package and xcframework must have reached its upload.
+    if: ${{ !cancelled() && inputs.formal_release == true && needs.select-matrix.result == 'success' && needs.build.result == 'success' && needs.sign-windows.result == 'success' && needs.package.result == 'success' && needs.xcframework.result == 'success' }}
     runs-on: ubuntu-latest
     outputs:
       source_digest: ${{ needs.select-matrix.outputs.source_digest }}
@@ -1395,9 +1447,10 @@ jobs:
         with:
           ref: ${{ needs.select-matrix.outputs.source_digest }}
           fetch-depth: 0
-      - name: Download archives
+      - name: Download final archives
         uses: actions/download-artifact@v8
         with:
+          pattern: openasr-*
           path: staging
           merge-multiple: true
       - name: Generate SHA256SUMS
@@ -1451,6 +1504,7 @@ jobs:
             dist/backend-plugin-hints.json
             dist/catalog.backends.candidate.json
           if-no-files-found: error
+          overwrite: true
       # Public repositories use Sigstore's public Rekor transparency log for
       # GitHub artifact attestations. Keep that external service off the
       # expensive matrix legs: one statement binds every final release subject
@@ -1613,6 +1667,7 @@ jobs:
             dist/openasr-*-build-provenance.bundle.json
             dist/openasr-*-windows-qualification-index.json
           if-no-files-found: error
+          overwrite: true
 
       - name: Upload SHA256SUMS
         uses: actions/upload-artifact@v7
@@ -1620,6 +1675,7 @@ jobs:
           name: SHA256SUMS
           path: dist/SHA256SUMS
           if-no-files-found: error
+          overwrite: true
 
   upload-to-release:
     name: Upload assets to release
@@ -1664,6 +1720,8 @@ jobs:
       - name: Download archives + SHA256SUMS
         uses: actions/download-artifact@v8
         with:
+          # Never expose inter-job Windows staging files to release upload.
+          pattern: '{openasr-*,backend-catalog-candidate,backend-qualification-assets,SHA256SUMS}'
           path: staging
           merge-multiple: true
 
