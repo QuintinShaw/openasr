@@ -1,0 +1,42 @@
+name: SimplySign window probe
+on:
+  push:
+    branches: [ci/certum-signing]
+permissions: {}
+jobs:
+  # No credentials: opens the login window, types placeholder text and never submits it.
+  probe:
+    runs-on: windows-2025
+    timeout-minutes: 10
+    steps:
+      - shell: pwsh
+        run: |
+          $v = '9.4.4.92'; $msi = "$env:RUNNER_TEMP\s.msi"
+          curl.exe -fsSL --retry 5 -o $msi "https://files.certum.eu/software/SimplySignDesktop/Windows/$v/SimplySignDesktop-$v-64-bit-en.msi"
+          if ((Get-FileHash $msi).Hash -ne '8EC420FC27798B86078B7BD02FE7152097E1B3005BAB51820EACA8E57DF84DA3') { throw 'hash' }
+          Start-Process msiexec.exe -ArgumentList "/i $msi /qn /norestart" -Wait
+          $k = 'HKCU:\Software\Certum\SimplySign'; New-Item $k -Force | Out-Null
+          @{ ShowLoginDialogOnStart = 1; Autostart = 0; LangID = 9 }.GetEnumerator() | % { Set-ItemProperty $k $_.Key $_.Value -Type DWord }
+          Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, System.Windows.Forms, System.Drawing
+          $A = [Windows.Automation.AutomationElement]; $shots = "$env:RUNNER_TEMP\shots"; mkdir $shots | Out-Null
+          function Shot($n) { $b = [Windows.Forms.Screen]::PrimaryScreen.Bounds; $i = [Drawing.Bitmap]::new($b.Width, $b.Height); [Drawing.Graphics]::FromImage($i).CopyFromScreen(0, 0, 0, 0, $b.Size); $i.Save("$shots\$n.png") }
+          function Focus { try { $f = $A::FocusedElement.Current; "focus: $($f.ControlType.ProgrammaticName) name='$($f.Name)' id='$($f.AutomationId)' class='$($f.ClassName)' pid=$($f.ProcessId)" } catch { "focus: $_" } }
+          function Dump { Get-Process *SimplySign* | % { $p = $_; "process $($p.ProcessName) $($p.Id) title='$($p.MainWindowTitle)'"
+              $c = [Windows.Automation.PropertyCondition]::new($A::ProcessIdProperty, $p.Id)
+              foreach ($w in $A::RootElement.FindAll('Children', $c)) { "window '$($w.Current.Name)' class=$($w.Current.ClassName) $($w.Current.BoundingRectangle)"
+                foreach ($e in $w.FindAll('Descendants', [Windows.Automation.Condition]::TrueCondition)) { $x = $e.Current; "  $($x.ControlType.ProgrammaticName) name='$($x.Name)' id='$($x.AutomationId)' class='$($x.ClassName)' enabled=$($x.IsEnabled) focus=$($x.HasKeyboardFocus) patterns=$(($e.GetSupportedPatterns().ProgrammaticName) -join ',')" } } } }
+          (New-Object -ComObject Shell.Application).MinimizeAll()
+          Start-Process "$env:ProgramFiles\Certum\SimplySign Desktop\SimplySignDesktop.exe"
+          $sh = New-Object -ComObject WScript.Shell; $watch = [Diagnostics.Stopwatch]::StartNew()
+          foreach ($t in 2, 5, 10, 20, 30) { while ($watch.Elapsed.TotalSeconds -lt $t) { Start-Sleep -Milliseconds 200 }; "== $t s"; Dump; Focus; Shot "t$t" }
+          $w = Get-Process *SimplySign* | ? MainWindowTitle | select -First 1
+          "activate: $($sh.AppActivate($w.Id))"; Start-Sleep 1; Focus
+          $sh.SendKeys('^a'); $sh.SendKeys('placeholder'); Start-Sleep 1; Focus; $sh.SendKeys('{TAB}'); Start-Sleep 1; Focus; $sh.SendKeys('000000'); Start-Sleep 1
+          '== typed'; Dump; Shot 'typed'
+          Get-Process *SimplySign* | Stop-Process -Force
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: window-probe
+          path: ${{ runner.temp }}/shots
+          retention-days: 1
