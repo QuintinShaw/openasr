@@ -79,8 +79,12 @@ foreach ($attempt in 1..2) {
   $shell.SendKeys('^a'); $shell.SendKeys((& $escape $env:CERTUM_USERNAME)); Start-Sleep -Milliseconds 200
   $shell.SendKeys('{TAB}'); $shell.SendKeys('^a'); $shell.SendKeys($code); Start-Sleep -Milliseconds 200
   $shell.SendKeys('{ENTER}')
-  for ($i = 0; $i -lt 20; $i++) {
-    if ((Get-Item -LiteralPath "Cert:\CurrentUser\My\$certumThumbprint" -ErrorAction SilentlyContinue).HasPrivateKey) { return }
+  $sent = [Diagnostics.Stopwatch]::StartNew()
+  while ($sent.Elapsed.TotalSeconds -lt 90) {
+    if ((Get-Item -LiteralPath "Cert:\CurrentUser\My\$certumThumbprint" -ErrorAction SilentlyContinue).HasPrivateKey) {
+      Write-Host "attempt $attempt exposed the certificate after $([int]$sent.Elapsed.TotalSeconds) s"
+      return
+    }
     Start-Sleep 2
   }
   Write-Host "login attempt $attempt did not expose the certificate; the client says: $((Get-ClientText) -join ' | ')"
