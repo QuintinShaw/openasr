@@ -1504,6 +1504,7 @@ jobs:
             dist/backend-plugin-hints.json
             dist/catalog.backends.candidate.json
           if-no-files-found: error
+          overwrite: true
       # Public repositories use Sigstore's public Rekor transparency log for
       # GitHub artifact attestations. Keep that external service off the
       # expensive matrix legs: one statement binds every final release subject
@@ -1666,6 +1667,7 @@ jobs:
             dist/openasr-*-build-provenance.bundle.json
             dist/openasr-*-windows-qualification-index.json
           if-no-files-found: error
+          overwrite: true
 
       - name: Upload SHA256SUMS
         uses: actions/upload-artifact@v7
@@ -1673,6 +1675,7 @@ jobs:
           name: SHA256SUMS
           path: dist/SHA256SUMS
           if-no-files-found: error
+          overwrite: true
 
   upload-to-release:
     name: Upload assets to release
