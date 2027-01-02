@@ -133,10 +133,13 @@ class CoreReleaseFinalizationContractTests(unittest.TestCase):
                         offenders.append(f"{path.relative_to(ROOT)}:{line_number}:{stripped}")
         self.assertEqual(offenders, [])
 
-    def test_reusable_release_declares_every_referenced_input(self) -> None:
+    def test_reusable_release_declares_every_shared_input(self) -> None:
         binaries = (ROOT / ".github/workflows/release-binaries.yml").read_text(
             encoding="utf-8"
         )
+        dispatch_only = {"sign_windows"}
+        dispatch = binaries.split("  workflow_dispatch:\n", 1)[1].split("  workflow_call:\n", 1)[0]
+        self.assertIn("      sign_windows:\n", dispatch)
         workflow_call = re.search(
             r"(?ms)^  workflow_call:\n(?P<body>.*?)(?=^  # Formal releases)",
             binaries,
@@ -149,8 +152,8 @@ class CoreReleaseFinalizationContractTests(unittest.TestCase):
 
         self.assertEqual(
             referenced - declared,
-            set(),
-            "workflow_call must declare every inputs.* value used by the reusable workflow",
+            dispatch_only,
+            "shared inputs must be declared in workflow_call; sign_windows only opts diagnostics in",
         )
         self.assertNotIn(
             "github.event.inputs.",

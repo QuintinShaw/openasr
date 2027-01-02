@@ -74,8 +74,8 @@ class WindowsBackendReleaseContractTests(unittest.TestCase):
                 row = next(row for row in self.matrix if row["target"] == target)
                 self.assertFalse(row.get("rust_target"))
 
-        signed = self.workflow.split("      - name: Sign Windows binaries", 1)[1]
-        package = signed.split("      - name: Package archive\n", 1)[1].split(
+        windows_package = self.workflow.split("\n  package:\n", 1)[1]
+        package = windows_package.split("      - name: Package archive\n", 1)[1].split(
             "      - name: Build deterministic vendor archive", 1
         )[0]
         rebuild_guard = 'if ("${{ matrix.distribution }}" -eq "host") {'
@@ -175,11 +175,11 @@ class WindowsBackendReleaseContractTests(unittest.TestCase):
         self.assertIn('$provider -eq "cuda"', self.workflow)
         self.assertIn('$provider -eq "hip"', self.workflow)
         self.assertIn("$provider -eq 'vulkan'", self.workflow)
-        self.assertIn("VENDOR_LAYER_KEY=cuda-runtime", self.workflow)
-        self.assertIn("VENDOR_LAYER_KEY=rocm-runtime", self.workflow)
+        layout = (ROOT / "tooling/windows-signing/release-layout.ps1").read_text(encoding="utf-8")
+        for vendor in ("cuda-runtime", "rocm-runtime", "vulkan-loader"):
+            self.assertIn(vendor, layout)
         self.assertIn("VENDOR_OWNER", self.workflow)
         self.assertIn('[ "${VENDOR_OWNER:-false}" = "true" ]', self.workflow)
-        self.assertIn("Resolve Windows binaries to sign", self.workflow)
         self.assertIn("$env:PLUGIN_ASSET_PATH", self.workflow)
         self.assertIn("Attest release subjects (attempt 1)", self.workflow)
         self.assertIn("Verify optional backend PE contract", self.workflow)
@@ -196,7 +196,6 @@ class WindowsBackendReleaseContractTests(unittest.TestCase):
             "libhipblas",
             "rocblas",
             "vulkan-1\\.dll",
-            "VENDOR_LAYER_KEY=vulkan-loader",
         ):
             self.assertIn(symbol, self.workflow)
 
@@ -269,7 +268,6 @@ class WindowsBackendReleaseContractTests(unittest.TestCase):
         self.assertNotIn("LEG_SELECTED", self.workflow)
         self.assertNotIn("uses: Jimver/cuda-toolkit", self.workflow)
         self.assertNotIn("uses: ggml-org/free-disk-space", self.workflow)
-        self.assertNotIn("uses: azure/trusted-signing-action", self.workflow)
         self.assertNotIn("uses: Swatinem/rust-cache@v2", self.workflow)
         self.assertIn("uses: ./.github/actions/install-cuda-toolkit-windows", self.workflow)
         self.assertIn("uses: ./.github/actions/free-disk-space", self.workflow)
@@ -280,7 +278,7 @@ class WindowsBackendReleaseContractTests(unittest.TestCase):
         self.assertIn("uses: ./.github/actions/rust-cache", self.workflow)
 
     def test_release_provenance_is_aggregated_and_retryable(self) -> None:
-        build = self.workflow.split("\n  build:\n", 1)[1].split(
+        build_sign_and_package = self.workflow.split("\n  build:\n", 1)[1].split(
             "\n  xcframework:\n", 1
         )[0]
         xcframework = self.workflow.split("\n  xcframework:\n", 1)[1].split(
@@ -290,7 +288,7 @@ class WindowsBackendReleaseContractTests(unittest.TestCase):
             "\n  upload-to-release:\n", 1
         )[0]
 
-        self.assertNotIn("actions/attest", build)
+        self.assertNotIn("actions/attest", build_sign_and_package)
         self.assertNotIn("actions/attest", xcframework)
         self.assertIn("subject-checksums: dist/SHA256SUMS", checksums)
         self.assertEqual(checksums.count("subject-checksums: dist/SHA256SUMS"), 3)
@@ -298,6 +296,26 @@ class WindowsBackendReleaseContractTests(unittest.TestCase):
         self.assertIn("run: sleep 30", checksums)
         self.assertIn("run: sleep 90", checksums)
         self.assertIn("needs.build.result == 'success'", checksums)
+        self.assertIn("needs.package.result == 'success'", checksums)
+        self.assertIn("pattern: openasr-*", checksums)
+
+    def test_windows_signing_is_isolated_and_required_for_formal_packaging(self) -> None:
+        build = self.workflow.split("\n  build:\n", 1)[1].split("\n  sign-windows:\n", 1)[0]
+        sign = self.workflow.split("\n  sign-windows:\n", 1)[1].split("\n  package:\n", 1)[0]
+        package = self.workflow.split("\n  package:\n", 1)[1].split("\n  xcframework:\n", 1)[0]
+        self.assertNotIn("secrets.", build + package)
+        self.assertIn("environment: windows-signing", sign)
+        self.assertIn("runs-on: windows-2025", sign)
+        self.assertEqual(sign.count("connect-simplysign.ps1"), 1)
+        self.assertEqual(sign.count("secrets.CERTUM_"), 2)
+        self.assertIn("inputs.formal_release == true || inputs.sign_windows == true", self.workflow)
+        self.assertIn("needs.sign-windows.result == 'success'", package)
+        self.assertIn("outputs.sign_windows == 'false' && needs.sign-windows.result == 'skipped'", package)
+        self.assertIn("'-unsigned'", package)
+        self.assertLess(package.index("Copy-Item -LiteralPath"), package.index("backend_catalog.py bundle"))
+        release = (ROOT / ".github/workflows/release-core.yml").read_text(encoding="utf-8")
+        binaries = release.split("\n  binaries:\n", 1)[1].split("\n  sync-backend-cdn:\n", 1)[0]
+        self.assertNotIn("secrets:", binaries)
 
     def test_manual_dispatch_cannot_recover_or_mutate_release_assets(self) -> None:
         dispatch_inputs = self.workflow.split("  workflow_dispatch:\n", 1)[1].split(
@@ -637,7 +655,7 @@ class WindowsBackendReleaseContractTests(unittest.TestCase):
 
     def test_diagnostic_only_target_temporarily_owns_vendor_assets(self) -> None:
         self.assertIn(
-            "VENDOR_OWNER: ${{ matrix.distribution == 'plugin' && "
+            "VENDOR_OWNER: &vendor_owner ${{ matrix.distribution == 'plugin' && "
             "((inputs.only_target != '' && matrix.target == inputs.only_target) "
             "|| matrix.vendor_owner) }}",
             self.workflow,
@@ -722,16 +740,18 @@ class WindowsBackendReleaseContractTests(unittest.TestCase):
         stages = [
             'windows_shared_plugin.py "${{ matrix.provider }}" --build',
             "- name: Verify optional backend PE contract",
-            "- name: Sign Windows binaries",
+            "- name: Sign and verify staged PEs",
             "- name: Build deterministic vendor archive",
             "output_args=(--shared-out-dir dist)",
-            "for entry in dist/backend-pack-*.json",
-            "- name: Upload archive",
+            "run: *resolve_upload_paths",
+            "name: openasr-${{ matrix.target }}${{",
         ]
         positions = [workflow.index(stage) for stage in stages]
         self.assertEqual(positions, sorted(positions))
         self.assertIn("RELEASE_DIR=$output/x86_64-pc-windows-msvc/release", workflow)
-        self.assertIn("SHARED_PLUGIN: ${{ matrix.shared_plugin && '1' || '0' }}", workflow)
+        self.assertIn("SHARED_PLUGIN: &shared_plugin ${{ matrix.shared_plugin && '1' || '0' }}", workflow)
+        self.assertIn("SHARED_PLUGIN: *shared_plugin", workflow)
+        self.assertIn("for entry in dist/backend-pack-*.json", workflow)
 
     def test_plugin_legs_run_native_builder_without_compiling_cli(self) -> None:
         build = self.workflow.split("\n  build:\n", 1)[1].split(

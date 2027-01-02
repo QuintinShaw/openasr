@@ -148,12 +148,19 @@ GitHub's **Re-run failed jobs** on the original release run, which preserves
 its exact tag/source/artifact lineage.
 
 `workflow_dispatch` on `Release binaries` (`.github/workflows/release-binaries.yml`)
-is diagnostic-only: `only_target` is mandatory and the run may publish only an
-Actions artifact for that one matrix row. It cannot aggregate or attest a
+is diagnostic-only: `only_target` is mandatory and the run may publish only
+Actions artifacts for that one matrix row. It cannot aggregate or attest a
 release subject set and cannot upload, replace, or delete either draft or
 public GitHub Release assets. Full release assembly is available only through
 the `formal_release` capability declared on `workflow_call` and supplied by
 `Release core`.
+
+For a Windows diagnostic, set `sign_windows: true` to exercise Certum and
+approve the `windows-signing` environment. Leave it false for a credential-free
+build: the final Actions artifact ends in `-unsigned`, with the same internal
+file layout. Dispatch from the exact source branch/commit being tested and
+leave `ref` empty to use it. Signed runs require a branch allowed by the
+`windows-signing` environment (`main` or `ci/certum-signing`).
 
 The core GitHub Release is created as a **draft**. This is load-bearing for the
 Windows plugin topology: provider payload hashes exist only after the release
@@ -168,15 +175,20 @@ bytes without exposing an unqualified provider to users.
 
 ### Publish backend assets and their signed catalog
 
-Review and test the draft before staging the bytes. Keep both signing steps
-on the maintainer's machine. GitHub Environment approval is required again
-for publication.
+Review and test the draft before staging the bytes. Catalog and qualification
+signing stay on the maintainer's machine. Windows Authenticode signing runs
+separately in GitHub Actions; publication still requires environment approval.
 
 1. Dispatch `Release core` with `stage=draft`. It creates the draft and lets its single
    formal `release-binaries.yml` call build and checksum the complete release
-   matrix, sign the applicable Windows binaries, and attest the full subject
-   set. Do not use the diagnostic one-target dispatch to assemble or mutate a
-   release.
+   matrix. Approve the single `sign-windows` job on `windows-2025`. The job
+   reads `CERTUM_USERNAME` and `CERTUM_OTP_URI` from its `windows-signing`
+   environment even when called by `release-core.yml`; no secrets are passed
+   from the caller or exposed to build legs. One SimplySign session signs and
+   verifies the built Windows PEs with Certum (publisher: XIAO YUNTIAN). Vendor
+   DLLs are untouched. Missing signing credentials or invalid signatures block
+   the release. Packaging, checksums and attestation consume the signed bytes.
+   The one-target diagnostic cannot assemble or mutate a release.
 2. After testing the draft, dispatch `stage=sync-cdn` and approve the
    `sync-backend-cdn` job in the Actions UI. It runs under the
    `core-release` GitHub Environment (required reviewers) and executes
