@@ -10,9 +10,9 @@
 //! Facets that the pack chain does not read are explicit test stubs.
 //! The fixture makes no production language claim: `recognized_languages`
 //! is empty, so `validate_references` must not be called on this registry.
-//! The language table import lives in `language_table`; the language
-//! prompt, the tokenizer, and the decoder are deferred to later production
-//! changes.
+//! The language table import lives in `language_table` and the tokenizer
+//! import in `tokenizer`; the language prompt, the decoder, and the
+//! production descriptor are deferred to later production changes.
 
 use crate::arch::{
     DEFAULT_ENCODER_SAFE_CHUNK_SECONDS, OpenAsrArchitectureDescriptor, OpenAsrArchitectureRegistry,
@@ -33,6 +33,7 @@ pub(crate) mod conformance;
 pub(crate) mod encoder_graph;
 pub(crate) mod language_table;
 pub(crate) mod package_import;
+pub(crate) mod tokenizer;
 
 /// Approved real names for the family. The values are the production names;
 /// the fixture marking comes from the `cfg(test)` compilation of this
@@ -384,11 +385,22 @@ mod tests {
                 .collect()
         }
 
-        fn npy_shape(bytes: &[u8]) -> Vec<u64> {
+        fn npy_header(bytes: &[u8]) -> &str {
             assert_eq!(&bytes[0..6], b"\x93NUMPY", "npy magic");
             assert_eq!(bytes[6], 1, "npy format version 1");
             let header_len = u16::from_le_bytes([bytes[8], bytes[9]]) as usize;
-            let header = std::str::from_utf8(&bytes[10..10 + header_len]).expect("npy header");
+            std::str::from_utf8(&bytes[10..10 + header_len]).expect("npy header")
+        }
+
+        fn npy_dtype(bytes: &[u8]) -> &str {
+            let header = npy_header(bytes);
+            let start = header.find("'descr': '").expect("descr key") + "'descr': '".len();
+            let end = header[start..].find('\'').expect("descr close") + start;
+            &header[start..end]
+        }
+
+        fn npy_shape(bytes: &[u8]) -> Vec<u64> {
+            let header = npy_header(bytes);
             let start = header.find("'shape': (").expect("shape key") + "'shape': (".len();
             let end = header[start..].find(')').expect("shape close") + start;
             header[start..end]
@@ -411,23 +423,60 @@ mod tests {
             "waveform fixture hash must match testdata/README.md"
         );
 
-        for (name, size, hash, shape) in [
+        for (name, size, hash, dtype, shape) in [
             (
                 "golden_encoder_out.npy",
                 405632,
                 "0276ca758568db48bff3d9355cf2f66705d8c682122478f47b74b0238e25d77f",
+                "<f4",
                 vec![1, 99, 1024],
             ),
             (
                 "golden_embed_audio.npy",
                 1622144,
                 "f5dd8d94f3e926f48873678b95b701eacf2c0e0de38c6f4e0a895f601ee9c6e9",
+                "<f4",
                 vec![1, 99, 4096],
+            ),
+            (
+                "golden_prompt_lid_marker.npy",
+                16512,
+                "1728205460ff1bfe1376eeca5bc54a0ef6a9e793551719bdf12ddd50d47f6cb1",
+                "<f4",
+                vec![4096],
+            ),
+            (
+                "golden_prompt_lang_eng_Latn.npy",
+                16512,
+                "9a710a4a143e2768efbea09fa796d087ea2bad837ae9b94e7a6b4ba8a72e5e12",
+                "<f4",
+                vec![4096],
+            ),
+            (
+                "golden_prompt_bos.npy",
+                16512,
+                "9fac702ff63549ebb7c1244d8e0a28e5b6f652908ac66eaa2349804c027d50a0",
+                "<f4",
+                vec![4096],
+            ),
+            (
+                "golden_decoder_first_step_logits.npy",
+                41280,
+                "38c0af7106c1ee5b4a1e34aa27b9006e4667c8b232784113d8b089bcfd13d749",
+                "<f4",
+                vec![10288],
+            ),
+            (
+                "golden_decoder_greedy_token_ids.npy",
+                384,
+                "2c934945c7a88913c820b9f456d647a6522867f199da113f2a6614ac3b8f3679",
+                "<i4",
+                vec![64],
             ),
         ] {
             let bytes = std::fs::read(format!("{base}/{name}")).expect("golden loads");
             assert_eq!(bytes.len(), size, "{name} size");
-            assert_eq!(&bytes[0..6], b"\x93NUMPY", "{name} is an npy file");
+            assert_eq!(npy_dtype(&bytes), dtype, "{name} dtype");
             assert_eq!(
                 sha256_hex(&bytes),
                 hash,

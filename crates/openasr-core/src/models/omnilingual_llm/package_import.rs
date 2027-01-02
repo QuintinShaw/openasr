@@ -33,6 +33,7 @@ use crate::nn::half::f32_to_f16_bits;
 use crate::nn::wav2vec2::fold_pos_conv_weight_norm;
 
 use super::language_table::validate_omnilingual_llm_language_codes;
+use super::tokenizer::{OmnilingualLlmTokenizerModel, parse_omnilingual_llm_tokenizer_model_bytes};
 use super::{FIXTURE_MODEL_ARCHITECTURE, FIXTURE_TENSOR_QUANTIZATION_CONTRACT};
 
 const POS_CONV_WEIGHT_G: &str = "encoder_frontend.pos_encoder.conv.weight_g";
@@ -627,6 +628,24 @@ pub(crate) fn read_omnilingual_llm_language_codes(
     })?;
     validate_omnilingual_llm_language_codes(&codes).map_err(validate_error)?;
     Ok(codes)
+}
+
+/// Parse a SentencePiece `ModelProto` file into the family tokenizer model.
+pub(crate) fn read_omnilingual_llm_tokenizer_model(
+    path: &Path,
+) -> Result<OmnilingualLlmTokenizerModel, LocalSourceImportError> {
+    let data = std::fs::read(path).map_err(|error| {
+        validate_error(format!(
+            "omnilingual-llm tokenizer cannot read '{}': {error}",
+            path.display()
+        ))
+    })?;
+    parse_omnilingual_llm_tokenizer_model_bytes(&data).map_err(|error| {
+        validate_error(format!(
+            "omnilingual-llm tokenizer '{}': {error}",
+            path.display()
+        ))
+    })
 }
 
 /// Convert an encoder-subset safetensors file into a verified pack through

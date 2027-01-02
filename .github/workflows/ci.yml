@@ -151,6 +151,7 @@ jobs:
           python3 -m unittest discover -s tooling/family-regression -p 'test_*.py'
           python3 -m unittest discover -s tooling/longform -p '*_test.py'
           python3 -m unittest discover -s tooling/modelbench -p 'test_*.py'
+          python3 -m unittest discover -s tooling/omnilingual-llm -p '*_test.py'
           python3 .github/ci/test_platforms.py
           python3 -m unittest discover -s tooling/release-manifest -p '*_test.py'
       - run: cargo clippy --all-targets -- -D warnings
