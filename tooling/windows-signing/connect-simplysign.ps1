@@ -49,19 +49,32 @@ New-Item $settings -Force | Out-Null
 @{ ShowLoginDialogOnStart = 1; Autostart = 0; LangID = 9 }.GetEnumerator() |
   ForEach-Object { Set-ItemProperty $settings $_.Key $_.Value -Type DWord }
 
-function Get-Window { Get-Process *SimplySign* -ErrorAction SilentlyContinue | Where-Object MainWindowTitle | Select-Object -First 1 }
+Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+# What the client's windows say, without the input fields: the only explanation of a refused login.
+function Get-ClientText {
+  $all = [Windows.Automation.Condition]::TrueCondition
+  foreach ($id in (Get-Process SimplySignDesktop -ErrorAction SilentlyContinue).Id) {
+    $mine = [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ProcessIdProperty, $id)
+    foreach ($window in [Windows.Automation.AutomationElement]::RootElement.FindAll('Children', $mine)) {
+      foreach ($part in $window.FindAll('Subtree', $all)) {
+        if ($part.Current.ClassName -notmatch 'EDIT' -and $part.Current.Name) { $part.Current.Name }
+      }
+    }
+  }
+}
 
 $shell = New-Object -ComObject WScript.Shell
 (New-Object -ComObject Shell.Application).MinimizeAll()
-Start-Process $app; Start-Sleep 5
 $escape = { param($text) $text -replace '([+^%~(){}\[\]])', '{$1}' }
-foreach ($attempt in 1..3) {
-  for ($i = 0; $i -lt 10 -and -not (Get-Window); $i++) { Start-Process $app; Start-Sleep 3 }
-  $window = Get-Window
-  if (-not $window) { throw 'the SimplySign login window did not appear' }
+foreach ($attempt in 1..2) {
+  # A refused login leaves dialogs behind, so every attempt starts with a fresh client.
+  Get-Process SimplySignDesktop -ErrorAction SilentlyContinue | Stop-Process -Force -PassThru | Wait-Process
+  $client = Start-Process $app -PassThru
+  for ($i = 0; $i -lt 30 -and -not $client.MainWindowTitle; $i++) { Start-Sleep 1; $client.Refresh() }
+  Start-Sleep 2
   $code = Get-Code
   # Never type a secret into whatever else happens to have the focus.
-  if (-not $shell.AppActivate($window.Id)) { throw 'the SimplySign login window cannot be focused' }
+  if (-not $shell.AppActivate($client.Id)) { throw 'the SimplySign login window cannot be focused' }
   Start-Sleep -Milliseconds 500
   $shell.SendKeys('^a'); $shell.SendKeys((& $escape $env:CERTUM_USERNAME)); Start-Sleep -Milliseconds 200
   $shell.SendKeys('{TAB}'); $shell.SendKeys('^a'); $shell.SendKeys($code); Start-Sleep -Milliseconds 200
@@ -70,7 +83,6 @@ foreach ($attempt in 1..3) {
     if ((Get-Item -LiteralPath "Cert:\CurrentUser\My\$certumThumbprint" -ErrorAction SilentlyContinue).HasPrivateKey) { return }
     Start-Sleep 2
   }
-  Write-Host "login attempt $attempt did not expose the certificate; window: $((Get-Window).MainWindowTitle)"
-  if ($window = Get-Window) { [void]$shell.AppActivate($window.Id); $shell.SendKeys('{ENTER}'); Start-Sleep 1 }
+  Write-Host "login attempt $attempt did not expose the certificate; the client says: $((Get-ClientText) -join ' | ')"
 }
 throw 'SimplySign did not expose the configured signing certificate'
